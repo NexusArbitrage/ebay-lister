@@ -128,7 +128,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   return payload as T;
 }
 
-/** Typed endpoint helpers. Business endpoints arrive in later steps. */
+/** Typed endpoint helpers for the system routes (business modules live in `endpoints.ts`). */
 export const api = {
   health: (): Promise<HealthResponse> => request<HealthResponse>("/health", { timeoutMs: 5_000 }),
   config: (): Promise<AppConfigResponse> => request<AppConfigResponse>("/config"),

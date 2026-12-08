@@ -71,6 +71,8 @@ export interface StatsResponse {
   products_by_status: Record<string, number>;
   pending_review: number;
   approved_not_published: number;
+  /** Photos with no product — arrivals that missed their QR label. */
+  orphan_photos: number;
 }
 
 export interface ApiErrorPayload {
@@ -96,3 +98,466 @@ export const PRODUCT_STATUSES = [
 ] as const;
 
 export type ProductStatus = (typeof PRODUCT_STATUSES)[number];
+
+/** SKU lifecycle (mirrors `app.db.enums.SkuStatus`). */
+export const SKU_STATUSES = ["GENERATED", "ASSIGNED", "VOID"] as const;
+
+export type SkuStatus = (typeof SKU_STATUSES)[number];
+
+export interface Sku {
+  id: number;
+  code: string;
+  prefix: string;
+  sequence_number: number;
+  status: SkuStatus;
+  batch_id: number | null;
+  created_at: string;
+  assigned_at: string | null;
+  voided_at: string | null;
+}
+
+export interface SkuProductSummary {
+  id: number;
+  status: ProductStatus;
+  title: string | null;
+  storage_bin: string | null;
+}
+
+export interface SkuDetail extends Sku {
+  product: SkuProductSummary | null;
+}
+
+export interface LayoutPresetInfo {
+  key: string;
+  name: string;
+  description: string;
+  page: string;
+  page_width_mm: number;
+  page_height_mm: number;
+  columns: number;
+  rows: number;
+  per_page: number;
+  cell_width_mm: number;
+  cell_height_mm: number;
+  is_default: boolean;
+}
+
+export interface LayoutsResponse {
+  default: string;
+  items: LayoutPresetInfo[];
+}
+
+export interface SkuBatch {
+  id: number;
+  label: string | null;
+  prefix: string;
+  separator: string;
+  start_number: number;
+  count: number;
+  padding: number;
+  layout: string;
+  layout_name: string;
+  qr_size_mm: number;
+  include_text: boolean;
+  created_at: string;
+  first_code: string;
+  last_code: string;
+  generated: number;
+  assigned: number;
+  voided: number;
+  page_count: number;
+  pdf_path: string | null;
+  pdf_available: boolean;
+}
+
+export interface SkuBatchDetail extends SkuBatch {
+  skus: Sku[];
+}
+
+export interface Paginated<T> {
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export type SkuBatchPage = Paginated<SkuBatch>;
+export type SkuPage = Paginated<Sku>;
+
+export interface SkuBatchCreatePayload {
+  count: number;
+  prefix?: string;
+  separator?: string;
+  padding?: number;
+  layout?: string;
+  qr_size_mm?: number;
+  include_text: boolean;
+  label?: string;
+}
+
+export interface SkuBatchVoidResult {
+  batch_id: number;
+  count: number;
+  voided: string[];
+}
+
+/** Photo lifecycle (mirrors `app.db.enums.PhotoStatus`). */
+export const PHOTO_STATUSES = [
+  "ORPHAN",
+  "INGESTED",
+  "EXCLUDED",
+  "UPLOADED",
+  "UPLOAD_FAILED",
+] as const;
+
+export type PhotoStatus = (typeof PHOTO_STATUSES)[number];
+
+/** Where `captured_at` came from (mirrors `app.db.enums.CapturedAtSource`). */
+export const CAPTURED_AT_SOURCES = ["EXIF", "FILENAME", "MTIME"] as const;
+
+export type CapturedAtSource = (typeof CAPTURED_AT_SOURCES)[number];
+
+/** What kicked off an ingestion run (mirrors `app.db.enums.IngestionTrigger`). */
+export const INGESTION_TRIGGERS = ["WATCH", "STARTUP", "MANUAL"] as const;
+
+export type IngestionTrigger = (typeof INGESTION_TRIGGERS)[number];
+
+/** Run lifecycle (mirrors `app.db.enums.IngestionStatus`). */
+export const INGESTION_STATUSES = [
+  "RUNNING",
+  "COMPLETED",
+  "COMPLETED_WITH_ERRORS",
+  "FAILED",
+] as const;
+
+export type IngestionStatus = (typeof INGESTION_STATUSES)[number];
+
+export interface Photo {
+  id: number;
+  product_id: number | null;
+  status: PhotoStatus;
+  filename: string;
+  stored_path: string;
+  /** Server-relative URLs (`/api/v1/media/photos/{id}?size=…`). */
+  thumbnail_url: string;
+  image_url: string;
+  width: number | null;
+  height: number | null;
+  file_size_bytes: number;
+  captured_at: string | null;
+  captured_at_source: CapturedAtSource | null;
+  sort_index: number;
+  is_primary: boolean;
+  is_qr_boundary: boolean;
+  qr_code: string | null;
+  ingested_at: string;
+  r2_url: string | null;
+}
+
+/** The counters shown on every run row. */
+export interface IngestionCounts {
+  files_seen: number;
+  files_processed: number;
+  photos_linked: number;
+  photos_orphaned: number;
+  products_created: number;
+  duplicates_skipped: number;
+  error_count: number;
+}
+
+/** One line of the per-file audit trail (`action` is `ingested`/`orphan`/`duplicate`/`error`). */
+export interface IngestionDetailItem {
+  file: string;
+  action: string;
+  captured_at?: string | null;
+  captured_at_source?: CapturedAtSource | null;
+  qr_code?: string | null;
+  message?: string | null;
+  photo_id?: number | null;
+  product_id?: number | null;
+  sort_index?: number | null;
+  status?: PhotoStatus | null;
+  is_primary?: boolean | null;
+}
+
+export interface IngestionDetails {
+  items: IngestionDetailItem[];
+}
+
+export interface IngestionRun extends IngestionCounts {
+  id: number;
+  trigger: IngestionTrigger;
+  status: IngestionStatus;
+  started_at: string;
+  finished_at: string | null;
+  last_error: string | null;
+  details: IngestionDetails | null;
+}
+
+export type IngestionRunPage = Paginated<IngestionRun>;
+
+/** Result of a manual scan; `run_id` is `null` for a dry run. */
+export interface ScanResponse {
+  run_id: number | null;
+  trigger: IngestionTrigger;
+  status: IngestionStatus;
+  dry_run: boolean;
+  started_at: string;
+  finished_at: string;
+  counts: IngestionCounts;
+  details: IngestionDetailItem[];
+}
+
+export interface WatcherStatus {
+  running: boolean;
+  inbox_dir: string;
+  debounce_seconds: number;
+  pending_events: number;
+  scanning: boolean;
+  scans_completed: number;
+  started_at: string | null;
+  last_event_at: string | null;
+  last_scan_at: string | null;
+  last_error: string | null;
+}
+
+export interface IngestStatusResponse {
+  inbox_dir: string;
+  inbox_files: number;
+  scanning: boolean;
+  orphan_count: number;
+  watcher: WatcherStatus;
+  latest_run: IngestionRun | null;
+}
+
+export interface OrphanListResponse {
+  items: Photo[];
+  total: number;
+}
+
+/** Attach an orphan by `sku_code` (a `GENERATED` code creates the product) or `product_id`. */
+export interface OrphanAssignRequest {
+  sku_code?: string;
+  product_id?: number;
+}
+
+export interface OrphanAssignResponse {
+  photo: Photo;
+  product_id: number;
+  sku_code: string;
+  is_primary: boolean;
+  product_created: boolean;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Review queue (Step 5) — mirrors app/schemas/product.py                      */
+/* ------------------------------------------------------------------------- */
+
+/** Every `products` column, as `GET /api/v1/products/{id}` returns it. */
+export interface Product {
+  id: number;
+  sku_id: number;
+  sku_code: string;
+  status: ProductStatus;
+
+  title: string | null;
+  description: string | null;
+  brand: string | null;
+  product_code: string | null;
+
+  category_id: string | null;
+  category_name: string | null;
+  category_path: string | null;
+  item_specifics: Record<string, unknown>;
+
+  condition_code: string | null;
+  condition_description: string | null;
+  price_cents: number | null;
+  currency: string;
+  quantity: number;
+
+  storage_bin: string | null;
+  ebay_offer_id: string | null;
+  ebay_listing_id: string | null;
+  ebay_marketplace_id: string | null;
+
+  published_at: string | null;
+  sold_at: string | null;
+  ended_at: string | null;
+  last_ebay_sync_at: string | null;
+  ai_generated_at: string | null;
+  archived_at: string | null;
+
+  notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** One row of the queue/table (`ProductListItem`). */
+export interface ProductListItem {
+  id: number;
+  sku_id: number;
+  sku_code: string;
+  status: ProductStatus;
+  title: string | null;
+  brand: string | null;
+  product_code: string | null;
+  category_id: string | null;
+  category_name: string | null;
+  condition_code: string | null;
+  price_cents: number | null;
+  currency: string;
+  storage_bin: string | null;
+  photo_count: number;
+  active_photo_count: number;
+  primary_photo_id: number | null;
+  ai_generated_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ProductPage = Paginated<ProductListItem>;
+
+/** The fields `PATCH /products/{id}` accepts. Every key is optional. */
+export interface ProductUpdatePayload {
+  title?: string | null;
+  description?: string | null;
+  brand?: string | null;
+  product_code?: string | null;
+  category_id?: string | null;
+  category_name?: string | null;
+  category_path?: string | null;
+  item_specifics?: Record<string, string> | null;
+  condition_code?: string | null;
+  condition_description?: string | null;
+  price_cents?: number | null;
+  currency?: string;
+  quantity?: number;
+  storage_bin?: string | null;
+  notes?: string | null;
+}
+
+export type AiGenerationStatus = "PENDING" | "RUNNING" | "SUCCESS" | "ERROR";
+export type AiTrigger = "PIPELINE" | "MANUAL" | "BULK" | "RETRY";
+
+/** The newest generation attached to `ProductDetail`. */
+export interface AiGenerationSummary {
+  id: number;
+  status: AiGenerationStatus;
+  triggered_by: AiTrigger;
+  provider: string;
+  model: string;
+  prompt_version: string | null;
+  latency_ms: number | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+}
+
+/** A full `ai_generations` row (`GET /products/{id}/generations`). */
+export interface AiGeneration extends AiGenerationSummary {
+  product_id: number;
+  photo_count: number;
+  photo_ids: number[] | null;
+  input_hash: string;
+  result: {
+    title?: string;
+    description?: string;
+    brand?: string | null;
+    item_specifics?: Record<string, string>;
+    [key: string]: unknown;
+  } | null;
+  raw_response: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+}
+
+export interface ProductDetail extends Product {
+  photos: Photo[];
+  excluded_photos: Photo[];
+  latest_generation: AiGenerationSummary | null;
+  photo_count: number;
+  active_photo_count: number;
+}
+
+export interface ProductPhotosResponse {
+  product_id: number;
+  photos: Photo[];
+  excluded_photos: Photo[];
+}
+
+export interface PhotoMutationResponse extends ProductPhotosResponse {
+  photo: Photo;
+  promoted_photo_id: number | null;
+}
+
+export type StatusActor = "SYSTEM" | "USER" | "EBAY" | "AI";
+
+export interface StatusHistoryEntry {
+  id: number;
+  product_id: number;
+  from_status: ProductStatus | null;
+  to_status: ProductStatus;
+  reason: string | null;
+  actor: StatusActor;
+  created_at: string;
+}
+
+export interface ProductActionResponse {
+  product: Product;
+  history: StatusHistoryEntry;
+}
+
+export interface ReviewQueueCounts {
+  draft_count: number;
+  draft_missing_ai_count: number;
+  approved_count: number;
+}
+
+export interface ReviewQueueResponse {
+  items: ProductListItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  counts: ReviewQueueCounts;
+}
+
+/** `POST /products/{id}/generate` — `succeeded=false` still carries the failed attempt. */
+export interface GenerateResponse {
+  generation: AiGeneration;
+  product: Product;
+  cached: boolean;
+  provider_calls: number;
+  succeeded: boolean;
+}
+
+export type AiJobStatus = "PENDING" | "RUNNING" | "DONE" | "FAILED";
+export type AiJobItemStatus = "PENDING" | "RUNNING" | "SUCCESS" | "CACHED" | "ERROR";
+
+export interface AiJobItem {
+  product_id: number;
+  status: AiJobItemStatus;
+  generation_id: number | null;
+  error_code: string | null;
+  error_message: string | null;
+}
+
+/** Bulk generation job (`POST/GET /api/v1/ai/jobs`). */
+export interface AiJob {
+  id: string;
+  status: AiJobStatus;
+  force: boolean;
+  product_count: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  provider_calls: number;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  items: AiJobItem[];
+}
+
+

@@ -1,0 +1,396 @@
+/**
+ * The listing form: what the operator edits, and the buttons that change its state.
+ *
+ * Layout follows the order a reviewer actually works in — title, then the long description,
+ * then price/condition/taxonomy, then the physical facts (bin, product code), then aspects.
+ * Nothing here calls the API directly: the page owns the requests so that "save before
+ * approve" and the keyboard shortcuts have a single implementation.
+ */
+
+import type { AiGeneration, ProductDetail, StatusHistoryEntry } from "../../api/types";
+
+import { ItemSpecificsEditor } from "./ItemSpecificsEditor";
+import { MoneyInput } from "./MoneyInput";
+import type { ListingForm } from "./listingForm";
+import { CONDITION_OPTIONS, TITLE_MAX_CHARS } from "./reviewOptions";
+
+interface ListingEditorProps {
+  product: ProductDetail;
+  form: ListingForm;
+  fieldErrors: Record<string, string>;
+  history: StatusHistoryEntry[];
+  generations: AiGeneration[];
+  busy: boolean;
+  saving: boolean;
+  generating: boolean;
+  dirty: boolean;
+  onFormChange: (patch: Partial<ListingForm>) => void;
+  onSave: () => void;
+  onApprove: () => void;
+  onUnapprove: () => void;
+  onArchive: () => void;
+  onGenerate: (force: boolean) => void;
+  onApplyGeneration: (generationId: number) => void;
+}
+
+const STATUS_TONES: Record<string, string> = {
+  DRAFT: "bg-slate-100 text-slate-700",
+  APPROVED: "bg-emerald-50 text-emerald-700",
+  PUBLISHING: "bg-sky-50 text-sky-700",
+  PUBLISH_FAILED: "bg-rose-50 text-rose-700",
+  PUBLISHED: "bg-brand-50 text-brand-700",
+  SOLD: "bg-violet-50 text-violet-700",
+  ENDED: "bg-slate-100 text-slate-500",
+  ARCHIVED: "bg-slate-100 text-slate-500",
+};
+
+export function ListingEditor({
+  product,
+  form,
+  fieldErrors,
+  history,
+  generations,
+  busy,
+  saving,
+  generating,
+  dirty,
+  onFormChange,
+  onSave,
+  onApprove,
+  onUnapprove,
+  onArchive,
+  onGenerate,
+  onApplyGeneration,
+}: ListingEditorProps) {
+  const titleLength = form.title.trim().length;
+  const titleTone =
+    titleLength > TITLE_MAX_CHARS
+      ? "text-rose-600"
+      : titleLength > TITLE_MAX_CHARS - 10
+        ? "text-amber-600"
+        : "text-slate-400";
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-slate-200 bg-white p-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-slate-900">{product.sku_code}</span>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                STATUS_TONES[product.status] ?? "bg-slate-100 text-slate-600"
+              }`}
+            >
+              {product.status}
+            </span>
+            {dirty ? (
+              <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">
+                unsaved edits
+              </span>
+            ) : null}
+          </div>
+          <p className="mt-1 text-xs text-slate-500">
+            {product.active_photo_count} listing photo(s) ·{" "}
+            {product.latest_generation
+              ? `AI ${product.latest_generation.status.toLowerCase()} · ${product.latest_generation.model}`
+              : "no AI generation yet"}
+            {product.archived_at
+              ? ` · archived ${new Date(product.archived_at).toLocaleString()}`
+              : ""}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onSave}
+            disabled={busy || saving || !dirty}
+            className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-40"
+          >
+            {saving ? "Saving…" : "Save draft"}
+          </button>
+          {product.status === "DRAFT" ? (
+            <button
+              type="button"
+              onClick={onApprove}
+              disabled={busy || saving}
+              className="rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-50"
+            >
+              Approve listing
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onUnapprove}
+              disabled={busy || saving || product.status !== "APPROVED"}
+              className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-sm font-medium text-emerald-700 transition-colors hover:bg-emerald-100 disabled:opacity-40"
+            >
+              Send back to review
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onArchive}
+            disabled={busy || saving || product.status === "ARCHIVED"}
+            className="rounded-lg border border-rose-200 px-3 py-1.5 text-sm font-medium text-rose-600 transition-colors hover:bg-rose-50 disabled:opacity-40"
+          >
+            Archive
+          </button>
+        </div>
+      </div>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-4">
+        <label className="grid gap-1">
+          <span className="flex items-baseline justify-between text-xs font-medium text-slate-600">
+            Title
+            <span className={`text-xs tabular-nums ${titleTone}`}>
+              {titleLength} / {TITLE_MAX_CHARS}
+            </span>
+          </span>
+          <input
+            type="text"
+            value={form.title}
+            disabled={busy}
+            placeholder="What the buyer searches for"
+            onChange={(event) => onFormChange({ title: event.target.value })}
+            className={[
+              "rounded-lg border px-3 py-2 text-sm text-slate-900 outline-none focus:ring-2",
+              fieldErrors.title
+                ? "border-rose-300 focus:border-rose-400 focus:ring-rose-100"
+                : "border-slate-300 focus:border-brand-500 focus:ring-brand-100",
+            ].join(" ")}
+          />
+          <FieldError message={fieldErrors.title} />
+        </label>
+
+        <div className="mt-3 grid gap-1">
+          <span className="flex items-baseline justify-between gap-2 text-xs font-medium text-slate-600">
+            Description
+            <span className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+              {generations.length > 0 ? (
+                <select
+                  aria-label="Apply an older AI draft"
+                  value=""
+                  disabled={busy}
+                  onChange={(event) => {
+                    const value = Number(event.target.value);
+                    if (value) onApplyGeneration(value);
+                  }}
+                  className="rounded-md border border-slate-300 bg-white px-1.5 py-1 text-xs text-slate-600"
+                >
+                  <option value="">History…</option>
+                  {generations.map((generation) => (
+                    <option
+                      key={generation.id}
+                      value={generation.id}
+                      disabled={generation.status !== "SUCCESS"}
+                    >
+                      #{generation.id} · {new Date(generation.created_at).toLocaleString()} ·{" "}
+                      {generation.status.toLowerCase()}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
+              <button
+                type="button"
+                disabled={busy || generating || product.active_photo_count === 0}
+                onClick={() => onGenerate(generations.length > 0)}
+                title={
+                  product.active_photo_count === 0
+                    ? "Add a photo before generating"
+                    : "Draft the copy from the product photos"
+                }
+                className="rounded-md bg-brand-600 px-2 py-1 text-xs font-medium text-white transition-colors hover:bg-brand-700 disabled:opacity-40"
+              >
+                {generating
+                  ? "Generating…"
+                  : generations.length > 0
+                    ? "Regenerate"
+                    : "Generate AI"}
+              </button>
+            </span>
+          </span>
+          <textarea
+            value={form.description}
+            disabled={busy}
+            rows={8}
+            placeholder="Condition notes, measurements, what's included…"
+            onChange={(event) => onFormChange({ description: event.target.value })}
+            className={[
+              "rounded-lg border px-3 py-2 text-sm leading-relaxed text-slate-900 outline-none focus:ring-2",
+              fieldErrors.description
+                ? "border-rose-300 focus:border-rose-400 focus:ring-rose-100"
+                : "border-slate-300 focus:border-brand-500 focus:ring-brand-100",
+            ].join(" ")}
+          />
+          <FieldError message={fieldErrors.description} />
+        </div>
+      </section>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-4">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Price
+            <MoneyInput
+              value={form.priceCents}
+              currency={product.currency}
+              disabled={busy}
+              invalid={Boolean(fieldErrors.price_cents)}
+              onChange={(cents) => onFormChange({ priceCents: cents })}
+            />
+            <FieldError message={fieldErrors.price_cents} />
+          </label>
+
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Condition
+            <select
+              value={form.conditionCode}
+              disabled={busy}
+              onChange={(event) => onFormChange({ conditionCode: event.target.value })}
+              className={[
+                "rounded-lg border px-2 py-2 text-sm text-slate-900 outline-none focus:ring-2",
+                fieldErrors.condition_code
+                  ? "border-rose-300 focus:border-rose-400 focus:ring-rose-100"
+                  : "border-slate-300 focus:border-brand-500 focus:ring-brand-100",
+              ].join(" ")}
+            >
+              <option value="">Choose a condition…</option>
+              {CONDITION_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            <FieldError message={fieldErrors.condition_code} />
+          </label>
+
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Category ID
+            <input
+              type="text"
+              value={form.categoryId}
+              disabled={busy}
+              placeholder="15687"
+              onChange={(event) => onFormChange({ categoryId: event.target.value })}
+              className={[
+                "rounded-lg border px-3 py-2 text-sm text-slate-900 outline-none focus:ring-2",
+                fieldErrors.category_id
+                  ? "border-rose-300 focus:border-rose-400 focus:ring-rose-100"
+                  : "border-slate-300 focus:border-brand-500 focus:ring-brand-100",
+              ].join(" ")}
+            />
+            <FieldError message={fieldErrors.category_id} />
+          </label>
+
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Category name
+            <input
+              type="text"
+              value={form.categoryName}
+              disabled={busy}
+              placeholder="Men's T-Shirts"
+              onChange={(event) => onFormChange({ categoryName: event.target.value })}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
+            />
+          </label>
+
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Brand
+            <input
+              type="text"
+              value={form.brand}
+              disabled={busy}
+              placeholder="Screen Stars"
+              onChange={(event) => onFormChange({ brand: event.target.value })}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
+            />
+          </label>
+
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Product code <span className="font-normal text-slate-400">(optional)</span>
+            <input
+              type="text"
+              value={form.productCode}
+              disabled={busy}
+              placeholder="774920"
+              onChange={(event) => onFormChange({ productCode: event.target.value })}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
+            />
+          </label>
+
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Storage bin <span className="font-normal text-slate-400">(optional)</span>
+            <input
+              type="text"
+              value={form.storageBin}
+              disabled={busy}
+              placeholder="BIN-A3"
+              onChange={(event) => onFormChange({ storageBin: event.target.value })}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
+            />
+            <span className="text-[11px] font-normal text-slate-400">
+              Never blocks approval — set or clear it whenever the item moves.
+            </span>
+          </label>
+
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Notes <span className="font-normal text-slate-400">(internal)</span>
+            <input
+              type="text"
+              value={form.notes}
+              disabled={busy}
+              placeholder="Visible only to you"
+              onChange={(event) => onFormChange({ notes: event.target.value })}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
+            />
+          </label>
+        </div>
+      </section>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-4">
+        <h3 className="mb-2 text-sm font-semibold text-slate-900">Item specifics</h3>
+        <ItemSpecificsEditor
+          value={form.itemSpecifics}
+          disabled={busy}
+          error={fieldErrors.item_specifics}
+          onChange={(next) => onFormChange({ itemSpecifics: next })}
+        />
+      </section>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-4">
+        <h3 className="mb-2 text-sm font-semibold text-slate-900">Status history</h3>
+        {history.length === 0 ? (
+          <p className="text-xs text-slate-400">
+            No transitions yet — approving this draft writes the first row.
+          </p>
+        ) : (
+          <ol className="space-y-1 text-xs text-slate-600">
+            {history
+              .slice()
+              .reverse()
+              .map((entry) => (
+                <li key={entry.id} className="flex flex-wrap items-center gap-1.5">
+                  <span className="tabular-nums text-slate-400">
+                    {new Date(entry.created_at).toLocaleString()}
+                  </span>
+                  <span className="font-medium">
+                    {entry.from_status ?? "—"} → {entry.to_status}
+                  </span>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium uppercase text-slate-500">
+                    {entry.actor}
+                  </span>
+                  {entry.reason ? <span className="text-slate-400">{entry.reason}</span> : null}
+                </li>
+              ))}
+          </ol>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function FieldError({ message }: { message?: string }) {
+  if (!message) return null;
+  return <p className="text-xs text-rose-600">{message}</p>;
+}
+

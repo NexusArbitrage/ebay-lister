@@ -1,23 +1,647 @@
+/**
+ * The local review queue (Module 4, PLAN.md §4.4).
+ *
+ * One page, two panes: the FIFO worklist on the left, the editor for the selected draft on
+ * the right. Everything is local — no eBay, R2 or Gemini call happens unless the operator
+ * presses "Generate AI", and even then the backend decides whether a real provider is
+ * configured.
+ *
+ * The page owns every request (the components are presentational) because two behaviours
+ * need to span the whole screen:
+ *
+ * * **Approve saves first.** Clicking Approve with unsaved edits would otherwise validate
+ *   the *stored* draft and report errors for fields the operator already fixed.
+ * * **`j` / `k` / `a`.** Keyboard stepping only makes sense with the list, the selection and
+ *   the approve action in one place, and it must not fire while a text field has focus.
+ */
+
+import { useCallback, useEffect, useState } from "react";
+
+import { ApiError } from "../api/client";
+import { productApi } from "../api/endpoints";
+import type {
+  AiGeneration,
+  AiJob,
+  ProductDetail,
+  ProductListItem,
+  ProductPhotosResponse,
+  ReviewQueueCounts,
+  StatusHistoryEntry,
+} from "../api/types";
 import { EmptyState } from "../components/EmptyState";
 import { PageHeader } from "../components/PageHeader";
+import { ListingEditor } from "../components/review/ListingEditor";
+import { PhotoCarousel } from "../components/review/PhotoCarousel";
+import { QueueSidebar, type StatusFilter } from "../components/review/QueueSidebar";
+import {
+  formFromProduct,
+  isDirty,
+  payloadFromForm,
+  type ListingForm,
+} from "../components/review/listingForm";
+
+const PAGE_SIZE = 25;
+const SEARCH_DEBOUNCE_MS = 250;
+const JOB_POLL_MS = 1_500;
+
+interface Filters {
+  status: StatusFilter;
+  q: string;
+  storageBin: string;
+}
+
+const INITIAL_FILTERS: Filters = { status: "DRAFT", q: "", storageBin: "" };
+
+/** Field-level messages the approval endpoint returns under `details.fields`. */
+function fieldErrorsFrom(error: unknown): Record<string, string> {
+  if (!(error instanceof ApiError)) return {};
+  const fields = error.details.fields;
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) return {};
+  const messages: Record<string, string> = {};
+  for (const [field, message] of Object.entries(fields as Record<string, unknown>)) {
+    messages[field] = String(message);
+  }
+  return messages;
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof ApiError) {
+    const firstFieldError = Object.values(fieldErrorsFrom(error))[0];
+    if (firstFieldError) return `${error.message} ${firstFieldError}`;
+    const pydantic = error.details.fields;
+    if (Array.isArray(pydantic) && pydantic.length > 0) {
+      const first = pydantic[0] as { loc?: string; msg?: string };
+      return `${error.message} ${first.loc ?? ""}: ${first.msg ?? ""}`.trim();
+    }
+    return error.message;
+  }
+  return error instanceof Error ? error.message : "Something went wrong.";
+}
+
 
 export function ReviewQueuePage() {
+  const [filters, setFilters] = useState<Filters>(INITIAL_FILTERS);
+  const [searchInput, setSearchInput] = useState("");
+  const [pageNumber, setPageNumber] = useState(1);
+  const [items, setItems] = useState<ProductListItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [counts, setCounts] = useState<ReviewQueueCounts | null>(null);
+  const [listLoading, setListLoading] = useState(true);
+
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [detail, setDetail] = useState<ProductDetail | null>(null);
+  const [form, setForm] = useState<ListingForm | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [generations, setGenerations] = useState<AiGeneration[]>([]);
+  const [history, setHistory] = useState<StatusHistoryEntry[]>([]);
+
+  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [bulkJob, setBulkJob] = useState<AiJob | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  //: Bumped after a mutation so the detail effect re-reads whatever is selected now.
+  const [detailVersion, setDetailVersion] = useState(0);
+
+  const reloadDetail = useCallback(() => setDetailVersion((version) => version + 1), []);
+
+  const loadList = useCallback(async (nextPage: number, nextFilters: Filters) => {
+    setListLoading(true);
+    try {
+      const [page, queue] = await Promise.all([
+        productApi.list({
+          page: nextPage,
+          pageSize: PAGE_SIZE,
+          status: nextFilters.status,
+          q: nextFilters.q,
+          storageBin: nextFilters.storageBin,
+        }),
+        productApi.reviewQueue({ page: 1, pageSize: 1 }),
+      ]);
+      setItems(page.items);
+      setTotal(page.total);
+      setCounts(queue.counts);
+    } catch (caught) {
+      setError(describeError(caught));
+    } finally {
+      setListLoading(false);
+    }
+  }, []);
+
+  const refreshList = useCallback(
+    () => loadList(pageNumber, filters),
+    [filters, loadList, pageNumber],
+  );
+
+  const refreshDetail = useCallback(async (productId: number) => {
+    const [next, gen, hist] = await Promise.all([
+      productApi.get(productId),
+      productApi.generations(productId),
+      productApi.history(productId),
+    ]);
+    setDetail(next);
+    setForm(formFromProduct(next));
+    setGenerations(gen);
+    setHistory(hist);
+    setFieldErrors({});
+  }, []);
+
+  // Filters/page → list.
+  useEffect(() => {
+    void loadList(pageNumber, filters);
+  }, [filters, loadList, pageNumber]);
+
+  // Debounce the search box into the filter the API sees.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setFilters((current) =>
+        current.q === searchInput ? current : { ...current, q: searchInput },
+      );
+      setPageNumber(1);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
+
+  // Keep a valid selection: first row when nothing (or something stale) is selected.
+  useEffect(() => {
+    if (items.length === 0) {
+      setSelectedId(null);
+      return;
+    }
+    if (selectedId !== null && items.some((item) => item.id === selectedId)) return;
+    setSelectedId(items[0].id);
+  }, [items, selectedId]);
+
+  // Selection → detail (+ AI history + status history).
+  useEffect(() => {
+    if (selectedId === null) {
+      setDetail(null);
+      setForm(null);
+      setGenerations([]);
+      setHistory([]);
+      return;
+    }
+    let active = true;
+    void (async () => {
+      try {
+        const [next, gen, hist] = await Promise.all([
+          productApi.get(selectedId),
+          productApi.generations(selectedId),
+          productApi.history(selectedId),
+        ]);
+        if (!active) return;
+        setDetail(next);
+        setForm(formFromProduct(next));
+        setGenerations(gen);
+        setHistory(hist);
+        setFieldErrors({});
+      } catch (caught) {
+        if (active) setError(describeError(caught));
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [selectedId, detailVersion]);
+
+  const onFormChange = (patch: Partial<ListingForm>) => {
+    setForm((current) => (current ? { ...current, ...patch } : current));
+  };
+
+  const dirty = detail !== null && form !== null && isDirty(detail, form);
+
+  /** Persist the form; returns the refreshed draft, or `null` when the save failed. */
+  const save = useCallback(async (): Promise<ProductDetail | null> => {
+    if (!detail || !form) return null;
+    if (!isDirty(detail, form)) return detail;
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await productApi.update(detail.id, payloadFromForm(form));
+      setDetail(updated);
+      setForm(formFromProduct(updated));
+      setFieldErrors({});
+      setNotice("Draft saved.");
+      await refreshList();
+      return updated;
+    } catch (caught) {
+      setFieldErrors(fieldErrorsFrom(caught));
+      setError(describeError(caught));
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  }, [detail, form, refreshList]);
+
+  const approve = useCallback(async () => {
+    if (!detail) return;
+    setBusy(true);
+    setError(null);
+    setFieldErrors({});
+    try {
+      // Save first: validate the draft the operator is looking at, not the stored one.
+      const saved = dirty ? await save() : detail;
+      if (!saved) return;
+      await productApi.approve(saved.id);
+      setNotice(`${saved.sku_code} approved — it has left the review queue.`);
+      await refreshList();
+      reloadDetail();
+    } catch (caught) {
+      setFieldErrors(fieldErrorsFrom(caught));
+      setError(describeError(caught));
+    } finally {
+      setBusy(false);
+    }
+  }, [detail, dirty, refreshList, reloadDetail, save]);
+
+  const transition = useCallback(
+    async (action: "unapprove" | "archive") => {
+      if (!detail) return;
+      setBusy(true);
+      setError(null);
+      setNotice(null);
+      try {
+        if (dirty) {
+          const saved = await save();
+          if (!saved) return;
+        }
+        await productApi[action](detail.id);
+        setNotice(
+          action === "unapprove"
+            ? `${detail.sku_code} is back in the review queue.`
+            : `${detail.sku_code} archived.`,
+        );
+        await refreshList();
+        reloadDetail();
+      } catch (caught) {
+        setError(describeError(caught));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [detail, dirty, refreshList, reloadDetail, save],
+  );
+
+  const generate = useCallback(
+    async (force: boolean) => {
+      if (!detail) return;
+      setGenerating(true);
+      setError(null);
+      setNotice(null);
+      try {
+        if (dirty) {
+          const saved = await save();
+          if (!saved) return;
+        }
+        const result = await productApi.generate(detail.id, force);
+        if (!result.succeeded) {
+          setError(
+            result.generation.error_message ??
+              "The vision model did not return a usable draft; check the generation history.",
+          );
+        } else {
+          setNotice(
+            result.cached
+              ? "Reused the cached AI draft for these exact photos."
+              : `AI draft generated in ${result.generation.latency_ms ?? "?"} ms.`,
+          );
+        }
+        await refreshDetail(detail.id);
+        await refreshList();
+      } catch (caught) {
+        setError(describeError(caught));
+      } finally {
+        setGenerating(false);
+      }
+    },
+    [detail, dirty, refreshDetail, refreshList, save],
+  );
+
+  const applyGeneration = useCallback(
+    async (generationId: number) => {
+      if (!detail) return;
+      setBusy(true);
+      setError(null);
+      setNotice(null);
+      try {
+        await productApi.applyGeneration(detail.id, generationId);
+        await refreshDetail(detail.id);
+        setNotice(`Restored AI draft #${generationId}.`);
+      } catch (caught) {
+        setError(describeError(caught));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [detail, refreshDetail],
+  );
+
+
+  /** Apply a photo mutation response to the open draft without re-fetching everything. */
+  const applyPhotoSet = useCallback((photos: ProductPhotosResponse) => {
+    setDetail((current) =>
+      current === null
+        ? current
+        : {
+            ...current,
+            photos: photos.photos,
+            excluded_photos: photos.excluded_photos,
+            photo_count: photos.photos.length + photos.excluded_photos.length,
+            active_photo_count: photos.photos.length,
+          },
+    );
+  }, []);
+
+  const reorderPhotos = useCallback(
+    async (photoIds: number[]) => {
+      if (!detail) return;
+      setBusy(true);
+      setError(null);
+      try {
+        applyPhotoSet(await productApi.reorderPhotos(detail.id, photoIds));
+        await refreshList();
+      } catch (caught) {
+        setError(describeError(caught));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applyPhotoSet, detail, refreshList],
+  );
+
+  const excludePhoto = useCallback(
+    async (photoId: number) => {
+      if (!detail) return;
+      setBusy(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const result = await productApi.excludePhoto(detail.id, photoId);
+        applyPhotoSet(result);
+        setNotice(
+          result.promoted_photo_id
+            ? "Photo excluded; the next photo is now primary."
+            : "Photo excluded from the listing.",
+        );
+        await refreshList();
+      } catch (caught) {
+        setError(describeError(caught));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applyPhotoSet, detail, refreshList],
+  );
+
+  const restorePhoto = useCallback(
+    async (photoId: number) => {
+      if (!detail) return;
+      setBusy(true);
+      setError(null);
+      setNotice(null);
+      try {
+        applyPhotoSet(await productApi.restorePhoto(detail.id, photoId));
+        setNotice("Photo restored to the end of the listing.");
+        await refreshList();
+      } catch (caught) {
+        setError(describeError(caught));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applyPhotoSet, detail, refreshList],
+  );
+
+  const bulkGenerate = useCallback(async () => {
+    const missing = items
+      .filter((item) => item.status === "DRAFT" && item.ai_generated_at === null)
+      .map((item) => item.id);
+    if (missing.length === 0) {
+      setNotice("Every draft in view already has AI copy.");
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    try {
+      const job = await productApi.createJob(missing);
+      setBulkJob(job);
+      setNotice(`Bulk AI job started for ${job.product_count} product(s).`);
+    } catch (caught) {
+      setError(describeError(caught));
+    }
+  }, [items]);
+
+  // Poll the bulk job until it reaches a terminal state, then refresh what changed.
+  useEffect(() => {
+    if (!bulkJob || bulkJob.status === "DONE" || bulkJob.status === "FAILED") return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const next = await productApi.job(bulkJob.id);
+          if (!active) return;
+          setBulkJob(next);
+          if (next.status === "DONE" || next.status === "FAILED") {
+            setNotice(
+              `Bulk AI finished: ${next.succeeded} drafted, ${next.failed} failed, ` +
+                `${next.provider_calls} model call(s).`,
+            );
+            await refreshList();
+            reloadDetail();
+          }
+        } catch {
+          // The header status pill already reports an unreachable backend; stay quiet.
+        }
+      })();
+    }, JOB_POLL_MS);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [bulkJob, refreshList, reloadDetail, selectedId]);
+
+  // j / k / a — ignored while typing, so the shortcuts never eat a keystroke.
+  useEffect(() => {
+    const handler = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (event.key === "j" || event.key === "k") {
+        const index = items.findIndex((item) => item.id === selectedId);
+        const nextIndex = event.key === "j" ? index + 1 : index - 1;
+        if (nextIndex >= 0 && nextIndex < items.length) {
+          event.preventDefault();
+          setSelectedId(items[nextIndex].id);
+        }
+        return;
+      }
+      if (event.key === "a") {
+        event.preventDefault();
+        void approve();
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [approve, items, selectedId]);
+
+
+  const headerActions = (
+    <span className="hidden items-center gap-1 text-xs text-slate-400 sm:flex">
+      <Kbd>j</Kbd>
+      <Kbd>k</Kbd>
+      <span className="px-1">move</span>
+      <Kbd>a</Kbd>
+      <span className="pl-1">approve</span>
+    </span>
+  );
+
   return (
     <>
       <PageHeader
         title="Review Queue"
         subtitle="Approve or edit the AI-drafted title, description, item specifics and price for each labelled product."
-        badge="Step 4"
+        actions={headerActions}
       />
-      <EmptyState
-        title="No products to review yet"
-        description="This queue fills up after the ingestion watcher (Step 3) groups your photos by SKU label and the vision model (Step 4) drafts the listings."
-        points={[
-          "Photo carousel with the label photo first, plus drag-free reordering",
-          "Editable title, description, item specifics and price (defaults to USED_GOOD)",
-          "Keyboard workflow: j / k to move, a to approve",
-        ]}
-      />
+
+      {error ? <Callout tone="error">{error}</Callout> : null}
+      {notice ? <Callout tone="success">{notice}</Callout> : null}
+
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+        <QueueSidebar
+          items={items}
+          total={total}
+          page={pageNumber}
+          pageSize={PAGE_SIZE}
+          counts={counts}
+          statusFilter={filters.status}
+          search={searchInput}
+          storageBin={filters.storageBin}
+          selectedId={selectedId}
+          loading={listLoading}
+          busy={busy || generating}
+          bulkJob={bulkJob}
+          onStatusFilterChange={(status) => {
+            setPageNumber(1);
+            setFilters((current) => ({ ...current, status }));
+          }}
+          onSearchChange={setSearchInput}
+          onStorageBinChange={(storageBin) => {
+            setPageNumber(1);
+            setFilters((current) => ({ ...current, storageBin }));
+          }}
+          onSelect={setSelectedId}
+          onPageChange={setPageNumber}
+          onBulkGenerate={() => {
+            void bulkGenerate();
+          }}
+        />
+
+        <main className="min-w-0 flex-1 space-y-4">
+          {detail === null || form === null ? (
+            listLoading ? (
+              <div className="rounded-xl border border-slate-200 bg-white px-4 py-16 text-center text-sm text-slate-400">
+                Loading the queue…
+              </div>
+            ) : (
+              <EmptyState
+                title={
+                  filters.status === "DRAFT"
+                    ? "Nothing waiting for review"
+                    : "No products match these filters"
+                }
+                description="Drafts appear here as soon as the ingestion watcher groups your photos by SKU label. Clear the search or switch the status filter to see other products."
+                points={[
+                  "Photo carousel with one-click primary, exclude and restore",
+                  "Editable title, description, item specifics and price",
+                  "Approve validates the draft and shows field errors inline",
+                ]}
+              />
+            )
+          ) : (
+            <>
+              <PhotoCarousel
+                photos={detail.photos}
+                excludedPhotos={detail.excluded_photos}
+                busy={busy}
+                onReorder={(photoIds) => {
+                  void reorderPhotos(photoIds);
+                }}
+                onExclude={(photoId) => {
+                  void excludePhoto(photoId);
+                }}
+                onRestore={(photoId) => {
+                  void restorePhoto(photoId);
+                }}
+              />
+              {fieldErrors.photos ? (
+                <p className="-mt-2 text-xs text-rose-600">{fieldErrors.photos}</p>
+              ) : null}
+              <ListingEditor
+                product={detail}
+                form={form}
+                fieldErrors={fieldErrors}
+                history={history}
+                generations={generations}
+                busy={busy || generating}
+                saving={saving}
+                generating={generating}
+                dirty={dirty}
+                onFormChange={onFormChange}
+                onSave={() => {
+                  void save();
+                }}
+                onApprove={() => {
+                  void approve();
+                }}
+                onUnapprove={() => {
+                  void transition("unapprove");
+                }}
+                onArchive={() => {
+                  void transition("archive");
+                }}
+                onGenerate={(force) => {
+                  void generate(force);
+                }}
+                onApplyGeneration={(generationId) => {
+                  void applyGeneration(generationId);
+                }}
+              />
+            </>
+          )}
+        </main>
+      </div>
     </>
   );
 }
+
+function Callout({ tone, children }: { tone: "error" | "success"; children: string }) {
+  const styles =
+    tone === "error"
+      ? "border-rose-200 bg-rose-50 text-rose-700"
+      : "border-emerald-200 bg-emerald-50 text-emerald-700";
+  return (
+    <div role="status" className={`mb-4 rounded-lg border px-3 py-2 text-sm ${styles}`}>
+      {children}
+    </div>
+  );
+}
+
+function Kbd({ children }: { children: string }) {
+  return (
+    <kbd className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
+      {children}
+    </kbd>
+  );
+}
+
+

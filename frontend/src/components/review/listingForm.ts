@@ -1,0 +1,90 @@
+/**
+ * The editable half of a draft, and the translation to/from the API payload.
+ *
+ * The form state is deliberately all strings (plus integer cents) because that is what
+ * inputs hold: converting once, at the boundary, keeps "clear this field" unambiguous —
+ * the API distinguishes `null` (clear) from absent (leave alone), and an empty input means
+ * clear.
+ */
+
+import type { ProductDetail, ProductUpdatePayload } from "../../api/types";
+
+import { cleanSpecifics, emptyToNull } from "./reviewOptions";
+
+export interface ListingForm {
+  title: string;
+  description: string;
+  brand: string;
+  productCode: string;
+  categoryId: string;
+  categoryName: string;
+  conditionCode: string;
+  priceCents: number | null;
+  storageBin: string;
+  notes: string;
+  itemSpecifics: Record<string, string>;
+}
+
+/** Only string aspects survive the JSON round trip from the API's `dict[str, Any]`. */
+function specificStrings(raw: Record<string, unknown>): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw ?? {})) {
+    result[key] = value === null || value === undefined ? "" : String(value);
+  }
+  return result;
+}
+
+export function formFromProduct(product: ProductDetail): ListingForm {
+  return {
+    title: product.title ?? "",
+    description: product.description ?? "",
+    brand: product.brand ?? "",
+    productCode: product.product_code ?? "",
+    categoryId: product.category_id ?? "",
+    categoryName: product.category_name ?? "",
+    conditionCode: product.condition_code ?? "",
+    priceCents: product.price_cents,
+    storageBin: product.storage_bin ?? "",
+    notes: product.notes ?? "",
+    itemSpecifics: specificStrings(product.item_specifics),
+  };
+}
+
+/**
+ * Build the `PATCH` body. Every editable field is sent on purpose: a save is a
+ * "make the draft look like this form" operation, so a cleared bin really is cleared.
+ */
+export function payloadFromForm(form: ListingForm): ProductUpdatePayload {
+  return {
+    title: form.title.trim(),
+    description: emptyToNull(form.description),
+    brand: emptyToNull(form.brand),
+    product_code: emptyToNull(form.productCode),
+    category_id: emptyToNull(form.categoryId),
+    category_name: emptyToNull(form.categoryName),
+    condition_code: emptyToNull(form.conditionCode),
+    price_cents: form.priceCents,
+    storage_bin: emptyToNull(form.storageBin),
+    notes: emptyToNull(form.notes),
+    item_specifics: cleanSpecifics(form.itemSpecifics),
+  };
+}
+
+/** `true` when the form differs from what the server last returned. */
+export function isDirty(product: ProductDetail, form: ListingForm): boolean {
+  const saved = formFromProduct(product);
+  if (saved.title !== form.title.trim()) return true;
+  if (saved.description !== form.description) return true;
+  if (saved.brand !== form.brand) return true;
+  if (saved.productCode !== form.productCode) return true;
+  if (saved.categoryId !== form.categoryId) return true;
+  if (saved.categoryName !== form.categoryName) return true;
+  if (saved.conditionCode !== form.conditionCode) return true;
+  if (saved.priceCents !== form.priceCents) return true;
+  if (saved.storageBin !== form.storageBin) return true;
+  if (saved.notes !== form.notes) return true;
+  return (
+    JSON.stringify(cleanSpecifics(saved.itemSpecifics)) !==
+    JSON.stringify(cleanSpecifics(form.itemSpecifics))
+  );
+}
