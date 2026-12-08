@@ -1,0 +1,280 @@
+"""Product schemas — the shared read/write shape of a listing draft.
+
+Step 4 introduces these so the AI endpoints can hand a finished draft back to the caller
+without inventing a second DTO; Step 5's review queue and Step 6's publisher reuse them.
+
+``ProductRead`` mirrors every ``products`` column (the UI needs one row to render the whole
+review card), while ``ProductUpdate`` is the human-edit surface: every field optional, so a
+``PATCH`` only touches what the caller sent.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from app.db.enums import AiGenerationStatus, AiTrigger, ProductStatus, StatusActor
+from app.schemas.common import UtcDatetime
+from app.schemas.photo import PhotoRead
+
+#: eBay caps a listing title at 80 characters — reject longer drafts at the door.
+TITLE_MAX_CHARS = 80
+
+#: Reusable constrained strings (kept as aliases so the field list stays readable).
+TitleStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=TITLE_MAX_CHARS)]
+ShortStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]
+IdStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=32)]
+ConditionStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
+BinStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
+CurrencyStr = Annotated[
+    str, StringConstraints(strip_whitespace=True, to_upper=True, min_length=3, max_length=3)
+]
+
+
+class ProductRead(BaseModel):
+    """A product draft exactly as stored (denormalised from the newest generation)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    sku_id: int
+    sku_code: str
+    status: ProductStatus
+
+    # --- Listing copy ----------------------------------------------------
+    title: str | None = None
+    description: str | None = None
+    brand: str | None = None
+    product_code: str | None = None
+
+    # --- eBay taxonomy ---------------------------------------------------
+    category_id: str | None = None
+    category_name: str | None = None
+    category_path: str | None = None
+    item_specifics: dict[str, Any] = Field(default_factory=dict)
+
+    # --- Condition / pricing ---------------------------------------------
+    condition_code: str | None = None
+    condition_description: str | None = None
+    price_cents: int | None = None
+    currency: str = "USD"
+    quantity: int = 1
+
+    # --- Physical storage / eBay identifiers -----------------------------
+    storage_bin: str | None = None
+    ebay_offer_id: str | None = None
+    ebay_listing_id: str | None = None
+    ebay_marketplace_id: str | None = None
+
+    # --- Lifecycle -------------------------------------------------------
+    published_at: UtcDatetime | None = None
+    sold_at: UtcDatetime | None = None
+    ended_at: UtcDatetime | None = None
+    last_ebay_sync_at: UtcDatetime | None = None
+    ai_generated_at: UtcDatetime | None = None
+    archived_at: UtcDatetime | None = None
+
+    notes: str | None = None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+
+
+class ProductUpdate(BaseModel):
+    """The fields a human may edit on a draft (``PATCH /products/{id}`` in Step 5)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: TitleStr | None = None
+    description: str | None = None
+    brand: ShortStr | None = None
+    product_code: ShortStr | None = None
+
+    category_id: IdStr | None = None
+    category_name: str | None = None
+    category_path: str | None = None
+    item_specifics: dict[str, str] | None = None
+
+    condition_code: ConditionStr | None = None
+    condition_description: str | None = None
+    price_cents: Annotated[int, Field(ge=0)] | None = None
+    currency: CurrencyStr | None = None
+    quantity: Annotated[int, Field(ge=1)] | None = None
+
+    storage_bin: BinStr | None = None
+    notes: str | None = None
+
+    def changes(self) -> dict[str, Any]:
+        """Only the fields the caller actually sent (``exclude_unset`` semantics)."""
+        return self.model_dump(exclude_unset=True)
+
+
+# --------------------------------------------------------------------------- #
+# Review queue (Step 5)
+# --------------------------------------------------------------------------- #
+class ProductListItem(BaseModel):
+    """One row of the review queue / product table.
+
+    Deliberately smaller than :class:`ProductRead`: the queue renders dozens of rows and
+    only needs the fields an operator scans (title, price, bin, AI state) plus enough photo
+    metadata to show a thumbnail.
+    """
+
+    id: int
+    sku_id: int
+    sku_code: str
+    status: ProductStatus
+
+    title: str | None = None
+    brand: str | None = None
+    product_code: str | None = None
+    category_id: str | None = None
+    category_name: str | None = None
+    condition_code: str | None = None
+    price_cents: int | None = None
+    currency: str = "USD"
+    storage_bin: str | None = None
+
+    photo_count: int = 0
+    active_photo_count: int = 0
+    primary_photo_id: int | None = None
+
+    ai_generated_at: UtcDatetime | None = None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+
+    @classmethod
+    def from_product(
+        cls,
+        product: Any,
+        *,
+        photo_count: int = 0,
+        active_photo_count: int = 0,
+        primary_photo_id: int | None = None,
+    ) -> ProductListItem:
+        """Build the row from the ORM product plus its aggregated photo counters."""
+        return cls(
+            id=product.id,
+            sku_id=product.sku_id,
+            sku_code=product.sku_code,
+            status=product.status,
+            title=product.title,
+            brand=product.brand,
+            product_code=product.product_code,
+            category_id=product.category_id,
+            category_name=product.category_name,
+            condition_code=product.condition_code,
+            price_cents=product.price_cents,
+            currency=product.currency,
+            storage_bin=product.storage_bin,
+            photo_count=photo_count,
+            active_photo_count=active_photo_count,
+            primary_photo_id=primary_photo_id,
+            ai_generated_at=product.ai_generated_at,
+            created_at=product.created_at,
+            updated_at=product.updated_at,
+        )
+
+
+class ProductPage(BaseModel):
+    """Paged product list (``GET /api/v1/products``)."""
+
+    items: list[ProductListItem]
+    total: int
+    page: int
+    page_size: int
+
+
+class AiGenerationSummary(BaseModel):
+    """The newest ``ai_generations`` row for a product, as the editor shows it."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    status: AiGenerationStatus
+    triggered_by: AiTrigger
+    provider: str
+    model: str
+    prompt_version: str | None = None
+    latency_ms: int | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    created_at: UtcDatetime
+
+
+class ProductDetail(ProductRead):
+    """A full draft: every column plus ordered photos and the latest generation."""
+
+    photos: list[PhotoRead] = Field(default_factory=list)
+    excluded_photos: list[PhotoRead] = Field(default_factory=list)
+    latest_generation: AiGenerationSummary | None = None
+    photo_count: int = 0
+    active_photo_count: int = 0
+
+
+class PhotoOrderUpdate(BaseModel):
+    """Body for ``PUT /api/v1/products/{id}/photos/order``.
+
+    A ``PUT`` replaces the whole order, so the list must name every active photo exactly
+    once; anything else is rejected instead of silently re-numbering a subset.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    photo_ids: list[int] = Field(default_factory=list)
+
+
+class ProductPhotosResponse(BaseModel):
+    """The photo set of one product after a reorder/exclude/restore."""
+
+    product_id: int
+    photos: list[PhotoRead] = Field(default_factory=list)
+    excluded_photos: list[PhotoRead] = Field(default_factory=list)
+
+
+class PhotoMutationResponse(ProductPhotosResponse):
+    """``ProductPhotosResponse`` plus what just changed (and any promoted primary)."""
+
+    photo: PhotoRead
+    promoted_photo_id: int | None = Field(
+        None, description="Photo made primary because the previous primary was excluded"
+    )
+
+
+class StatusHistoryRead(BaseModel):
+    """One ``product_status_history`` row."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    product_id: int
+    from_status: ProductStatus | None = None
+    to_status: ProductStatus
+    reason: str | None = None
+    actor: StatusActor
+    created_at: UtcDatetime
+
+
+class ProductActionResponse(BaseModel):
+    """Result of approve / unapprove / archive: the product and the history row it wrote."""
+
+    product: ProductRead
+    history: StatusHistoryRead
+
+
+class ReviewQueueCounts(BaseModel):
+    """Badge counts for the queue sidebar (global, not per page)."""
+
+    draft_count: int = 0
+    draft_missing_ai_count: int = 0
+    approved_count: int = 0
+
+
+class ReviewQueueResponse(BaseModel):
+    """``GET /api/v1/review-queue``: FIFO drafts plus the summary counts."""
+
+    items: list[ProductListItem]
+    total: int
+    page: int
+    page_size: int
+    counts: ReviewQueueCounts

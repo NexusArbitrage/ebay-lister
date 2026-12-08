@@ -1,0 +1,280 @@
+"""The prompt renderer and the deterministic post-processor (PLAN.md §5.2 / §5.3).
+
+Pure functions on purpose: no database, no network, no FastAPI. If a rule can only be
+upheld by the model's goodwill it is not tested here — those live in
+:func:`app.services.vision.prompts.enforce_listing_rules` and that is exactly what these
+tests pin down.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+from app.services.vision.base import ListingContext, VisionResult
+from app.services.vision.prompts import (
+    DEFAULT_SEO_RULES,
+    PROMPT_VERSION,
+    TEMPLATE_NAME,
+    build_response_schema,
+    enforce_listing_rules,
+    normalise_seo_rules,
+    render_prompt,
+    render_rule_instructions,
+)
+
+
+def result(**overrides: Any) -> VisionResult:
+    """A model answer with everything filled in, so each test can vary one field."""
+    payload: dict[str, Any] = {
+        "title": "Screen Stars Vintage Band Tee Black Cotton Large",
+        "description": "Black cotton t-shirt with a printed band graphic.\n\nSingle stitch hems.",
+        "brand": "Screen Stars",
+        "category_suggestion": "Men's T-Shirts",
+        "item_specifics": {"Type": "T-Shirt", "Size": "L"},
+        "suggested_condition_code": "USED_GOOD",
+        "confidence": 0.8,
+    }
+    payload.update(overrides)
+    return VisionResult.model_validate(payload)
+
+
+def context(**overrides: Any) -> ListingContext:
+    """A listing context with every optional block filled in."""
+    payload: dict[str, Any] = {
+        "sku_code": "SKU-0001",
+        "seo_rules": dict(DEFAULT_SEO_RULES),
+        "notes": "small repair at the left cuff",
+        "product_code": "774920",
+        "category_hints": ("Men's T-Shirts", "Vintage Tees"),
+        "photo_count": 2,
+    }
+    payload.update(overrides)
+    return ListingContext(**payload)
+
+
+# --------------------------------------------------------------------------- #
+# Rule normalisation
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("junk", [None, "nonsense", 42, [], {"title_max_chars": "wide"}])
+def test_normalise_falls_back_to_defaults_for_unusable_values(junk: Any) -> None:
+    assert normalise_seo_rules(junk) == DEFAULT_SEO_RULES
+
+
+def test_normalise_clamps_and_coerces_every_field() -> None:
+    rules = normalise_seo_rules(
+        {
+            "title_max_chars": 5,  # below the floor
+            "seo_optimize": "yes",  # not a bool, ignored
+            "forbid_box_mentions": False,
+            "banned_words": ["  Replica ", "", 7],
+        }
+    )
+
+    assert rules["title_max_chars"] == 20
+    assert rules["seo_optimize"] is DEFAULT_SEO_RULES["seo_optimize"]
+    assert rules["forbid_box_mentions"] is False
+    assert rules["banned_words"] == ["replica", "7"]
+    assert normalise_seo_rules({"title_max_chars": 500})["title_max_chars"] == 80
+
+
+def test_rule_instructions_track_the_toggles() -> None:
+    default = render_rule_instructions(DEFAULT_SEO_RULES)
+    assert "at most 80 characters" in default
+    assert "- SEO:" in default
+    assert "never mention the box" in default
+    assert "never use rep, replica" in default
+    assert "bare number" in default
+
+    stripped = render_rule_instructions(
+        {
+            **DEFAULT_SEO_RULES,
+            "title_max_chars": 60,
+            "seo_optimize": False,
+            "forbid_box_mentions": False,
+            "forbid_condition_words_in_description": False,
+            "omit_condition_section_unless_flawed": False,
+            "banned_words": [],
+            "append_bare_product_code": False,
+        }
+    )
+    assert "at most 60 characters" in stripped
+    assert "- SEO:" not in stripped
+    assert "never mention the box" not in stripped
+    assert "Condition wording" not in stripped
+    assert "Condition section" not in stripped
+    assert "Banned words" not in stripped
+    assert "bare number" not in stripped
+
+
+# --------------------------------------------------------------------------- #
+# Rendering
+# --------------------------------------------------------------------------- #
+def test_render_prompt_falls_back_to_the_builtin_template() -> None:
+    rendered = render_prompt(None, context())
+
+    assert rendered.prompt_version == PROMPT_VERSION
+    assert rendered.template_name == TEMPLATE_NAME
+    assert rendered.template_id is None
+    assert rendered.model is None
+    assert rendered.provider is None
+
+    prompt = rendered.user_prompt
+    assert "2 images" in prompt
+    assert "SKU: SKU-0001" in prompt
+    assert "Product code (printed on the item or its packaging): 774920" in prompt
+    assert "Seller's notes — treat as fact" in prompt
+    assert "Categories this seller has used recently: Men's T-Shirts, Vintage Tees" in prompt
+    assert rendered.rule_instructions in prompt
+    assert "Return the JSON object now." in prompt
+    assert "You are a meticulous eBay listing specialist" in rendered.system_prompt
+
+    # The schema is the one the provider is asked to honour.
+    assert rendered.response_schema["required"] == [
+        "title",
+        "description",
+        "item_specifics",
+        "confidence",
+    ]
+
+
+def test_render_prompt_omits_empty_blocks() -> None:
+    rendered = render_prompt(
+        None,
+        context(notes="   ", product_code=None, category_hints=(), photo_count=1),
+    )
+
+    assert "Seller's notes" not in rendered.user_prompt
+    assert "Product code (printed on the item" not in rendered.user_prompt
+    assert "Categories this seller has used recently" not in rendered.user_prompt
+    assert "1 image," in rendered.user_prompt  # singular, and not "1 images"
+
+
+@dataclass
+class StoredTemplate:
+    """Stand-in for a ``prompt_templates`` row (rendering only reads attributes)."""
+
+    system_prompt: str = "Custom system prompt."
+    user_prompt_template: str = "{sku_code} | {photo_count} | {nope} | {rule_instructions}"
+    response_schema: dict[str, Any] = None  # type: ignore[assignment]
+    version: str = "v7"
+    name: str = "custom"
+    provider: str = "gemini"
+    model: str = "gemini-2.5-flash"
+    id: int = 42
+
+
+def test_render_prompt_uses_a_stored_template_and_ignores_unknown_placeholders() -> None:
+    rendered = render_prompt(StoredTemplate(), context())
+
+    assert rendered.template_id == 42
+    assert rendered.template_name == "custom"
+    assert rendered.prompt_version == "v7"
+    assert rendered.model == "gemini-2.5-flash"
+    assert rendered.provider == "gemini"
+    assert rendered.system_prompt == "Custom system prompt."
+    assert rendered.user_prompt.startswith("SKU-0001 | 2 images |  | ")
+    # An empty response_schema column falls back to the built-in contract.
+    assert rendered.response_schema == build_response_schema()
+
+
+def test_render_prompt_survives_a_broken_template() -> None:
+    broken = StoredTemplate(user_prompt_template="Write the listing for {sku_code", version="")
+
+    rendered = render_prompt(broken, context())
+
+    # Unbalanced braces: the raw template is passed through rather than raising.
+    assert rendered.user_prompt == "Write the listing for {sku_code"
+    assert rendered.prompt_version == PROMPT_VERSION
+
+
+def test_build_response_schema_returns_an_independent_copy() -> None:
+    first = build_response_schema()
+    first["required"].append("brand")
+    first["properties"]["title"]["type"] = "integer"
+
+    assert "brand" not in build_response_schema()["required"]
+    assert build_response_schema()["properties"]["title"]["type"] == "string"
+
+
+# --------------------------------------------------------------------------- #
+# Enforcement
+# --------------------------------------------------------------------------- #
+def test_title_is_clamped_on_a_word_boundary() -> None:
+    draft = result(title="Vintage Band Graphic T-Shirt Black Cotton Short Sleeve Tee")
+    rules = {**DEFAULT_SEO_RULES, "title_max_chars": 40}
+
+    title = enforce_listing_rules(draft, rules).title
+
+    assert len(title) <= 40
+    assert title == "Vintage Band Graphic T-Shirt Black"
+
+
+def test_title_shorter_than_the_limit_is_only_tidied() -> None:
+    draft = result(title="  Oversized   Wool   Coat  ")
+
+    assert enforce_listing_rules(draft, DEFAULT_SEO_RULES).title == "Oversized Wool Coat"
+
+
+def test_banned_words_are_removed_whole_word_only() -> None:
+    draft = result(
+        brand="Replica",
+        description="Replica of a 1978 tour shirt. Reproduction print, not an original.",
+    )
+
+    cleaned = enforce_listing_rules(draft, DEFAULT_SEO_RULES)
+
+    assert cleaned.title == "Screen Stars Vintage Band Tee Black Cotton Large"
+    assert "Replica of" not in cleaned.description
+    assert cleaned.description.startswith("of a 1978 tour shirt.")
+    # "Reproduction" merely contains "rep" — a whole-word rule must leave it alone.
+    assert "Reproduction print" in cleaned.description
+    assert cleaned.brand is None  # a banned word must not survive as the brand
+
+
+def test_product_code_is_appended_bare_exactly_once() -> None:
+    draft = result(
+        description="Black cotton tee.\n\nProduct code: 774920\n\nSingle stitch hems.",
+    )
+
+    description = enforce_listing_rules(draft, DEFAULT_SEO_RULES, "774920").description
+
+    assert description.count("774920") == 1
+    assert description.endswith("\n\n774920")
+    assert "Product code" not in description
+    assert "Single stitch hems." in description
+
+
+def test_product_code_is_quietly_dropped_when_the_rule_is_off() -> None:
+    rules = {**DEFAULT_SEO_RULES, "append_bare_product_code": False}
+    draft = result(description="Black cotton tee.\n\nProduct code: 774920")
+
+    description = enforce_listing_rules(draft, rules, "774920").description
+
+    assert description == "Black cotton tee.\n\nProduct code: 774920"
+
+
+def test_no_product_code_means_no_footer() -> None:
+    draft = result(description="Black cotton tee.")
+
+    assert enforce_listing_rules(draft, DEFAULT_SEO_RULES, None).description == "Black cotton tee."
+    assert enforce_listing_rules(draft, DEFAULT_SEO_RULES, "  ").description == "Black cotton tee."
+
+
+def test_enforcement_is_idempotent() -> None:
+    draft = result(
+        title=(
+            "Replica Screen Stars Vintage Band Graphic T-Shirt Black Cotton Short Sleeve Tee 1982"
+        ),
+        description="Replica tee.\n\nProduct code: 774920\n\nLight wear to the print.",
+        brand="Replica",
+    )
+    rules = {**DEFAULT_SEO_RULES, "title_max_chars": 45}
+
+    once = enforce_listing_rules(draft, rules, "774920")
+    twice = enforce_listing_rules(once, rules, "774920")
+
+    assert once == twice
+    assert len(once.title) <= 45
+    assert once.description.endswith("\n\n774920")

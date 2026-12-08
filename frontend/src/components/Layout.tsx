@@ -29,8 +29,9 @@ export function Layout() {
       </div>
 
       <footer className="border-t border-slate-200 bg-white px-4 py-3 text-xs text-slate-400 sm:px-6">
-        Phase 1 · Steps 1–2 — SKU labels are live. Ingestion, AI generation and eBay
-        publishing are not wired up yet.
+        Phase 1 · Module 5 — the full pipeline is live: QR labels → ingestion → AI drafts →
+        review → R2 hosting → chunked eBay publishing. Webhooks and the listings dashboard
+        arrive in Phase 2.
       </footer>
     </div>
   );

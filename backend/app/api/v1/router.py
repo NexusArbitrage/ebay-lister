@@ -4,10 +4,30 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from app.api.v1 import health, webhooks
+from app.api.v1 import (
+    ai,
+    ebay,
+    health,
+    ingest,
+    media,
+    products,
+    publish,
+    settings,
+    skus,
+    webhooks,
+)
 
 api_router = APIRouter()
 api_router.include_router(health.router)
+api_router.include_router(skus.router)
+api_router.include_router(ingest.router)
+api_router.include_router(media.router)
+api_router.include_router(products.router)
+#: Phase 2 stubs (``/ebay/notifications``, ``/listings``) stay 501 until Phase 2.
 api_router.include_router(webhooks.router)
+api_router.include_router(ai.router)
+api_router.include_router(ebay.router)
+api_router.include_router(publish.router)
+api_router.include_router(settings.router)
 
 __all__ = ["api_router"]

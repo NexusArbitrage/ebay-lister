@@ -1,0 +1,1076 @@
+"""The publisher: estimate → R2 → three chunked bulk stages → per-item ledger.
+
+This is the module that makes PLAN.md's call-efficiency claim true and observable:
+
+* ``estimate`` is pure local arithmetic — ``3 × ⌈N / 25⌉`` eBay calls plus one R2 PUT per
+  photo that is not cached yet;
+* a **dry run** executes the whole pipeline in memory (validation, policy resolution, payload
+  mapping, chunk simulation) and writes ``actual_ebay_calls = estimated_ebay_calls`` while
+  making **zero** network calls;
+* a **live run** uploads photos, then calls the three bulk endpoints, recording eBay's
+  per-item status and errors on ``publish_items`` as it goes (D12). One rejected item never
+  aborts the run: the others publish and ``retry-failed`` re-attempts just the failures.
+
+Runs are two-phase so the API can answer ``202`` + a run id (PLAN.md §4): :func:`plan_run`
+persists the ledger row, :func:`execute_run` does the work in its own session (safe for a
+background thread), and :func:`run_publish` is the synchronous convenience wrapper the tests
+and the single-product endpoint use.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings, get_settings
+from app.core.exceptions import AppError, ConflictError, NotFoundError, ValidationAppError
+from app.core.logging import get_logger
+from app.core.paths import DataPaths, get_data_paths
+from app.db.base import session_scope, utcnow
+from app.db.enums import (
+    OfferStatus,
+    PhotoStatus,
+    ProductStatus,
+    PublishItemStatus,
+    PublishRunMode,
+    PublishRunStatus,
+    PublishStage,
+    StatusActor,
+)
+from app.models.ebay import ProductListing
+from app.models.photo import Photo
+from app.models.product import Product
+from app.models.publish import PublishItem, PublishRun
+from app.services import approval_service, image_service, listing_service
+from app.services.ebay import chunking, inventory, mapper, offers
+from app.services.ebay.bulk import BulkItemResult
+from app.services.ebay.client import EbayClient
+from app.services.storage import ObjectStorage, build_key, get_object_storage, guess_content_type
+from app.services.storage.base import StorageError
+
+logger = get_logger("ebay.publisher")
+
+#: Statuses a product may be in when it is named explicitly (a retry targets the failures).
+PUBLISHABLE_STATUSES: tuple[ProductStatus, ...] = (
+    ProductStatus.APPROVED,
+    ProductStatus.PUBLISH_FAILED,
+)
+
+#: Reasons recorded on SKIPPED items.
+SKIP_ALREADY_PUBLISHED = "Already published."
+SKIP_STATUS_TEMPLATE = "{status} products cannot be published."
+
+#: Local (non-eBay) failure codes stored in ``publish_items.ebay_errors``.
+ERROR_APPROVAL_FAILED = "APPROVAL_VALIDATION_FAILED"
+ERROR_IMAGE_UPLOAD = "IMAGE_UPLOAD_FAILED"
+ERROR_NO_IMAGES = "NO_IMAGES_TO_PUBLISH"
+ERROR_POLICIES = mapper.POLICIES_UNRESOLVED_CODE
+ERROR_MAPPING = "PAYLOAD_MAPPING_FAILED"
+ERROR_MISSING_OFFER_ID = "OFFER_ID_MISSING"
+ERROR_MISSING_LISTING_ID = "LISTING_ID_MISSING"
+
+
+@dataclass(frozen=True, slots=True)
+class PublishEstimate:
+    """What a run would cost, in eBay calls and R2 uploads."""
+
+    items: int
+    image_uploads: int
+    inventory_calls: int
+    offer_calls: int
+    publish_calls: int
+    total_ebay_calls: int
+    chunk_size: int
+    product_ids: list[int] = field(default_factory=list)
+    #: Products that were named but will not be touched, with the reason.
+    skipped: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class PublishSelection:
+    """Eligible products plus everything that was filtered out (and why)."""
+
+    products: list[Product]
+    skipped: list[tuple[Product, str]] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+# Selection & estimate
+# --------------------------------------------------------------------------- #
+def select_products(
+    db: Session,
+    *,
+    product_ids: list[int] | None = None,
+    all_approved: bool = False,
+) -> PublishSelection:
+    """Resolve the run's product set.
+
+    ``all_approved`` means exactly what it says: every ``APPROVED`` product, oldest first, so
+    two consecutive runs publish in a predictable order. Explicit ids are allowed to name a
+    ``PUBLISH_FAILED`` product (that is what a retry does); ``PUBLISHED`` and unpublishable
+    statuses are recorded as skipped instead of silently ignored.
+    """
+    unique_ids = list(dict.fromkeys(int(pid) for pid in (product_ids or [])))
+    if not unique_ids and not all_approved:
+        raise ValidationAppError(
+            "Select products to publish, or set all_approved.",
+            code="NO_PRODUCTS_SELECTED",
+        )
+
+    if all_approved:
+        products = list(
+            db.scalars(
+                select(Product).where(Product.status == ProductStatus.APPROVED).order_by(Product.id)
+            )
+        )
+        if unique_ids:
+            # An explicit list narrows the approved set rather than widening it.
+            allowed = set(unique_ids)
+            products = [product for product in products if product.id in allowed]
+        return PublishSelection(products=products)
+
+    eligible: list[Product] = []
+    skipped: list[tuple[Product, str]] = []
+    for product_id in unique_ids:
+        product = listing_service.get_product(db, product_id)
+        if product.status is ProductStatus.PUBLISHED:
+            skipped.append((product, SKIP_ALREADY_PUBLISHED))
+        elif product.status in PUBLISHABLE_STATUSES:
+            eligible.append(product)
+        else:
+            skipped.append((product, SKIP_STATUS_TEMPLATE.format(status=product.status.value)))
+    return PublishSelection(products=eligible, skipped=skipped)
+
+
+def listing_photos(db: Session, product: Product, settings: Settings | None = None) -> list[Photo]:
+    """The photos that will be sent to eBay, in order and capped at the image limit."""
+    resolved = settings or get_settings()
+    ordered = mapper.order_photos_for_listing(listing_service.active_photos(db, product))
+    return ordered[: max(1, int(resolved.ebay_max_images_per_listing))]
+
+
+def pending_image_count(db: Session, product: Product, settings: Settings | None = None) -> int:
+    """Photos that still need an R2 PUT (already-hosted ones are free)."""
+    return sum(
+        1 for photo in listing_photos(db, product, settings) if not (photo.r2_url or "").strip()
+    )
+
+
+def estimate_publish(
+    db: Session,
+    *,
+    product_ids: list[int] | None = None,
+    all_approved: bool = False,
+    settings: Settings | None = None,
+) -> PublishEstimate:
+    """The banner numbers: items, R2 uploads and **exactly** ``3 × ⌈N/25⌉`` eBay calls."""
+    resolved = settings or get_settings()
+    selection = select_products(db, product_ids=product_ids, all_approved=all_approved)
+    return _estimate_for(db, selection, resolved)
+
+
+def _estimate_for(db: Session, selection: PublishSelection, settings: Settings) -> PublishEstimate:
+    """Shared by the estimate endpoint and :func:`plan_run` (one definition of the maths)."""
+    chunk_size = chunking.resolve_chunk_size(settings)
+    items = len(selection.products)
+    image_uploads = sum(
+        pending_image_count(db, product, settings) for product in selection.products
+    )
+    inventory_calls = chunking.chunk_count(items, chunk_size)
+    offer_calls = chunking.chunk_count(items, chunk_size)
+    publish_calls = chunking.chunk_count(items, chunk_size)
+
+    return PublishEstimate(
+        items=items,
+        image_uploads=image_uploads,
+        inventory_calls=inventory_calls,
+        offer_calls=offer_calls,
+        publish_calls=publish_calls,
+        total_ebay_calls=inventory_calls + offer_calls + publish_calls,
+        chunk_size=chunk_size,
+        product_ids=[product.id for product in selection.products],
+        skipped=[
+            {"product_id": product.id, "sku_code": product.sku_code, "reason": reason}
+            for product, reason in selection.skipped
+        ],
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Run creation
+# --------------------------------------------------------------------------- #
+def plan_run(
+    db: Session,
+    *,
+    product_ids: list[int] | None = None,
+    all_approved: bool = False,
+    dry_run: bool = False,
+    trigger: str = "UI",
+    settings: Settings | None = None,
+) -> PublishRun:
+    """Persist the ledger row and its items, without touching R2 or eBay.
+
+    ``trigger`` (``UI`` / ``RETRY``) is stored inside the ``filter`` JSON because Phase 1's
+    ``publish_runs`` table has no separate column for it — the ledger stays truthful without a
+    migration that Phase 2 would have to undo.
+    """
+    resolved = settings or get_settings()
+    selection = select_products(db, product_ids=product_ids, all_approved=all_approved)
+    if not selection.products and not selection.skipped:
+        raise ValidationAppError(
+            "There are no approved products to publish yet.",
+            code="NO_APPROVED_PRODUCTS",
+        )
+
+    estimate = _estimate_for(db, selection, resolved)
+    run = PublishRun(
+        mode=PublishRunMode.DRY_RUN if dry_run else PublishRunMode.LIVE,
+        status=PublishRunStatus.PENDING,
+        request_filter={
+            "product_ids": [product.id for product in selection.products],
+            "all_approved": bool(all_approved),
+            "trigger": trigger,
+        },
+        requested_product_count=len(selection.products),
+        chunk_size=estimate.chunk_size,
+        estimated_ebay_calls=estimate.total_ebay_calls,
+    )
+    db.add(run)
+    db.flush()
+
+    for product in selection.products:
+        db.add(
+            PublishItem(
+                run_id=run.id,
+                product_id=product.id,
+                stage=PublishStage.IMAGE_UPLOAD,
+                status=PublishItemStatus.PENDING,
+            )
+        )
+    for product, reason in selection.skipped:
+        db.add(
+            PublishItem(
+                run_id=run.id,
+                product_id=product.id,
+                stage=PublishStage.DONE,
+                status=PublishItemStatus.SKIPPED,
+                ebay_errors=[{"code": "SKIPPED", "message": reason}],
+                finished_at=utcnow(),
+            )
+        )
+    db.flush()
+    logger.info(
+        "Planned publish run %s (%s, %s items, %s estimated calls)",
+        run.id,
+        run.mode.value,
+        len(selection.products),
+        run.estimated_ebay_calls,
+    )
+    return run
+
+
+def run_publish(
+    db: Session,
+    *,
+    product_ids: list[int] | None = None,
+    all_approved: bool = False,
+    dry_run: bool = False,
+    trigger: str = "UI",
+    settings: Settings | None = None,
+    storage: ObjectStorage | None = None,
+    client: EbayClient | None = None,
+) -> PublishRun:
+    """Plan **and** execute a run in the caller's session (tests, single-product publish)."""
+    run = plan_run(
+        db,
+        product_ids=product_ids,
+        all_approved=all_approved,
+        dry_run=dry_run,
+        trigger=trigger,
+        settings=settings,
+    )
+    return execute_run_in_session(db, run, settings=settings, storage=storage, client=client)
+
+
+def execute_run(
+    run_id: int,
+    *,
+    settings: Settings | None = None,
+    storage: ObjectStorage | None = None,
+    client: EbayClient | None = None,
+) -> PublishRun:
+    """Execute a planned run in its own session — safe to call from a background thread."""
+    resolved = settings or get_settings()
+    with session_scope() as db:
+        run = get_run(db, run_id)
+        execute_run_in_session(db, run, settings=resolved, storage=storage, client=client)
+        db.flush()
+        run_id = run.id
+    with session_scope() as db:
+        return get_run(db, run_id)
+
+
+def execute_run_in_session(
+    db: Session,
+    run: PublishRun,
+    *,
+    settings: Settings | None = None,
+    storage: ObjectStorage | None = None,
+    client: EbayClient | None = None,
+) -> PublishRun:
+    """Validate, upload, publish and finish one run (dry runs never leave the process)."""
+    resolved = settings or get_settings()
+    run.status = PublishRunStatus.RUNNING
+    run.started_at = run.started_at or utcnow()
+    db.flush()
+
+    items = {item.product_id: item for item in run.items}
+    pending = [item.product for item in run.items if item.status is PublishItemStatus.PENDING]
+
+    if run.mode is PublishRunMode.DRY_RUN:
+        _simulate_dry_run(
+            db,
+            run,
+            items,
+            pending,
+            settings=resolved,
+            storage=storage or get_object_storage(resolved),
+        )
+        run.actual_ebay_calls = run.estimated_ebay_calls
+        return _finish_run(db, run)
+
+    active_client = client or EbayClient(resolved)
+    # The shared client's meter is process-wide, so a run's ledger records its own delta.
+    calls_before = active_client.tracker.api_calls
+    try:
+        _execute_live(
+            db,
+            run,
+            items,
+            pending,
+            settings=resolved,
+            storage=storage or get_object_storage(resolved),
+            client=active_client,
+        )
+    except Exception as exc:  # noqa: BLE001 - a crashed run must be recorded, not lost
+        logger.exception("Publish run %s crashed", run.id)
+        return _finish_run(
+            db,
+            run,
+            api_calls=active_client.tracker.api_calls - calls_before,
+            failure=str(exc)[:500],
+        )
+    finally:
+        if client is None:
+            active_client.close()
+
+    return _finish_run(db, run, api_calls=active_client.tracker.api_calls - calls_before)
+
+
+# --------------------------------------------------------------------------- #
+# Dry run
+# --------------------------------------------------------------------------- #
+def _simulate_dry_run(
+    db: Session,
+    run: PublishRun,
+    items: dict[int, PublishItem],
+    products: list[Product],
+    *,
+    settings: Settings,
+    storage: ObjectStorage,
+) -> None:
+    """Walk the whole pipeline without a single outbound request.
+
+    Every product is still validated, every policy resolved and both payloads built — so a
+    dry run proves the run *would* work, and reports policy/validation problems before the
+    owner spends a single call. Image URLs are synthesised from the key the upload stage would
+    use (pure string joining), because the photos are not uploaded yet.
+    """
+    policies: mapper.ResolvedPolicies | None = None
+    policy_error: AppError | None = None
+    try:
+        policies = mapper.resolve_policies(db, settings)
+    except AppError as exc:  # remember it, report per item
+        policy_error = exc
+
+    for product in products:
+        item = items[product.id]
+        item.started_at = utcnow()
+        errors = approval_service.validate_for_approval(
+            db, product, marketplace_id=settings.ebay_marketplace_id
+        )
+        if errors:
+            _fail_item(
+                item,
+                PublishStage.INVENTORY_ITEM,
+                http_status=None,
+                code=ERROR_APPROVAL_FAILED,
+                message="This product no longer passes approval validation.",
+                extra={"fields": errors},
+            )
+            continue
+        if policy_error is not None:
+            _fail_item(
+                item,
+                PublishStage.OFFER,
+                http_status=None,
+                code=policy_error.code,
+                message=policy_error.message,
+                extra=policy_error.details,
+            )
+            continue
+
+        item.stage = PublishStage.INVENTORY_ITEM
+        try:
+            urls = _planned_image_urls(product, db, settings, storage)
+            mapper.build_inventory_item_payload(product, urls, settings=settings)
+            if policies is None:  # pragma: no cover - policy_error is set instead
+                continue
+            mapper.build_offer_payload(product, policies, settings=settings)
+        except AppError as exc:
+            _fail_item(
+                item,
+                PublishStage.INVENTORY_ITEM,
+                http_status=None,
+                code=exc.code,
+                message=exc.message,
+                extra=exc.details,
+            )
+            continue
+        if not urls:
+            _fail_item(
+                item,
+                PublishStage.IMAGE_UPLOAD,
+                http_status=None,
+                code=ERROR_NO_IMAGES,
+                message="No publishable photo is available for this product.",
+            )
+            continue
+
+        item.stage = PublishStage.DONE
+        item.status = PublishItemStatus.SUCCESS
+        item.finished_at = utcnow()
+
+
+def _planned_image_urls(
+    product: Product, db: Session, settings: Settings, storage: ObjectStorage
+) -> list[str]:
+    """The URLs the upload stage would produce, without uploading anything."""
+    urls: list[str] = []
+    for photo in listing_photos(db, product, settings):
+        cached = (photo.r2_url or "").strip()
+        if cached:
+            urls.append(cached)
+            continue
+        key = photo_key(product, photo, settings)
+        urls.append(storage.public_url(key))
+    return urls
+
+
+# --------------------------------------------------------------------------- #
+# Live run
+# --------------------------------------------------------------------------- #
+def _execute_live(
+    db: Session,
+    run: PublishRun,
+    items: dict[int, PublishItem],
+    products: list[Product],
+    *,
+    settings: Settings,
+    storage: ObjectStorage,
+    client: EbayClient,
+) -> None:
+    """Validation → R2 → inventory → offer → publish, recording every item as we go."""
+    valid: list[Product] = []
+    for product in products:
+        item = items[product.id]
+        item.started_at = utcnow()
+        item.status = PublishItemStatus.RUNNING
+        errors = approval_service.validate_for_approval(
+            db, product, marketplace_id=settings.ebay_marketplace_id
+        )
+        if errors:
+            # Stays APPROVED on purpose: a local data problem is fixed by editing the draft,
+            # not by moving it to PUBLISH_FAILED (which nothing would move it back from).
+            _fail_item(
+                item,
+                PublishStage.INVENTORY_ITEM,
+                http_status=None,
+                code=ERROR_APPROVAL_FAILED,
+                message="This product no longer passes approval validation.",
+                extra={"fields": errors},
+            )
+            continue
+        valid.append(product)
+
+    if not valid:
+        return
+
+    try:
+        policies = mapper.resolve_policies(db, settings)
+    except AppError as exc:
+        for product in valid:
+            _fail_item(
+                items[product.id],
+                PublishStage.OFFER,
+                http_status=None,
+                code=exc.code,
+                message=exc.message,
+                extra=exc.details,
+            )
+        return
+
+    ready = _upload_images(db, run, items, valid, settings=settings, storage=storage)
+    if not ready:
+        return
+    surviving = _stage_inventory(db, run, items, ready, settings=settings, client=client)
+    if not surviving:
+        return
+    offered = _stage_offers(
+        db, run, items, surviving, policies=policies, settings=settings, client=client
+    )
+    if not offered:
+        return
+    _stage_publish(db, run, items, offered, settings=settings, client=client)
+
+
+def _upload_images(
+    db: Session,
+    run: PublishRun,
+    items: dict[int, PublishItem],
+    products: list[Product],
+    *,
+    settings: Settings,
+    storage: ObjectStorage,
+) -> list[tuple[Product, list[str]]]:
+    """Stage ``IMAGE_UPLOAD``: one R2 PUT per photo that has no ``r2_url`` yet."""
+    ready: list[tuple[Product, list[str]]] = []
+    for product in products:
+        item = items[product.id]
+        item.stage = PublishStage.IMAGE_UPLOAD
+        approval_service.record_status(
+            db,
+            product,
+            ProductStatus.PUBLISHING,
+            reason=f"Publish run #{run.id} started",
+            actor=StatusActor.SYSTEM,
+        )
+        try:
+            urls = _upload_product_images(db, product, settings=settings, storage=storage)
+        except StorageError as exc:
+            _mark_publish_failed(db, product)
+            _fail_item(
+                item,
+                PublishStage.IMAGE_UPLOAD,
+                http_status=None,
+                code=ERROR_IMAGE_UPLOAD,
+                message=str(exc),
+            )
+            continue
+        if not urls:
+            _mark_publish_failed(db, product)
+            _fail_item(
+                item,
+                PublishStage.IMAGE_UPLOAD,
+                http_status=None,
+                code=ERROR_NO_IMAGES,
+                message="No publishable photo is available for this product.",
+            )
+            continue
+        ready.append((product, urls))
+    return ready
+
+
+def _upload_product_images(
+    db: Session,
+    product: Product,
+    *,
+    settings: Settings,
+    storage: ObjectStorage,
+) -> list[str]:
+    """Upload the product's uncached photos once; cached ones are reused as-is."""
+    urls: list[str] = []
+    for photo in listing_photos(db, product, settings):
+        cached = (photo.r2_url or "").strip()
+        if cached:
+            urls.append(cached)
+            continue
+        local_path = photo_path(photo)
+        key = photo_key(product, photo, settings)
+        url = storage.upload(local_path, key, guess_content_type(local_path))
+        photo.r2_key = key
+        photo.r2_url = url
+        photo.r2_uploaded_at = utcnow()
+        photo.status = PhotoStatus.UPLOADED
+        urls.append(url)
+    return urls
+
+
+def photo_path(photo: Photo, paths: DataPaths | None = None) -> Path:
+    """Absolute path of ``photos.stored_path`` (relative to ``data/processed``)."""
+    return image_service.processed_file(paths or get_data_paths(), photo.stored_path)
+
+
+def photo_key(product: Product, photo: Photo, settings: Settings) -> str:
+    """R2 key for one photo: ``{prefix}{sku}/{stored filename}``.
+
+    The *stored* filename (``02.jpg``, zero-padded, deduped by ingestion) is used rather than
+    the camera's original name, so re-uploading after a re-shoot overwrites in place instead
+    of littering the bucket with ``IMG_4821.jpg``.
+    """
+    stored_name = Path(photo.stored_path).name or photo.filename
+    return build_key(product.sku_code, stored_name, prefix=settings.r2_prefix)
+
+
+def _stage_inventory(
+    db: Session,
+    run: PublishRun,
+    items: dict[int, PublishItem],
+    ready: list[tuple[Product, list[str]]],
+    *,
+    settings: Settings,
+    client: EbayClient,
+) -> list[tuple[Product, list[str]]]:
+    """Stage ``INVENTORY_ITEM``: one ``bulkCreateOrReplaceInventoryItem`` per ≤25 items."""
+    payloads = [
+        mapper.build_inventory_item_payload(product, urls, settings=settings)
+        for product, urls in ready
+    ]
+    responses = inventory.bulk_create_or_replace_inventory_item(
+        client, payloads, chunk_size=run.chunk_size
+    )
+    results = index_results(responses)
+
+    surviving: list[tuple[Product, list[str]]] = []
+    for product, urls in ready:
+        item = items[product.id]
+        result = results.get(product.sku_code)
+        _record_result(item, result, PublishStage.INVENTORY_ITEM)
+        if result is None or not result.ok:
+            _mark_publish_failed(db, product)
+            continue
+        surviving.append((product, urls))
+    return surviving
+
+
+def _stage_offers(
+    db: Session,
+    run: PublishRun,
+    items: dict[int, PublishItem],
+    surviving: list[tuple[Product, list[str]]],
+    *,
+    policies: mapper.ResolvedPolicies,
+    settings: Settings,
+    client: EbayClient,
+) -> list[tuple[Product, str]]:
+    """Stage ``OFFER``: create offers, then keep ``(product, offerId)`` for publishing."""
+    mappable: list[tuple[Product, dict[str, Any]]] = []
+    for product, _urls in surviving:
+        try:
+            mappable.append(
+                (product, mapper.build_offer_payload(product, policies, settings=settings))
+            )
+        except AppError as exc:
+            item = items[product.id]
+            _mark_publish_failed(db, product)
+            _fail_item(
+                item,
+                PublishStage.OFFER,
+                http_status=None,
+                code=exc.code,
+                message=exc.message,
+                extra=exc.details,
+            )
+
+    if not mappable:
+        return []
+
+    responses = offers.bulk_create_offer(
+        client, [payload for _product, payload in mappable], chunk_size=run.chunk_size
+    )
+    results = index_results(responses)
+
+    offered: list[tuple[Product, str]] = []
+    for product, _payload in mappable:
+        item = items[product.id]
+        result = results.get(product.sku_code)
+        _record_result(item, result, PublishStage.OFFER)
+        offer_id = (result.offer_id or "").strip() if result is not None else ""
+        if result is None or not result.ok:
+            _mark_publish_failed(db, product)
+            continue
+        if not offer_id:
+            _mark_publish_failed(db, product)
+            _fail_item(
+                item,
+                PublishStage.OFFER,
+                http_status=result.status_code,
+                code=ERROR_MISSING_OFFER_ID,
+                message="eBay accepted the offer but returned no offerId.",
+            )
+            continue
+
+        item.offer_id = offer_id
+        product.ebay_offer_id = offer_id
+        product.ebay_marketplace_id = settings.ebay_marketplace_id
+        _upsert_listing(
+            db,
+            product,
+            offer_id=offer_id,
+            marketplace=settings.ebay_marketplace_id,
+            offer_status=OfferStatus.CREATED,
+            raw=dict(result.raw),
+        )
+        offered.append((product, offer_id))
+    return offered
+
+
+def _stage_publish(
+    db: Session,
+    run: PublishRun,
+    items: dict[int, PublishItem],
+    offered: list[tuple[Product, str]],
+    *,
+    settings: Settings,
+    client: EbayClient,
+) -> None:
+    """Stage ``PUBLISH``: publish the offers and flip the products to ``PUBLISHED``."""
+    offer_ids = [offer_id for _product, offer_id in offered]
+    responses = offers.bulk_publish_offer(client, offer_ids, chunk_size=run.chunk_size)
+    results = index_results(responses)
+
+    for product, offer_id in offered:
+        item = items[product.id]
+        result = results.get(offer_id)
+        _record_result(item, result, PublishStage.PUBLISH)
+        listing_id = (result.listing_id or "").strip() if result is not None else ""
+        if result is None or not result.ok:
+            _mark_publish_failed(db, product)
+            continue
+        if not listing_id:
+            _mark_publish_failed(db, product)
+            _fail_item(
+                item,
+                PublishStage.PUBLISH,
+                http_status=result.status_code,
+                code=ERROR_MISSING_LISTING_ID,
+                message="eBay published the offer but returned no listingId.",
+            )
+            continue
+
+        published_at = utcnow()
+        item.listing_id = listing_id
+        item.stage = PublishStage.DONE
+        item.finished_at = published_at
+        product.ebay_listing_id = listing_id
+        product.ebay_marketplace_id = settings.ebay_marketplace_id
+        product.published_at = published_at
+        _upsert_listing(
+            db,
+            product,
+            offer_id=offer_id,
+            marketplace=settings.ebay_marketplace_id,
+            offer_status=OfferStatus.PUBLISHED,
+            listing_id=listing_id,
+            listed_at=published_at,
+            raw=dict(result.raw),
+        )
+        approval_service.record_status(
+            db,
+            product,
+            ProductStatus.PUBLISHED,
+            reason=f"Published to eBay as listing {listing_id}",
+            actor=StatusActor.SYSTEM,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Ledger helpers
+# --------------------------------------------------------------------------- #
+def index_results(responses: list[Any]) -> dict[str, BulkItemResult]:
+    """Flatten chunk responses into ``{key: result}`` (SKU or offerId, whichever was sent)."""
+    indexed: dict[str, BulkItemResult] = {}
+    for response in responses:
+        for key, result in zip(response.keys, response.results, strict=False):
+            if key:
+                indexed[key] = result
+    return indexed
+
+
+def _record_result(item: PublishItem, result: BulkItemResult | None, stage: PublishStage) -> None:
+    """Copy eBay's per-item verdict onto the ledger row."""
+    item.stage = stage
+    if result is None:
+        item.status = PublishItemStatus.FAILED
+        item.ebay_http_status = None
+        item.ebay_errors = [
+            {
+                "code": "MISSING_ITEM_RESPONSE",
+                "message": "eBay did not return a result for this product.",
+            }
+        ]
+        return
+    item.ebay_http_status = result.status_code
+    item.ebay_errors = [dict(error) for error in result.errors] or None
+    item.status = PublishItemStatus.SUCCESS if result.ok else PublishItemStatus.FAILED
+
+
+def _fail_item(
+    item: PublishItem,
+    stage: PublishStage,
+    *,
+    http_status: int | None,
+    code: str,
+    message: str,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Record a local (non-eBay) failure in the same shape as an eBay one."""
+    error: dict[str, Any] = {"code": code, "message": message}
+    if extra:
+        error["details"] = extra
+    item.stage = stage
+    item.status = PublishItemStatus.FAILED
+    item.ebay_http_status = http_status
+    item.ebay_errors = [error]
+    item.finished_at = utcnow()
+
+
+def _mark_publish_failed(db: Session, product: Product) -> None:
+    """Move a product to ``PUBLISH_FAILED`` with an audit row (idempotent)."""
+    if product.status is ProductStatus.PUBLISH_FAILED:
+        return
+    approval_service.record_status(
+        db,
+        product,
+        ProductStatus.PUBLISH_FAILED,
+        reason="A publish stage failed; see the run's item errors",
+        actor=StatusActor.SYSTEM,
+    )
+
+
+def _upsert_listing(
+    db: Session,
+    product: Product,
+    *,
+    offer_id: str,
+    marketplace: str,
+    offer_status: OfferStatus,
+    listing_id: str | None = None,
+    listed_at: datetime | None = None,
+    raw: dict[str, Any] | None = None,
+) -> ProductListing:
+    """Keep ``product_listings`` in step with the eBay identifiers (Phase 2's feed)."""
+    listing = db.scalar(
+        select(ProductListing).where(
+            ProductListing.marketplace_id == marketplace,
+            ProductListing.ebay_offer_id == offer_id,
+        )
+    )
+    if listing is None:
+        listing = ProductListing(
+            product_id=product.id,
+            marketplace_id=marketplace,
+            ebay_offer_id=offer_id,
+        )
+        db.add(listing)
+        # Sessions run with autoflush=False, so flush before the next lookup in this run.
+        db.flush()
+    listing.ebay_listing_id = listing_id or listing.ebay_listing_id
+    listing.offer_status = offer_status
+    listing.quantity = max(1, int(product.quantity or 1))
+    listing.price_cents = product.price_cents
+    listing.currency = product.currency
+    if listed_at is not None:
+        listing.listed_at = listed_at
+    if raw is not None:
+        listing.raw = raw
+    return listing
+
+
+def _finish_run(
+    db: Session,
+    run: PublishRun,
+    *,
+    api_calls: int | None = None,
+    failure: str | None = None,
+) -> PublishRun:
+    """Close the run: outcome, call ledger and the ``estimated == actual`` check."""
+    items = list(run.items)
+    failed = sum(1 for item in items if item.status is PublishItemStatus.FAILED)
+    skipped = sum(1 for item in items if item.status is PublishItemStatus.SKIPPED)
+
+    problems: list[str] = []
+    if failure:
+        run.status = PublishRunStatus.FAILED
+        problems.append(failure)
+    elif failed:
+        run.status = PublishRunStatus.COMPLETED_WITH_ERRORS
+        problems.append(f"{failed} of {len(items)} item(s) failed.")
+    else:
+        run.status = PublishRunStatus.COMPLETED
+
+    if api_calls is not None:
+        run.actual_ebay_calls = max(int(api_calls), 0)
+        if run.actual_ebay_calls != run.estimated_ebay_calls:
+            mismatch = (
+                "Call ledger mismatch: estimated "
+                f"{run.estimated_ebay_calls}, actual {run.actual_ebay_calls}."
+            )
+            logger.warning("Publish run %s: %s", run.id, mismatch)
+            problems.append(mismatch)
+
+    run.error_summary = " ".join(problems) or None
+    run.finished_at = utcnow()
+    db.flush()
+    logger.info(
+        "Publish run %s finished: %s (%s items, %s skipped, %s eBay calls)",
+        run.id,
+        run.status.value,
+        len(items) - skipped,
+        skipped,
+        run.actual_ebay_calls,
+    )
+    return run
+
+
+# --------------------------------------------------------------------------- #
+# Queries & retries
+# --------------------------------------------------------------------------- #
+def get_run(db: Session, run_id: int) -> PublishRun:
+    """One run with its items (``404`` when it does not exist)."""
+    run = db.get(PublishRun, int(run_id))
+    if run is None:
+        raise NotFoundError(f"Publish run {run_id} does not exist.", details={"run_id": run_id})
+    return run
+
+
+def list_runs(db: Session, *, page: int = 1, page_size: int = 20) -> tuple[list[PublishRun], int]:
+    """Newest-first run history plus the total count (the Publish page's table)."""
+    from sqlalchemy import func
+
+    total = int(db.scalar(select(func.count()).select_from(PublishRun)) or 0)
+    window = max(1, min(int(page_size or 20), listing_service.MAX_PAGE_SIZE))
+    offset = (max(1, int(page or 1)) - 1) * window
+    runs = list(
+        db.scalars(
+            select(PublishRun)
+            .order_by(PublishRun.created_at.desc(), PublishRun.id.desc())
+            .limit(window)
+            .offset(offset)
+        )
+    )
+    return runs, total
+
+
+def list_items(db: Session, run_id: int) -> list[PublishItem]:
+    """Per-product ledger rows for one run, in run order."""
+    get_run(db, run_id)
+    return list(
+        db.scalars(
+            select(PublishItem).where(PublishItem.run_id == int(run_id)).order_by(PublishItem.id)
+        )
+    )
+
+
+def retry_failed_run(
+    db: Session,
+    run_id: int,
+    *,
+    dry_run: bool = False,
+    settings: Settings | None = None,
+    storage: ObjectStorage | None = None,
+    client: EbayClient | None = None,
+) -> PublishRun:
+    """Start a new run covering only the products that failed in ``run_id``."""
+    previous = get_run(db, run_id)
+    failed_ids = [
+        item.product_id
+        for item in list_items(db, run_id)
+        if item.status is PublishItemStatus.FAILED
+    ]
+    if not failed_ids:
+        raise ConflictError(
+            f"Publish run {previous.id} has no failed items to retry.",
+            code="NO_FAILED_ITEMS",
+            details={"run_id": previous.id},
+        )
+    logger.info("Retrying %s failed item(s) from run %s", len(failed_ids), previous.id)
+    return run_publish(
+        db,
+        product_ids=failed_ids,
+        dry_run=dry_run,
+        trigger="RETRY",
+        settings=settings,
+        storage=storage,
+        client=client,
+    )
+
+
+def publish_product(
+    db: Session,
+    product_id: int,
+    *,
+    dry_run: bool = False,
+    settings: Settings | None = None,
+    storage: ObjectStorage | None = None,
+    client: EbayClient | None = None,
+) -> PublishRun:
+    """Plan **and** execute one product immediately (synchronous, for scripts/tests)."""
+    run = plan_product_run(db, product_id, dry_run=dry_run, settings=settings)
+    return execute_run_in_session(db, run, settings=settings, storage=storage, client=client)
+
+
+def plan_product_run(
+    db: Session,
+    product_id: int,
+    *,
+    dry_run: bool = False,
+    settings: Settings | None = None,
+) -> PublishRun:
+    """Plan a single-product run; still batched internally, so the ledger is identical."""
+    product = listing_service.get_product(db, product_id)
+    if product.status not in PUBLISHABLE_STATUSES:
+        raise ConflictError(
+            f"Product {product.id} is {product.status.value}; approve it before publishing.",
+            code="INVALID_STATUS_TRANSITION",
+            details={
+                "product_id": product.id,
+                "status": product.status.value,
+                "expected": "APPROVED",
+            },
+        )
+    return plan_run(db, product_ids=[product.id], dry_run=dry_run, settings=settings)
+
+
+__all__ = [
+    "ERROR_APPROVAL_FAILED",
+    "ERROR_IMAGE_UPLOAD",
+    "ERROR_MAPPING",
+    "ERROR_MISSING_LISTING_ID",
+    "ERROR_MISSING_OFFER_ID",
+    "ERROR_NO_IMAGES",
+    "ERROR_POLICIES",
+    "PUBLISHABLE_STATUSES",
+    "PublishEstimate",
+    "PublishSelection",
+    "estimate_publish",
+    "execute_run",
+    "execute_run_in_session",
+    "get_run",
+    "index_results",
+    "list_items",
+    "list_runs",
+    "listing_photos",
+    "pending_image_count",
+    "plan_product_run",
+    "plan_run",
+    "publish_product",
+    "retry_failed_run",
+    "run_publish",
+    "select_products",
+]

@@ -1,0 +1,338 @@
+"""Product endpoints — the review queue's read/write surface (Module 4, PLAN.md §4.4).
+
+This router is the human half of the pipeline: list what needs attention, edit a draft,
+curate its photos, then approve, unapprove or archive it. It is entirely local — no eBay,
+R2 or Gemini call happens here (generation lives in :mod:`app.api.v1.ai`).
+
+Every endpoint commits its own transaction. The services mutate ORM objects and rely on
+``autoflush=False``, so a response that needs a *fresh* read always commits first and then
+re-queries — which is also what makes the UI's reload-after-save genuinely round-trip.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+from fastapi import APIRouter, Query
+
+from app.api.deps import DbSession
+from app.db.enums import ProductStatus
+from app.schemas.photo import PhotoRead
+from app.schemas.product import (
+    AiGenerationSummary,
+    PhotoMutationResponse,
+    PhotoOrderUpdate,
+    ProductActionResponse,
+    ProductDetail,
+    ProductListItem,
+    ProductPage,
+    ProductPhotosResponse,
+    ProductRead,
+    ProductUpdate,
+    ReviewQueueCounts,
+    ReviewQueueResponse,
+    StatusHistoryRead,
+)
+from app.services import approval_service, listing_service
+
+router = APIRouter(tags=["products"])
+
+#: Query parameters are described with ``Annotated`` so the defaults stay plain literals.
+StatusQuery = Annotated[
+    ProductStatus | None,
+    Query(description="Omit for everything except ARCHIVED"),
+]
+SearchQuery = Annotated[str | None, Query(description="Search SKU, title, brand or product code")]
+BinQuery = Annotated[str | None, Query(description="Exact storage bin (case-insensitive)")]
+HasAiQuery = Annotated[bool | None, Query(description="true=has AI copy, false=missing it")]
+SortQuery = Annotated[str, Query(description="oldest | newest | updated | title | price")]
+PageQuery = Annotated[int, Query(ge=1)]
+PageSizeQuery = Annotated[int, Query(ge=1, le=listing_service.MAX_PAGE_SIZE)]
+
+
+# --------------------------------------------------------------------------- #
+# Response builders
+# --------------------------------------------------------------------------- #
+def _list_item(summary: listing_service.ProductSummary) -> ProductListItem:
+    return ProductListItem.from_product(
+        summary.product,
+        photo_count=summary.photo_count,
+        active_photo_count=summary.active_photo_count,
+        primary_photo_id=summary.primary_photo_id,
+    )
+
+
+def _detail(detail: listing_service.ProductDetail) -> ProductDetail:
+    """Flatten the service dataclass into the API model (``ProductRead`` + extras)."""
+    return ProductDetail(
+        **ProductRead.model_validate(detail.product).model_dump(),
+        photos=[PhotoRead.from_photo(photo) for photo in detail.photos],
+        excluded_photos=[PhotoRead.from_photo(photo) for photo in detail.excluded_photos],
+        latest_generation=(
+            AiGenerationSummary.model_validate(detail.latest_generation)
+            if detail.latest_generation is not None
+            else None
+        ),
+        photo_count=detail.photo_count,
+        active_photo_count=detail.active_photo_count,
+    )
+
+
+def _active_photos(detail: listing_service.ProductDetail) -> list[PhotoRead]:
+    return [PhotoRead.from_photo(photo) for photo in detail.photos]
+
+
+def _excluded_photos(detail: listing_service.ProductDetail) -> list[PhotoRead]:
+    return [PhotoRead.from_photo(photo) for photo in detail.excluded_photos]
+
+
+def _photos_response(detail: listing_service.ProductDetail) -> ProductPhotosResponse:
+    return ProductPhotosResponse(
+        product_id=detail.product.id,
+        photos=_active_photos(detail),
+        excluded_photos=_excluded_photos(detail),
+    )
+
+
+def _mutation_response(
+    detail: listing_service.ProductDetail, changed: listing_service.PhotoMutation
+) -> PhotoMutationResponse:
+    return PhotoMutationResponse(
+        product_id=detail.product.id,
+        photos=_active_photos(detail),
+        excluded_photos=_excluded_photos(detail),
+        photo=PhotoRead.from_photo(changed.photo),
+        promoted_photo_id=changed.promoted.id if changed.promoted is not None else None,
+    )
+
+
+def _action(outcome: approval_service.ApprovalOutcome) -> ProductActionResponse:
+    """A status transition plus the audit row it appended."""
+    return ProductActionResponse(
+        product=ProductRead.model_validate(outcome.product),
+        history=StatusHistoryRead.model_validate(outcome.history),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Reads
+# --------------------------------------------------------------------------- #
+@router.get(
+    "/products",
+    response_model=ProductPage,
+    summary="List and filter products",
+    responses={422: {"description": "Unknown sort option"}},
+)
+def list_products(
+    db: DbSession,
+    status: StatusQuery = None,
+    q: SearchQuery = None,
+    storage_bin: BinQuery = None,
+    has_ai: HasAiQuery = None,
+    sort: SortQuery = listing_service.DEFAULT_SORT,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = listing_service.DEFAULT_PAGE_SIZE,
+) -> ProductPage:
+    """Filtered, paginated products.
+
+    ``status`` is unset by default, which hides ``ARCHIVED`` stock (soft-deleted, not
+    deleted). Ask for ``status=ARCHIVED`` explicitly to see it.
+    """
+    items, total = listing_service.list_products(
+        db,
+        status=status,
+        q=q,
+        storage_bin=storage_bin,
+        has_ai=has_ai,
+        sort=sort,
+        page=page,
+        page_size=page_size,
+    )
+    return ProductPage(
+        items=[_list_item(summary) for summary in items],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get(
+    "/products/{product_id}",
+    response_model=ProductDetail,
+    summary="One draft with its photos and latest AI result",
+    responses={404: {"description": "No such product"}},
+)
+def get_product(product_id: int, db: DbSession) -> ProductDetail:
+    """Everything the review card renders, in one round trip."""
+    return _detail(listing_service.get_product_detail(db, product_id))
+
+
+@router.get(
+    "/review-queue",
+    response_model=ReviewQueueResponse,
+    summary="Drafts awaiting review, oldest first",
+)
+def get_review_queue(
+    db: DbSession,
+    page: PageQuery = 1,
+    page_size: PageSizeQuery = listing_service.DEFAULT_PAGE_SIZE,
+) -> ReviewQueueResponse:
+    """FIFO worklist plus the badge counts (drafts, drafts without AI, approved)."""
+    queue = listing_service.get_review_queue(db, page=page, page_size=page_size)
+    return ReviewQueueResponse(
+        items=[_list_item(summary) for summary in queue.items],
+        total=queue.total,
+        page=queue.page,
+        page_size=queue.page_size,
+        counts=ReviewQueueCounts(
+            draft_count=queue.counts.draft_count,
+            draft_missing_ai_count=queue.counts.draft_missing_ai_count,
+            approved_count=queue.counts.approved_count,
+        ),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Draft edits
+# --------------------------------------------------------------------------- #
+@router.patch(
+    "/products/{product_id}",
+    response_model=ProductDetail,
+    summary="Edit a draft",
+    responses={
+        404: {"description": "No such product"},
+        422: {"description": "Invalid field value (e.g. a title longer than 80 characters)"},
+    },
+)
+def update_product(product_id: int, payload: ProductUpdate, db: DbSession) -> ProductDetail:
+    """Apply a partial edit and return the refreshed draft.
+
+    ``storage_bin`` and ``product_code`` are editable in *any* status — including after the
+    item is published (plan A3) — because a shelf position changes without the listing
+    changing.
+    """
+    listing_service.update_product(db, product_id, payload)
+    db.commit()
+    return _detail(listing_service.get_product_detail(db, product_id))
+
+
+# --------------------------------------------------------------------------- #
+# Photo curation
+# --------------------------------------------------------------------------- #
+@router.put(
+    "/products/{product_id}/photos/order",
+    response_model=ProductPhotosResponse,
+    summary="Replace the photo order (index 0 becomes primary)",
+    responses={
+        404: {"description": "No such product or photo"},
+        422: {"description": "The order does not list every active photo exactly once"},
+    },
+)
+def reorder_photos(
+    product_id: int, payload: PhotoOrderUpdate, db: DbSession
+) -> ProductPhotosResponse:
+    """A ``PUT`` replaces the order, so it must name every active photo exactly once."""
+    listing_service.reorder_photos(db, product_id, payload.photo_ids)
+    db.commit()
+    return _photos_response(listing_service.get_product_detail(db, product_id))
+
+
+@router.post(
+    "/products/{product_id}/photos/{photo_id}/exclude",
+    response_model=PhotoMutationResponse,
+    summary="Drop a photo from the listing",
+    responses={
+        404: {"description": "No such product or photo"},
+        409: {"description": "The photo is already excluded"},
+    },
+)
+def exclude_photo(product_id: int, photo_id: int, db: DbSession) -> PhotoMutationResponse:
+    """Hide the photo; if it was the primary, the next active photo takes over."""
+    mutation = listing_service.exclude_photo(db, product_id, photo_id)
+    db.commit()
+    return _mutation_response(listing_service.get_product_detail(db, product_id), mutation)
+
+
+@router.post(
+    "/products/{product_id}/photos/{photo_id}/restore",
+    response_model=PhotoMutationResponse,
+    summary="Put an excluded photo back",
+    responses={
+        404: {"description": "No such product or photo"},
+        409: {"description": "The photo is not excluded"},
+        422: {"description": "The QR label photo can never be part of a listing"},
+    },
+)
+def restore_photo(product_id: int, photo_id: int, db: DbSession) -> PhotoMutationResponse:
+    """Restore at the end of the order; becomes primary only if none is left."""
+    mutation = listing_service.restore_photo(db, product_id, photo_id)
+    db.commit()
+    return _mutation_response(listing_service.get_product_detail(db, product_id), mutation)
+
+
+# --------------------------------------------------------------------------- #
+# Status transitions
+# --------------------------------------------------------------------------- #
+@router.post(
+    "/products/{product_id}/approve",
+    response_model=ProductActionResponse,
+    summary="Approve a draft for publishing",
+    responses={
+        404: {"description": "No such product"},
+        409: {"description": "The product is not a DRAFT"},
+        422: {"description": "Validation failed; see details.fields"},
+    },
+)
+def approve_product(product_id: int, db: DbSession) -> ProductActionResponse:
+    """Run the §4.4 rules and move the product to ``APPROVED``.
+
+    Failures carry ``details.fields`` keyed by input name so the review form can show each
+    message inline; ``storage_bin`` and ``product_code`` are never among them.
+    """
+    outcome = approval_service.approve_product(db, product_id)
+    db.commit()
+    return _action(outcome)
+
+
+@router.post(
+    "/products/{product_id}/unapprove",
+    response_model=ProductActionResponse,
+    summary="Send an approved product back to review",
+    responses={
+        404: {"description": "No such product"},
+        409: {"description": "The product is not APPROVED"},
+    },
+)
+def unapprove_product(product_id: int, db: DbSession) -> ProductActionResponse:
+    outcome = approval_service.unapprove_product(db, product_id)
+    db.commit()
+    return _action(outcome)
+
+
+@router.post(
+    "/products/{product_id}/archive",
+    response_model=ProductActionResponse,
+    summary="Archive (soft-delete) a product",
+    responses={
+        404: {"description": "No such product"},
+        409: {"description": "The product is already archived"},
+    },
+)
+def archive_product(product_id: int, db: DbSession) -> ProductActionResponse:
+    outcome = approval_service.archive_product(db, product_id)
+    db.commit()
+    return _action(outcome)
+
+
+@router.get(
+    "/products/{product_id}/history",
+    response_model=list[StatusHistoryRead],
+    summary="Status history for one product",
+    responses={404: {"description": "No such product"}},
+)
+def get_product_history(product_id: int, db: DbSession) -> list[StatusHistoryRead]:
+    """Oldest first: the audit trail behind the current status."""
+    return [
+        StatusHistoryRead.model_validate(entry)
+        for entry in approval_service.get_product_history(db, product_id)
+    ]

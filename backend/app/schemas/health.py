@@ -79,3 +79,5 @@ class StatsResponse(BaseModel):
     products_by_status: dict[str, int]
     pending_review: int
     approved_not_published: int
+    #: Photos with ``product_id IS NULL`` — arrivals that missed their QR label (Step 3).
+    orphan_photos: int = 0

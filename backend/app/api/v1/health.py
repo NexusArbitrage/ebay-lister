@@ -32,10 +32,9 @@ from app.schemas.health import (
 
 router = APIRouter(tags=["system"])
 
-#: Flipped to ``True`` in Step 3 when the inbox watcher is actually started. Until
-#: then ``features.watcher_enabled`` reports the *effective* state so the UI never
-#: claims that photos are being ingested.
-WATCHER_IMPLEMENTED = False
+#: ``True`` since Step 3: the inbox watcher is real, so ``features.watcher_enabled``
+#: simply mirrors the ``WATCHER_ENABLED`` setting.
+WATCHER_IMPLEMENTED = True
 
 
 @router.get(
@@ -119,7 +118,12 @@ def config(settings: SettingsDep) -> AppConfigResponse:
 
 @router.get("/stats", response_model=StatsResponse, summary="Dashboard counters")
 def stats(db: DbSession) -> StatsResponse:
-    """Counters for the dashboard. Every status key is present, zeroed when empty."""
+    """Counters for the dashboard, computed on every call (never cached).
+
+    Every status key is present, zeroed when empty, so the UI can render a fixed grid. The
+    counters are read straight from the tables the pipeline writes, which is why an approve
+    in the review queue shows up here on the very next poll.
+    """
     products_by_status = {status.value: 0 for status in ProductStatus}
     rows = db.execute(select(Product.status, func.count()).group_by(Product.status)).all()
     for status, count in rows:
@@ -129,6 +133,11 @@ def stats(db: DbSession) -> StatsResponse:
     total_products = sum(products_by_status.values())
     total_skus = int(db.execute(select(func.count()).select_from(Sku)).scalar_one())
     total_photos = int(db.execute(select(func.count()).select_from(Photo)).scalar_one())
+    orphan_photos = int(
+        db.execute(
+            select(func.count()).select_from(Photo).where(Photo.product_id.is_(None))
+        ).scalar_one()
+    )
 
     return StatsResponse(
         total_products=total_products,
@@ -137,4 +146,5 @@ def stats(db: DbSession) -> StatsResponse:
         products_by_status=products_by_status,
         pending_review=products_by_status[ProductStatus.DRAFT.value],
         approved_not_published=products_by_status[ProductStatus.APPROVED.value],
+        orphan_photos=orphan_photos,
     )

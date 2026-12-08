@@ -1,0 +1,404 @@
+"""HTTP contract for the review-queue endpoints (PLAN.md §4.4).
+
+Everything here goes through ``TestClient``, so the assertions cover the actual JSON the
+review page consumes: field names, the ``details.fields`` shape behind a ``422``, the badge
+counts, and the fact that an approval is visible from ``/stats``, ``/review-queue`` and
+``/products/{id}/history`` in the same breath.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from app.services import approval_service
+
+from photo_factory import write_photo
+from product_factory import (
+    DEFAULT_PRICE_CENTS,
+    PRODUCTS,
+    active_photo_ids,
+    detail,
+    label_photo_id,
+    make_product,
+)
+
+QUEUE = "/api/v1/review-queue"
+STATS = "/api/v1/stats"
+
+
+# --------------------------------------------------------------------------- #
+# Reads
+# --------------------------------------------------------------------------- #
+def test_list_filters_searches_and_paginates(client, inbox: Path) -> None:
+    first = make_product(client, inbox, title="Alpha Jacket", storage_bin="BIN-1")
+    make_product(client, inbox, title="Beta Tee")
+    third = make_product(client, inbox, title="Gamma Cap")
+
+    page = client.get(f"{PRODUCTS}?page=1&page_size=2").json()
+    assert page["total"] == 3
+    assert page["page"] == 1
+    assert page["page_size"] == 2
+    assert len(page["items"]) == 2
+
+    second_page = client.get(f"{PRODUCTS}?page=2&page_size=2").json()
+    assert [row["id"] for row in second_page["items"]] == [third.product_id]
+
+    searched = client.get(f"{PRODUCTS}?q=jacket").json()
+    assert [row["id"] for row in searched["items"]] == [first.product_id]
+    row = searched["items"][0]
+    assert row["title"] == "Alpha Jacket"
+    assert row["sku_code"] == first.sku_code
+    assert row["active_photo_count"] == 1
+    assert row["photo_count"] == 2  # the listing shot plus the excluded label
+    assert row["primary_photo_id"] is not None
+
+    binned = client.get(f"{PRODUCTS}?storage_bin=bin-1").json()
+    assert [item["id"] for item in binned["items"]] == [first.product_id]
+
+
+def test_has_ai_filter_reflects_generated_copy(client, inbox: Path) -> None:
+    generated = make_product(client, inbox, title="Has copy")
+    pending = make_product(client, inbox, title="No copy")
+    assert (
+        client.post(f"{PRODUCTS}/{generated.product_id}/generate", json={"force": False}).json()[
+            "succeeded"
+        ]
+        is True
+    )
+
+    with_ai = client.get(f"{PRODUCTS}?has_ai=true").json()
+    assert [row["id"] for row in with_ai["items"]] == [generated.product_id]
+
+    without_ai = client.get(f"{PRODUCTS}?has_ai=false").json()
+    assert [row["id"] for row in without_ai["items"]] == [pending.product_id]
+
+
+def test_invalid_sort_and_status_are_rejected(client) -> None:
+    bad_sort = client.get(f"{PRODUCTS}?sort=sideways")
+    assert bad_sort.status_code == 422
+    assert bad_sort.json()["error"]["code"] == "INVALID_SORT"
+
+    assert client.get(f"{PRODUCTS}?status=NOPE").status_code == 422
+
+
+def test_detail_returns_ordered_photos_and_the_latest_generation(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox, extra_photos=2)
+    assert (
+        client.post(f"{PRODUCTS}/{seeded.product_id}/generate", json={"force": False}).status_code
+        == 200
+    )
+
+    body = detail(client, seeded.product_id)
+
+    assert body["active_photo_count"] == 2
+    assert [photo["is_primary"] for photo in body["photos"]] == [True, False]
+    assert body["photos"][0]["sort_index"] < body["photos"][1]["sort_index"]
+    assert body["photos"][0]["thumbnail_url"].endswith(
+        f"/media/photos/{body['photos'][0]['id']}?size=thumb"
+    )
+    assert [photo["is_qr_boundary"] for photo in body["excluded_photos"]] == [True]
+    assert body["latest_generation"]["status"] == "SUCCESS"
+    assert body["latest_generation"]["triggered_by"] == "MANUAL"
+
+
+def test_review_queue_orders_fifo_and_reports_counts(client, inbox: Path) -> None:
+    oldest = make_product(client, inbox, title="First in")
+    middle = make_product(client, inbox, title="Second in")
+    newest = make_product(client, inbox, title="Third in")
+
+    assert client.post(f"{PRODUCTS}/{middle.product_id}/approve").status_code == 200
+
+    body = client.get(QUEUE).json()
+
+    assert [row["id"] for row in body["items"]] == [oldest.product_id, newest.product_id]
+    assert body["total"] == 2
+    assert body["counts"] == {
+        "draft_count": 2,
+        "draft_missing_ai_count": 2,
+        "approved_count": 1,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Edits
+# --------------------------------------------------------------------------- #
+def test_patch_persists_edits_across_a_reload(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox)
+    before = detail(client, seeded.product_id)
+
+    response = client.patch(
+        f"{PRODUCTS}/{seeded.product_id}",
+        json={
+            "title": "  Corrected title  ",
+            "price_cents": 1_999,
+            "condition_code": "USED_ACCEPTABLE",
+            "category_id": "57988",
+            "category_name": "Men's Coats & Jackets",
+            "storage_bin": "BIN-Z9",
+            "notes": "sleeve repaired",
+            "item_specifics": {"Size": "M", "Colour": "Black"},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["title"] == "Corrected title"
+    assert body["price_cents"] == 1_999
+    assert body["storage_bin"] == "BIN-Z9"
+    assert body["updated_at"] >= before["updated_at"]
+
+    reloaded = detail(client, seeded.product_id)
+    assert reloaded["title"] == "Corrected title"
+    assert reloaded["price_cents"] == 1_999
+    assert reloaded["condition_code"] == "USED_ACCEPTABLE"
+    assert reloaded["category_name"] == "Men's Coats & Jackets"
+    assert reloaded["notes"] == "sleeve repaired"
+    assert reloaded["item_specifics"] == {"Size": "M", "Colour": "Black"}
+    assert reloaded["status"] == "DRAFT"
+
+
+def test_patch_rejects_unknown_fields_and_over_long_titles(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox)
+
+    unknown = client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"nonsense": 1})
+    assert unknown.status_code == 422
+    assert unknown.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    too_long = client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"title": "x" * 81})
+    assert too_long.status_code == 422
+    assert too_long.json()["error"]["details"]["fields"][0]["loc"] == "body.title"
+    assert detail(client, seeded.product_id)["title"] != "x" * 81
+
+
+# --------------------------------------------------------------------------- #
+# Photo curation
+# --------------------------------------------------------------------------- #
+def test_photo_order_round_trip_sets_the_primary(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox, extra_photos=2)
+    ids = active_photo_ids(client, seeded.product_id)
+
+    response = client.put(
+        f"{PRODUCTS}/{seeded.product_id}/photos/order",
+        json={"photo_ids": list(reversed(ids))},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["product_id"] == seeded.product_id
+    assert [photo["id"] for photo in body["photos"]] == list(reversed(ids))
+    assert [photo["sort_index"] for photo in body["photos"]] == [0, 1]
+    assert [photo["is_primary"] for photo in body["photos"]] == [True, False]
+    assert body["photos"][0]["id"] == list(reversed(ids))[0]
+    assert len(body["excluded_photos"]) == 1
+
+    rejected = client.put(
+        f"{PRODUCTS}/{seeded.product_id}/photos/order", json={"photo_ids": ids[:1]}
+    )
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "INVALID_PHOTO_ORDER"
+
+
+def test_exclude_promotes_a_primary_and_restore_appends(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox, extra_photos=2)
+    ids = active_photo_ids(client, seeded.product_id)
+    primary, successor = ids[0], ids[1]
+
+    excluded = client.post(f"{PRODUCTS}/{seeded.product_id}/photos/{primary}/exclude")
+
+    assert excluded.status_code == 200, excluded.text
+    body = excluded.json()
+    assert body["photo"]["id"] == primary
+    assert body["photo"]["status"] == "EXCLUDED"
+    assert body["promoted_photo_id"] == successor
+    assert [photo["id"] for photo in body["photos"]] == [successor]
+    assert body["photos"][0]["is_primary"] is True
+
+    again = client.post(f"{PRODUCTS}/{seeded.product_id}/photos/{primary}/exclude")
+    assert again.status_code == 409
+    assert again.json()["error"]["code"] == "PHOTO_ALREADY_EXCLUDED"
+
+    restored = client.post(f"{PRODUCTS}/{seeded.product_id}/photos/{primary}/restore")
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["photo"]["status"] == "INGESTED"
+    assert restored.json()["promoted_photo_id"] is None
+    assert {photo["id"] for photo in restored.json()["photos"]} == set(ids)
+
+
+def test_the_label_photo_cannot_be_restored(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox)
+    label = label_photo_id(client, seeded.product_id)
+
+    response = client.post(f"{PRODUCTS}/{seeded.product_id}/photos/{label}/restore")
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "CANNOT_RESTORE_LABEL_PHOTO"
+
+
+# --------------------------------------------------------------------------- #
+# Approval
+# --------------------------------------------------------------------------- #
+def test_approve_reports_field_errors_then_succeeds(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox)
+    assert (
+        client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"price_cents": None}).status_code
+        == 200
+    )
+
+    rejected = client.post(f"{PRODUCTS}/{seeded.product_id}/approve")
+
+    assert rejected.status_code == 422
+    error = rejected.json()["error"]
+    assert error["code"] == approval_service.APPROVAL_ERROR_CODE
+    assert error["details"]["fields"] == {"price_cents": approval_service.MSG_PRICE_MISSING}
+    assert detail(client, seeded.product_id)["status"] == "DRAFT"
+    assert client.get(f"{PRODUCTS}/{seeded.product_id}/history").json() == []
+
+    assert (
+        client.patch(
+            f"{PRODUCTS}/{seeded.product_id}", json={"price_cents": DEFAULT_PRICE_CENTS}
+        ).status_code
+        == 200
+    )
+
+    approved = client.post(f"{PRODUCTS}/{seeded.product_id}/approve")
+
+    assert approved.status_code == 200, approved.text
+    body = approved.json()
+    assert body["product"]["status"] == "APPROVED"
+    assert body["product"]["storage_bin"] is None
+    assert body["product"]["product_code"] is None
+    assert body["history"]["from_status"] == "DRAFT"
+    assert body["history"]["to_status"] == "APPROVED"
+    assert body["history"]["actor"] == "USER"
+
+    history = client.get(f"{PRODUCTS}/{seeded.product_id}/history").json()
+    assert len(history) == 1
+    assert history[0]["to_status"] == "APPROVED"
+
+    stats = client.get(STATS).json()
+    assert stats["products_by_status"]["DRAFT"] == 0
+    assert stats["products_by_status"]["APPROVED"] == 1
+    assert stats["pending_review"] == 0
+    assert stats["approved_not_published"] == 1
+
+    assert client.get(QUEUE).json()["total"] == 0
+    assert client.post(f"{PRODUCTS}/{seeded.product_id}/approve").status_code == 409
+
+
+def test_all_missing_fields_are_reported_together(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox, price_cents=None, condition_code=None, category_id=None)
+    assert client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"title": ""}).status_code == 200
+
+    rejected = client.post(f"{PRODUCTS}/{seeded.product_id}/approve")
+
+    assert rejected.status_code == 422
+    assert set(rejected.json()["error"]["details"]["fields"]) == {
+        "title",
+        "price_cents",
+        "condition_code",
+        "category_id",
+    }
+    assert detail(client, seeded.product_id)["status"] == "DRAFT"
+
+
+def test_approval_needs_at_least_one_photo(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox)
+    for photo_id in active_photo_ids(client, seeded.product_id):
+        assert (
+            client.post(f"{PRODUCTS}/{seeded.product_id}/photos/{photo_id}/exclude").status_code
+            == 200
+        )
+
+    rejected = client.post(f"{PRODUCTS}/{seeded.product_id}/approve")
+
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["details"]["fields"] == {
+        "photos": approval_service.MSG_PHOTOS_MISSING
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Transitions, stats and 404s
+# --------------------------------------------------------------------------- #
+def test_unapprove_and_archive_round_trip(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox)
+    assert client.post(f"{PRODUCTS}/{seeded.product_id}/approve").status_code == 200
+
+    unapproved = client.post(f"{PRODUCTS}/{seeded.product_id}/unapprove")
+
+    assert unapproved.status_code == 200, unapproved.text
+    assert unapproved.json()["product"]["status"] == "DRAFT"
+    assert unapproved.json()["history"]["from_status"] == "APPROVED"
+    assert client.post(f"{PRODUCTS}/{seeded.product_id}/unapprove").status_code == 409
+
+    archived = client.post(f"{PRODUCTS}/{seeded.product_id}/archive")
+
+    assert archived.status_code == 200, archived.text
+    body = archived.json()
+    assert body["product"]["status"] == "ARCHIVED"
+    assert body["product"]["archived_at"] is not None
+    assert client.post(f"{PRODUCTS}/{seeded.product_id}/archive").status_code == 409
+
+    history = client.get(f"{PRODUCTS}/{seeded.product_id}/history").json()
+    assert [(row["from_status"], row["to_status"]) for row in history] == [
+        ("DRAFT", "APPROVED"),
+        ("APPROVED", "DRAFT"),
+        ("DRAFT", "ARCHIVED"),
+    ]
+
+    listed = client.get(PRODUCTS).json()
+    assert listed["total"] == 0
+    archived_only = client.get(f"{PRODUCTS}?status=ARCHIVED").json()
+    assert [row["id"] for row in archived_only["items"]] == [seeded.product_id]
+
+
+def test_stats_count_orphan_photos(client, inbox: Path) -> None:
+    make_product(client, inbox)
+    fresh = client.get(STATS).json()
+    assert fresh["orphan_photos"] == 0
+
+    # A shot with no label before it is exactly what the inbox tray calls an orphan.
+    write_photo(inbox / "IMG_9001.jpg", captured_at="2026:08:12 11:00:00", tint=-200)
+    scan = client.post("/api/v1/ingest/scan", json=None)
+    assert scan.status_code == 200, scan.text
+    assert scan.json()["counts"]["photos_orphaned"] == 1
+
+    after = client.get(STATS).json()
+    assert after["orphan_photos"] == 1
+    assert after["total_photos"] == fresh["total_photos"] + 1
+
+
+def test_unknown_products_and_photos_are_404s(client, inbox: Path) -> None:
+    missing = 999_999
+    assert client.get(f"{PRODUCTS}/{missing}").status_code == 404
+    assert client.patch(f"{PRODUCTS}/{missing}", json={"title": "nope"}).status_code == 404
+    assert client.post(f"{PRODUCTS}/{missing}/approve").status_code == 404
+    assert client.post(f"{PRODUCTS}/{missing}/unapprove").status_code == 404
+    assert client.post(f"{PRODUCTS}/{missing}/archive").status_code == 404
+    assert client.get(f"{PRODUCTS}/{missing}/history").status_code == 404
+    assert (
+        client.put(f"{PRODUCTS}/{missing}/photos/order", json={"photo_ids": []}).status_code == 404
+    )
+
+    seeded = make_product(client, inbox)
+    assert (
+        client.post(f"{PRODUCTS}/{seeded.product_id}/photos/{missing}/exclude").status_code == 404
+    )
+
+
+def test_openapi_lists_the_step_5_routes(client) -> None:
+    paths = client.get("/openapi.json").json()["paths"]
+
+    for suffix in (
+        "/products",
+        "/products/{product_id}",
+        "/products/{product_id}/photos/order",
+        "/products/{product_id}/photos/{photo_id}/exclude",
+        "/products/{product_id}/photos/{photo_id}/restore",
+        "/products/{product_id}/approve",
+        "/products/{product_id}/unapprove",
+        "/products/{product_id}/archive",
+        "/products/{product_id}/history",
+        "/review-queue",
+    ):
+        assert f"/api/v1{suffix}" in paths, suffix

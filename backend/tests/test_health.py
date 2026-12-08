@@ -62,6 +62,7 @@ def test_stats_is_zeroed_on_a_fresh_database(client) -> None:
     assert body["total_photos"] == 0
     assert body["pending_review"] == 0
     assert body["approved_not_published"] == 0
+    assert body["orphan_photos"] == 0
     assert set(body["products_by_status"]) == {status.value for status in ProductStatus}
     assert all(count == 0 for count in body["products_by_status"].values())
 
@@ -99,9 +100,7 @@ def test_method_not_allowed_uses_uniform_error_envelope(client) -> None:
 
 
 def test_cors_allows_the_vite_dev_origin(client) -> None:
-    response = client.get(
-        "/api/v1/health", headers={"Origin": "http://localhost:5173"}
-    )
+    response = client.get("/api/v1/health", headers={"Origin": "http://localhost:5173"})
 
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "http://localhost:5173"

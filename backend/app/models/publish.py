@@ -34,8 +34,8 @@ class PublishRun(Base):
     mode: Mapped[PublishRunMode] = mapped_column(
         enum_type(PublishRunMode, "ck_publish_runs_mode"),
         nullable=False,
-        default=PublishRunMode.DRAFT,
-        server_default=PublishRunMode.DRAFT.value,
+        default=PublishRunMode.DRY_RUN,
+        server_default=PublishRunMode.DRY_RUN.value,
     )
     status: Mapped[PublishRunStatus] = mapped_column(
         enum_type(PublishRunStatus, "ck_publish_runs_status"),
@@ -93,8 +93,8 @@ class PublishItem(Base):
     stage: Mapped[PublishStage] = mapped_column(
         enum_type(PublishStage, "ck_publish_items_stage"),
         nullable=False,
-        default=PublishStage.OFFER,
-        server_default=PublishStage.OFFER.value,
+        default=PublishStage.INVENTORY_ITEM,
+        server_default=PublishStage.INVENTORY_ITEM.value,
     )
     status: Mapped[PublishItemStatus] = mapped_column(
         enum_type(PublishItemStatus, "ck_publish_items_status"),

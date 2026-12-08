@@ -1,0 +1,770 @@
+"""Label-first ingestion: scan ``data/inbox``, slice by QR boundary, persist photos.
+
+The workflow this implements (plan D18 / §3.3):
+
+1. Photos land in ``data/inbox`` (Syncthing from the phone).
+2. Files are ordered by capture time, deduplicated by SHA-256 and decoded for QR codes.
+3. A photo whose QR matches a known ``Sku.code`` becomes a **boundary**: the SKU is
+   flipped to ``ASSIGNED``, a ``Product`` is created, and the label shot itself is
+   archived with ``status=EXCLUDED`` (kept on disk, never published).
+4. Every following photo attaches to that product with an incrementing ``sort_index``
+   until the next label appears. Photos seen before any valid label are ``ORPHAN``s in
+   ``processed/_unassigned`` and can be rescued later with
+   :func:`assign_orphan_photo`.
+
+The scan itself is guarded by a single-flight lock: the inbox watcher, the API and a
+manual click can all fire at once, and only one of them may touch the inbox.
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings, get_settings
+from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
+from app.core.logging import get_logger
+from app.core.paths import DataPaths, get_data_paths
+from app.db.base import session_scope, utcnow
+from app.db.enums import (
+    CapturedAtSource,
+    IngestionStatus,
+    IngestionTrigger,
+    PhotoStatus,
+    ProductStatus,
+    SkuStatus,
+)
+from app.models.ingestion import IngestionRun
+from app.models.photo import Photo
+from app.models.product import Product
+from app.models.sku import Sku
+from app.services import image_service
+from app.services.image_service import ImageValidationError
+from app.services.qr_service import decode_qr_from_file
+
+logger = get_logger("ingest")
+
+#: Cap on per-file audit entries stored in ``IngestionRun.details`` (payload size).
+DETAIL_LIMIT = 500
+
+#: Files that are still being written / are not real photos.
+IGNORED_SUFFIXES = (".tmp", ".part", ".crdownload", ".filepart", ".swp", ".lock")
+IGNORED_PREFIXES = (".", "~$")
+IGNORED_FRAGMENTS = (".syncthing", ".!sync", "~syncthing~")
+
+#: Only one scan may run per process (thread-based single-flight).
+_SCAN_LOCK = threading.Lock()
+
+
+class ScanInProgressError(ConflictError):
+    """Raised when a scan is requested while another one is already running."""
+
+    code = "INGEST_SCAN_IN_PROGRESS"
+    message = "An ingestion scan is already running."
+
+
+@dataclass(slots=True)
+class Candidate:
+    """A file in the inbox that survived filtering, with its cheap metadata."""
+
+    path: Path
+    filename: str
+    captured_at: datetime
+    captured_at_source: CapturedAtSource
+    sha256: str = ""
+    qr_codes: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class ProductSlot:
+    """The product currently receiving photos (one per SKU inside a single scan)."""
+
+    sku: Sku
+    product: Product | None
+    next_sort_index: int
+    next_file_index: int
+    has_primary: bool
+
+
+@dataclass(slots=True)
+class PlannedPhoto:
+    """A photo the scanner intends to create; built before anything is written."""
+
+    candidate: Candidate
+    slot: ProductSlot | None
+    sort_index: int
+    file_index: int
+    is_primary: bool
+    is_qr_boundary: bool
+    status: PhotoStatus
+    qr_code: str | None = None
+
+
+@dataclass(slots=True)
+class ScanCounts:
+    """The counters persisted on ``IngestionRun`` (and returned to the UI)."""
+
+    files_seen: int = 0
+    files_processed: int = 0
+    photos_linked: int = 0
+    photos_orphaned: int = 0
+    products_created: int = 0
+    duplicates_skipped: int = 0
+    error_count: int = 0
+    last_error: str | None = None
+
+
+@dataclass(slots=True)
+class ScanResult:
+    """Outcome of one :func:`scan_inbox` call."""
+
+    trigger: IngestionTrigger
+    dry_run: bool
+    run_id: int | None
+    status: IngestionStatus
+    counts: ScanCounts
+    details: list[dict[str, Any]]
+    started_at: datetime
+    finished_at: datetime
+
+
+@dataclass(slots=True)
+class AssignmentResult:
+    """Outcome of :func:`assign_orphan_photo`."""
+
+    photo: Photo
+    product: Product
+    sku_code: str
+    is_primary: bool
+    product_created: bool
+
+
+# --------------------------------------------------------------------------- #
+# Inbox discovery
+# --------------------------------------------------------------------------- #
+def is_ignorable_file(path: Path, extensions: Sequence[str]) -> bool:
+    """True for hidden, Syncthing-temporary or unsupported files."""
+    name = path.name
+    lowered = name.lower()
+    if not path.is_file():
+        return True
+    if lowered.startswith(IGNORED_PREFIXES):
+        return True
+    if any(fragment in lowered for fragment in IGNORED_FRAGMENTS):
+        return True
+    if lowered.endswith(tuple(IGNORED_SUFFIXES)):
+        return True
+    return path.suffix.lower() not in extensions
+
+
+def inbox_files(paths: DataPaths | None = None, settings: Settings | None = None) -> list[Path]:
+    """Supported, fully-visible files sitting in the inbox right now."""
+    paths = paths or get_data_paths()
+    settings = settings or get_settings()
+    if not paths.inbox.is_dir():
+        return []
+    extensions = settings.photo_extension_list
+    return sorted(
+        (entry for entry in paths.inbox.iterdir() if not is_ignorable_file(entry, extensions)),
+        key=lambda entry: entry.name.lower(),
+    )
+
+
+def inbox_file_count(paths: DataPaths | None = None, settings: Settings | None = None) -> int:
+    """How many photos are queued in the inbox (used by ``GET /ingest/status``)."""
+    return len(inbox_files(paths, settings))
+
+
+def _scan_candidates(paths: DataPaths, settings: Settings) -> list[Candidate]:
+    """Filter, timestamp and order the inbox contents.
+
+    Ordering is ``(captured_at, filename)`` — phone clocks are stable enough for this,
+    and the filename tiebreak keeps two scans over the same folder deterministic.
+    """
+    extensions = settings.photo_extension_list
+    if not paths.inbox.is_dir():
+        return []
+
+    candidates: list[Candidate] = []
+    for entry in paths.inbox.iterdir():
+        if is_ignorable_file(entry, extensions):
+            continue
+        try:
+            captured_at, source = image_service.extract_captured_at(entry, settings=settings)
+        except (OSError, ValueError) as exc:
+            logger.warning("Skipping unreadable inbox file %s: %s", entry.name, exc)
+            continue
+        candidates.append(
+            Candidate(
+                path=entry,
+                filename=entry.name,
+                captured_at=captured_at,
+                captured_at_source=source,
+            )
+        )
+
+    candidates.sort(key=lambda candidate: (candidate.captured_at, candidate.filename.lower()))
+    return candidates
+
+
+def _add_detail(
+    details: list[dict[str, Any]],
+    candidate: Candidate,
+    action: str,
+    *,
+    message: str | None = None,
+    photo: Photo | None = None,
+) -> None:
+    """Append one audit entry, capped at :data:`DETAIL_LIMIT`."""
+    if len(details) >= DETAIL_LIMIT:
+        return
+    entry: dict[str, Any] = {
+        "file": candidate.filename,
+        "action": action,
+        "captured_at": candidate.captured_at.isoformat(),
+        "captured_at_source": candidate.captured_at_source.value,
+    }
+    if candidate.qr_codes:
+        entry["qr_code"] = candidate.qr_codes[0]
+    if message:
+        entry["message"] = message
+    if photo is not None:
+        entry.update(
+            {
+                "photo_id": photo.id,
+                "product_id": photo.product_id,
+                "sort_index": photo.sort_index,
+                "status": photo.status.value,
+                "is_primary": photo.is_primary,
+            }
+        )
+    details.append(entry)
+
+
+def _match_sku(db: Session, qr_codes: Sequence[str]) -> tuple[Sku | None, str | None]:
+    """Resolve the label shown in a boundary photo.
+
+    The first decoded code is authoritative: a photo showing two labels at once is
+    ambiguous, so honouring a later code would silently mix two products together.
+    Returns ``(sku, warning)``; a warning means "park this photo as an orphan".
+    """
+    if not qr_codes:
+        return None, None
+    code = qr_codes[0]
+    sku = db.scalar(select(Sku).where(Sku.code == code))
+    if sku is None:
+        return None, f"QR code {code!r} does not match any SKU code"
+    if sku.status == SkuStatus.VOID:
+        return None, f"QR code {code!r} belongs to a VOID SKU"
+    return sku, None
+
+
+def _has_primary(db: Session, product: Product) -> bool:
+    stmt = (
+        select(Photo.id).where(Photo.product_id == product.id, Photo.is_primary.is_(True)).limit(1)
+    )
+    return db.scalar(stmt) is not None
+
+
+def _next_file_index(db: Session, product: Product) -> int:
+    """First ``{sku}/{NN}.jpg`` slot that is not already taken."""
+    used = set(db.scalars(select(Photo.stored_path).where(Photo.product_id == product.id)))
+    index = 1
+    while f"{product.sku_code}/{image_service.stored_filename(index)}" in used:
+        index += 1
+    return index
+
+
+def _open_slot(db: Session, sku: Sku) -> ProductSlot:
+    """Continue an existing product, or start a fresh one for a ``GENERATED`` SKU."""
+    product = sku.product
+    if product is None:
+        return ProductSlot(
+            sku=sku,
+            product=None,
+            next_sort_index=0,
+            next_file_index=1,
+            has_primary=False,
+        )
+    highest = db.scalar(select(func.max(Photo.sort_index)).where(Photo.product_id == product.id))
+    return ProductSlot(
+        sku=sku,
+        product=product,
+        next_sort_index=(highest if highest is not None else -1) + 1,
+        next_file_index=_next_file_index(db, product),
+        has_primary=_has_primary(db, product),
+    )
+
+
+def _plan(
+    db: Session,
+    candidates: Sequence[Candidate],
+    details: list[dict[str, Any]],
+    counts: ScanCounts,
+) -> list[PlannedPhoto]:
+    """Decide what every file becomes, without writing anything.
+
+    This is a pure read pass, so ``dry_run`` and a real scan share one code path: the
+    plan is identical, only :func:`_apply` is skipped.
+    """
+    plan: list[PlannedPhoto] = []
+    slots: dict[int, ProductSlot] = {}
+    active: ProductSlot | None = None
+
+    for candidate in candidates:
+        try:
+            candidate.sha256 = image_service.compute_sha256(candidate.path)
+        except OSError as exc:
+            counts.error_count += 1
+            counts.last_error = f"{candidate.filename}: {exc}"
+            _add_detail(details, candidate, "error", message=f"unreadable: {exc}")
+            continue
+
+        if db.scalar(select(Photo.id).where(Photo.sha256 == candidate.sha256)) is not None:
+            counts.duplicates_skipped += 1
+            _add_detail(details, candidate, "duplicate", message="SHA-256 already ingested")
+            continue
+
+        try:
+            candidate.qr_codes = decode_qr_from_file(candidate.path)
+        except Exception as exc:  # noqa: BLE001 - a broken decoder must not abort the scan
+            logger.warning("QR decode failed for %s: %s", candidate.filename, exc)
+            candidate.qr_codes = []
+
+        sku, warning = _match_sku(db, candidate.qr_codes)
+        if warning is not None:
+            active = None
+            _add_detail(details, candidate, "orphan", message=warning)
+            plan.append(
+                PlannedPhoto(
+                    candidate=candidate,
+                    slot=None,
+                    sort_index=0,
+                    file_index=1,
+                    is_primary=False,
+                    is_qr_boundary=False,
+                    status=PhotoStatus.ORPHAN,
+                    qr_code=candidate.qr_codes[0] if candidate.qr_codes else None,
+                )
+            )
+            continue
+
+        if sku is not None:
+            slot = slots.get(sku.id)
+            if slot is None:
+                slot = _open_slot(db, sku)
+                slots[sku.id] = slot
+            active = slot
+            # The label shot is a boundary marker: archived, never published.
+            plan.append(
+                PlannedPhoto(
+                    candidate=candidate,
+                    slot=slot,
+                    sort_index=slot.next_sort_index,
+                    file_index=slot.next_file_index,
+                    is_primary=False,
+                    is_qr_boundary=True,
+                    status=PhotoStatus.EXCLUDED,
+                    qr_code=candidate.qr_codes[0],
+                )
+            )
+            slot.next_sort_index += 1
+            slot.next_file_index += 1
+            continue
+
+        if active is None:
+            _add_detail(details, candidate, "orphan", message="no QR label seen yet")
+            plan.append(
+                PlannedPhoto(
+                    candidate=candidate,
+                    slot=None,
+                    sort_index=0,
+                    file_index=1,
+                    is_primary=False,
+                    is_qr_boundary=False,
+                    status=PhotoStatus.ORPHAN,
+                )
+            )
+            continue
+
+        is_primary = not active.has_primary
+        plan.append(
+            PlannedPhoto(
+                candidate=candidate,
+                slot=active,
+                sort_index=active.next_sort_index,
+                file_index=active.next_file_index,
+                is_primary=is_primary,
+                is_qr_boundary=False,
+                status=PhotoStatus.INGESTED,
+            )
+        )
+        active.has_primary = active.has_primary or is_primary
+        active.next_sort_index += 1
+        active.next_file_index += 1
+
+    return plan
+
+
+def _summarise(plan: Sequence[PlannedPhoto], counts: ScanCounts) -> None:
+    """Fill the counters from a plan (dry runs never reach :func:`_apply`)."""
+    counts.files_processed = len(plan)
+    counts.photos_linked = sum(
+        1 for planned in plan if planned.slot is not None and planned.status is PhotoStatus.INGESTED
+    )
+    counts.photos_orphaned = sum(1 for planned in plan if planned.slot is None)
+    counts.products_created = len(
+        {
+            id(planned.slot)
+            for planned in plan
+            if planned.slot is not None and planned.slot.product is None
+        }
+    )
+
+
+def _create_product(sku: Sku) -> Product:
+    """Bind a ``GENERATED`` SKU to a fresh ``DRAFT`` product."""
+    now = utcnow()
+    product = Product(
+        sku=sku,
+        sku_code=sku.code,
+        status=ProductStatus.DRAFT,
+        created_at=now,
+        updated_at=now,
+    )
+    sku.status = SkuStatus.ASSIGNED
+    sku.assigned_at = now
+    return product
+
+
+def _stored_relpath(planned: PlannedPhoto) -> str:
+    """Where the processed copy lives: per-SKU folder, or ``_unassigned``."""
+    slot = planned.slot
+    if slot is None:
+        candidate = planned.candidate
+        name = image_service.orphan_filename(candidate.captured_at, candidate.sha256)
+        return f"{image_service.UNASSIGNED_FOLDER}/{name}"
+    return f"{slot.sku.code}/{image_service.stored_filename(planned.file_index)}"
+
+
+def _apply(
+    db: Session,
+    plan: Sequence[PlannedPhoto],
+    counts: ScanCounts,
+    details: list[dict[str, Any]],
+    *,
+    paths: DataPaths,
+    settings: Settings,
+) -> None:
+    """Write photos, product rows and derived files for a plan.
+
+    Each photo gets its own savepoint: one corrupt JPEG (or a full disk) is recorded and
+    skipped, and the rest of the batch still lands.
+    """
+    for planned in plan:
+        candidate = planned.candidate
+        slot = planned.slot
+        photo: Photo | None = None
+        try:
+            with db.begin_nested():
+                if slot is not None and slot.product is None:
+                    slot.product = _create_product(slot.sku)
+                    db.add(slot.product)
+                    db.flush()
+                    counts.products_created += 1
+
+                photo = Photo(
+                    product_id=slot.product.id if slot is not None and slot.product else None,
+                    status=planned.status,
+                    original_path=str(candidate.path),
+                    stored_path=_stored_relpath(planned),
+                    filename=candidate.filename,
+                    sha256=candidate.sha256,
+                    file_size_bytes=candidate.path.stat().st_size,
+                    captured_at=candidate.captured_at,
+                    captured_at_source=candidate.captured_at_source,
+                    sort_index=planned.sort_index,
+                    is_primary=planned.is_primary,
+                    is_qr_boundary=planned.is_qr_boundary,
+                    qr_code=planned.qr_code,
+                    ingested_at=utcnow(),
+                )
+                db.add(photo)
+                db.flush()  # the thumbnail/AI paths embed photo.id
+                image_service.process_and_store_photo(
+                    photo, candidate.path, paths=paths, settings=settings
+                )
+                db.flush()
+        except (ImageValidationError, OSError, ValueError) as exc:
+            counts.error_count += 1
+            counts.last_error = f"{candidate.filename}: {exc}"
+            _add_detail(details, candidate, "error", message=str(exc))
+            logger.warning("Could not ingest %s: %s", candidate.filename, exc)
+            continue
+
+        counts.files_processed += 1
+        if photo.product_id is None:
+            counts.photos_orphaned += 1
+        elif photo.status is PhotoStatus.INGESTED:
+            counts.photos_linked += 1
+        _add_detail(details, candidate, "ingested", photo=photo)
+
+
+def _finalise_run(
+    run: IngestionRun,
+    counts: ScanCounts,
+    details: list[dict[str, Any]],
+    status: IngestionStatus,
+) -> None:
+    """Persist the audit record: counters plus a per-file trail."""
+    run.status = status
+    run.finished_at = utcnow()
+    run.files_seen = counts.files_seen
+    run.files_processed = counts.files_processed
+    run.photos_linked = counts.photos_linked
+    run.photos_orphaned = counts.photos_orphaned
+    run.products_created = counts.products_created
+    run.duplicates_skipped = counts.duplicates_skipped
+    run.error_count = counts.error_count
+    run.last_error = counts.last_error
+    run.details = {"items": details}
+
+
+def _scan(
+    db: Session,
+    trigger: IngestionTrigger,
+    dry_run: bool,
+    paths: DataPaths,
+    settings: Settings,
+) -> ScanResult:
+    """Body of a scan; the caller owns the session and the lock."""
+    started_at = utcnow()
+    candidates = _scan_candidates(paths, settings)
+    counts = ScanCounts(files_seen=len(candidates))
+    details: list[dict[str, Any]] = []
+
+    run: IngestionRun | None = None
+    if not dry_run:
+        run = IngestionRun(
+            trigger=trigger,
+            status=IngestionStatus.RUNNING,
+            started_at=started_at,
+            files_seen=counts.files_seen,
+        )
+        db.add(run)
+        db.flush()
+
+    plan = _plan(db, candidates, details, counts)
+
+    run_id: int | None = None
+    if dry_run:
+        _summarise(plan, counts)
+        status = IngestionStatus.COMPLETED
+    else:
+        _apply(db, plan, counts, details, paths=paths, settings=settings)
+        status = (
+            IngestionStatus.COMPLETED_WITH_ERRORS
+            if counts.error_count
+            else IngestionStatus.COMPLETED
+        )
+        assert run is not None
+        _finalise_run(run, counts, details, status)
+        db.flush()
+        run_id = run.id
+
+    return ScanResult(
+        trigger=trigger,
+        dry_run=dry_run,
+        run_id=run_id,
+        status=status,
+        counts=counts,
+        details=details,
+        started_at=started_at,
+        finished_at=utcnow(),
+    )
+
+
+def scan_inbox(
+    trigger: IngestionTrigger | str = IngestionTrigger.MANUAL,
+    *,
+    dry_run: bool = False,
+    db: Session | None = None,
+    paths: DataPaths | None = None,
+    settings: Settings | None = None,
+) -> ScanResult:
+    """Ingest everything currently sitting in ``data/inbox``.
+
+    Raises :class:`ScanInProgressError` when another scan holds the lock instead of
+    queueing: a burst of watcher events should collapse into one scan, not a backlog.
+    """
+    trigger = IngestionTrigger(trigger)
+    paths = paths or get_data_paths()
+    settings = settings or get_settings()
+
+    if not _SCAN_LOCK.acquire(blocking=False):
+        raise ScanInProgressError()
+
+    try:
+        paths.inbox.mkdir(parents=True, exist_ok=True)
+        if db is not None:
+            return _scan(db, trigger, dry_run, paths, settings)
+        with session_scope() as session:
+            return _scan(session, trigger, dry_run, paths, settings)
+    finally:
+        _SCAN_LOCK.release()
+
+
+def scan_is_running() -> bool:
+    """True while a scan holds the single-flight lock (used for UI feedback)."""
+    acquired = _SCAN_LOCK.acquire(blocking=False)
+    if acquired:
+        _SCAN_LOCK.release()
+    return not acquired
+
+
+# --------------------------------------------------------------------------- #
+# Reads used by the API
+# --------------------------------------------------------------------------- #
+def get_run(db: Session, run_id: int) -> IngestionRun:
+    """Fetch one ingestion run or raise :class:`NotFoundError`."""
+    run = db.get(IngestionRun, run_id)
+    if run is None:
+        raise NotFoundError(f"Ingestion run {run_id} does not exist.", code="INGEST_RUN_NOT_FOUND")
+    return run
+
+
+def latest_run(db: Session) -> IngestionRun | None:
+    """The most recent run, or ``None`` on a fresh install."""
+    stmt = select(IngestionRun).order_by(IngestionRun.started_at.desc(), IngestionRun.id.desc())
+    return db.scalars(stmt.limit(1)).first()
+
+
+def list_runs(db: Session, *, page: int = 1, page_size: int = 20) -> tuple[list[IngestionRun], int]:
+    """Newest-first page of ingestion runs."""
+    page, page_size = _normalise_pagination(page, page_size)
+    total = db.scalar(select(func.count(IngestionRun.id))) or 0
+    stmt = (
+        select(IngestionRun)
+        .order_by(IngestionRun.started_at.desc(), IngestionRun.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    return list(db.scalars(stmt)), int(total)
+
+
+def list_orphans(db: Session, *, limit: int = 100) -> list[Photo]:
+    """Photos parked in ``_unassigned`` (newest capture first)."""
+    stmt = (
+        select(Photo)
+        .where(Photo.status == PhotoStatus.ORPHAN)
+        .order_by(Photo.captured_at.desc(), Photo.id.desc())
+        .limit(max(1, limit))
+    )
+    return list(db.scalars(stmt))
+
+
+def orphan_count(db: Session) -> int:
+    """Number of photos still parked in ``_unassigned``."""
+    stmt = select(func.count(Photo.id)).where(Photo.status == PhotoStatus.ORPHAN)
+    return int(db.scalar(stmt) or 0)
+
+
+def _normalise_pagination(page: int, page_size: int) -> tuple[int, int]:
+    page = max(1, int(page or 1))
+    page_size = max(1, min(int(page_size or 20), 200))
+    return page, page_size
+
+
+def _resolve_target_product(
+    db: Session, *, sku_code: str | None, product_id: int | None
+) -> tuple[Product, bool]:
+    """Find (or create) the product an orphan should join."""
+    if product_id is not None:
+        product = db.get(Product, product_id)
+        if product is None:
+            raise NotFoundError(f"Product {product_id} does not exist.", code="PRODUCT_NOT_FOUND")
+        return product, False
+
+    assert sku_code is not None
+    sku = db.scalar(select(Sku).where(Sku.code == sku_code))
+    if sku is None:
+        raise NotFoundError(f"SKU {sku_code!r} does not exist.", code="SKU_NOT_FOUND")
+    if sku.status == SkuStatus.VOID:
+        raise ConflictError(f"SKU {sku_code!r} is VOID and cannot receive photos.", code="SKU_VOID")
+    if sku.product is not None:
+        return sku.product, False
+
+    product = _create_product(sku)
+    db.add(product)
+    db.flush()
+    return product, True
+
+
+def assign_orphan_photo(
+    db: Session,
+    photo_id: int,
+    *,
+    sku_code: str | None = None,
+    product_id: int | None = None,
+    paths: DataPaths | None = None,
+) -> AssignmentResult:
+    """Move an orphan photo into a product's folder and give it a ``sort_index``.
+
+    Either ``sku_code`` (a ``GENERATED`` code creates its product on the fly) or
+    ``product_id`` identifies the target. Reassigning an attached photo is a
+    :class:`ConflictError`: photos move forward, never between products.
+    """
+    if not sku_code and product_id is None:
+        raise ValidationAppError(
+            "Provide either sku_code or product_id.", code="ASSIGNMENT_TARGET_REQUIRED"
+        )
+
+    photo = db.get(Photo, photo_id)
+    if photo is None:
+        raise NotFoundError(f"Photo {photo_id} does not exist.", code="PHOTO_NOT_FOUND")
+    if photo.product_id is not None:
+        raise ConflictError(
+            "Photo is already attached to a product.",
+            code="PHOTO_ALREADY_ASSIGNED",
+            details={"product_id": photo.product_id},
+        )
+
+    product, created = _resolve_target_product(db, sku_code=sku_code, product_id=product_id)
+    next_sort = (
+        db.scalar(select(func.max(Photo.sort_index)).where(Photo.product_id == product.id)) or -1
+    ) + 1
+    is_primary = not _has_primary(db, product)
+
+    image_service.move_stored_photo(
+        photo,
+        folder=product.sku_code,
+        index=_next_file_index(db, product),
+        paths=paths or get_data_paths(),
+    )
+    photo.product_id = product.id
+    photo.sort_index = next_sort
+    photo.is_primary = is_primary
+    photo.status = PhotoStatus.INGESTED
+    db.flush()
+
+    logger.info(
+        "Assigned orphan photo %s to %s (sort_index=%s, primary=%s)",
+        photo.id,
+        product.sku_code,
+        next_sort,
+        is_primary,
+    )
+    return AssignmentResult(
+        photo=photo,
+        product=product,
+        sku_code=product.sku_code,
+        is_primary=is_primary,
+        product_created=created,
+    )

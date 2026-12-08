@@ -36,7 +36,25 @@ import type {
   SkuDetail,
   SkuPage,
   SkuStatus,
+  AspectSyncResponse,
+  CategorySyncResponse,
+  EbayAspectListResponse,
+  EbayAuthStatus,
+  EbayCategorySearchResponse,
+  EbayPolicyListResponse,
+  EbayTokenRefresh,
+  PolicySyncResponse,
+  PublishEstimate,
+  PublishItem,
+  PublishRunDetail,
+  PublishRunPage,
+  PublishRunRequest,
+  PublishTarget,
+  SeoRulesResponse,
+  SettingEntry,
+  SettingsListResponse,
   StatusHistoryEntry,
+  StorageTestResponse,
   WatcherStatus,
 } from "./types";
 
@@ -280,4 +298,131 @@ export const productApi = {
   photoUrlById: (photoId: number, size: PhotoSize = "thumb"): string =>
     absoluteMediaUrl(`${API_PREFIX_PATH}/media/photos/${photoId}?size=${size}`),
 };
+
+/** A run can legitimately take a while (3 bulk calls × chunks), so it gets a longer budget. */
+const PUBLISH_TIMEOUT_MS = 180_000;
+
+/** Publishing (Module 5). Estimates and run reads are local; a run is what spends calls. */
+export const publishApi = {
+  /** Local arithmetic: `3 × ⌈N/25⌉` eBay calls plus one R2 PUT per uncached photo. */
+  estimate: (target: PublishTarget, signal?: AbortSignal): Promise<PublishEstimate> =>
+    request<PublishEstimate>("/publish/estimate", {
+      method: "POST",
+      body: { product_ids: target.product_ids ?? [], all_approved: target.all_approved ?? false },
+      signal,
+    }),
+
+  /** Plans a run and executes it in the background; poll `run()` for progress. */
+  start: (payload: PublishRunRequest): Promise<PublishRunDetail> =>
+    request<PublishRunDetail>("/publish/run", {
+      method: "POST",
+      body: {
+        product_ids: payload.product_ids ?? [],
+        all_approved: payload.all_approved ?? false,
+        dry_run: payload.dry_run ?? false,
+        wait: payload.wait ?? false,
+      },
+      timeoutMs: PUBLISH_TIMEOUT_MS,
+    }),
+
+  runs: ({ page = 1, pageSize = 10 }: PageQuery = {}): Promise<PublishRunPage> =>
+    request<PublishRunPage>(`/publish/runs${queryString({ page, page_size: pageSize })}`),
+
+  run: (runId: number): Promise<PublishRunDetail> =>
+    request<PublishRunDetail>(`/publish/runs/${runId}`),
+
+  items: (runId: number): Promise<PublishItem[]> =>
+    request<PublishItem[]>(`/publish/runs/${runId}/items`),
+
+  retryFailed: (runId: number, wait = false): Promise<PublishRunDetail> =>
+    request<PublishRunDetail>(`/publish/runs/${runId}/retry-failed`, {
+      method: "POST",
+      body: { wait },
+      timeoutMs: PUBLISH_TIMEOUT_MS,
+    }),
+
+  publishProduct: (productId: number, wait = true): Promise<PublishRunDetail> =>
+    request<PublishRunDetail>(
+      `/products/${productId}/publish${queryString({ wait: wait ? "true" : "false" })}`,
+      { method: "POST", timeoutMs: PUBLISH_TIMEOUT_MS },
+    ),
+};
+
+/** eBay cache and auth (Module 5, PLAN.md §4.7). Reads are free; syncs spend calls. */
+export const ebayApi = {
+  authStatus: (signal?: AbortSignal): Promise<EbayAuthStatus> =>
+    request<EbayAuthStatus>("/ebay/auth/status", { signal }),
+
+  refreshToken: (): Promise<EbayTokenRefresh> =>
+    request<EbayTokenRefresh>("/ebay/auth/refresh", { method: "POST", timeoutMs: 30_000 }),
+
+  policies: (): Promise<EbayPolicyListResponse> =>
+    request<EbayPolicyListResponse>("/ebay/policies"),
+
+  syncPolicies: (): Promise<PolicySyncResponse> =>
+    request<PolicySyncResponse>("/ebay/sync/policies", { method: "POST", timeoutMs: 60_000 }),
+
+  syncCategories: (treeId?: string): Promise<CategorySyncResponse> =>
+    request<CategorySyncResponse>("/ebay/sync/categories", {
+      method: "POST",
+      body: treeId ? { tree_id: treeId } : {},
+      timeoutMs: 180_000,
+    }),
+
+  syncAspects: (categoryIds: string[], treeId?: string): Promise<AspectSyncResponse> =>
+    request<AspectSyncResponse>("/ebay/sync/aspects", {
+      method: "POST",
+      body: { category_ids: categoryIds, tree_id: treeId },
+      timeoutMs: 120_000,
+    }),
+
+  /** Cached category search for the review picker (0 eBay calls). */
+  searchCategories: (
+    q: string,
+    { limit = 20, leafOnly = true, signal }: { limit?: number; leafOnly?: boolean; signal?: AbortSignal } = {},
+  ): Promise<EbayCategorySearchResponse> =>
+    request<EbayCategorySearchResponse>(
+      `/ebay/categories${queryString({
+        q,
+        limit,
+        leaf_only: leafOnly ? "true" : undefined,
+      })}`,
+      { signal, timeoutMs: 8_000 },
+    ),
+
+  aspects: (categoryId: string, refresh = false): Promise<EbayAspectListResponse> =>
+    request<EbayAspectListResponse>(
+      `/ebay/categories/${encodeURIComponent(categoryId)}/aspects${
+        refresh ? "?refresh=true" : ""
+      }`,
+      { timeoutMs: 60_000 },
+    ),
+};
+
+/** The SEO rule set that drives the vision prompt and the post-generation checks. */
+export const aiApi = {
+  rules: (signal?: AbortSignal): Promise<SeoRulesResponse> =>
+    request<SeoRulesResponse>("/ai/rules", { signal }),
+
+  updateRules: (rules: Record<string, unknown>): Promise<SeoRulesResponse> =>
+    request<SeoRulesResponse>("/ai/rules", { method: "PUT", body: { rules } }),
+};
+
+/** App settings and the R2 health check (PLAN.md §4.8). */
+export const settingsApi = {
+  list: (): Promise<SettingsListResponse> => request<SettingsListResponse>("/settings"),
+
+  update: (key: string, value: Record<string, unknown>): Promise<SettingEntry> =>
+    request<SettingEntry>(`/settings/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      body: { value },
+    }),
+
+  testStorage: (): Promise<StorageTestResponse> =>
+    request<StorageTestResponse>("/settings/storage/test", {
+      method: "POST",
+      timeoutMs: 30_000,
+    }),
+};
+
 

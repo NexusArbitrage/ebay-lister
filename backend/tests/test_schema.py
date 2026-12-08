@@ -48,21 +48,24 @@ def test_migration_creates_all_tables(engine) -> None:
     with engine.connect() as connection:
         created = {
             row[0]
-            for row in connection.execute(
-                text("SELECT name FROM sqlite_master WHERE type='table'")
-            )
+            for row in connection.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
         }
 
     assert EXPECTED_TABLES <= created
     assert "alembic_version" in created
 
 
-def test_alembic_head_is_recorded(engine) -> None:
+def test_alembic_head_is_recorded(engine, alembic_cfg) -> None:
+    from alembic.script import ScriptDirectory
+
+    head = ScriptDirectory.from_config(alembic_cfg).get_current_head()
+    assert head is not None
+
     with engine.connect() as connection:
         revisions = [
             row[0] for row in connection.execute(text("SELECT version_num FROM alembic_version"))
         ]
-    assert revisions == ["0001"]
+    assert revisions == [head]
 
 
 def test_sqlite_wal_and_foreign_keys_enabled(engine) -> None:
@@ -101,8 +104,10 @@ def test_seed_sku_sequence_present(engine) -> None:
 
 
 def test_seed_json_values_are_readable(engine) -> None:
+    """The Step 4 rule set is JSON in a TEXT column and must come back as a dict."""
     from app.db.base import get_session_factory
     from app.models.settings import AppSetting
+    from app.services.vision.prompts import DEFAULT_SEO_RULES
     from sqlalchemy import select
 
     with get_session_factory()() as session:
@@ -110,8 +115,11 @@ def test_seed_json_values_are_readable(engine) -> None:
             select(AppSetting).where(AppSetting.key == "listing.seo_rules")
         ).scalar_one()
 
-    assert seo_rules.value["title"]["max_chars"] == 80
-    assert seo_rules.value["description"]["require_sections"]
+    assert isinstance(seo_rules.value, dict)
+    # The migration seed, the renderer fallback and the API default are one contract.
+    assert seo_rules.value == DEFAULT_SEO_RULES
+    assert seo_rules.value["title_max_chars"] == 80
+    assert seo_rules.value["banned_words"] == ["rep", "replica"]
 
 
 def test_migration_seed_is_idempotent(engine, alembic_cfg) -> None:
@@ -120,12 +128,8 @@ def test_migration_seed_is_idempotent(engine, alembic_cfg) -> None:
 
     def counts() -> tuple[int, int]:
         with engine.connect() as connection:
-            settings = connection.execute(
-                text("SELECT count(*) FROM app_settings")
-            ).scalar_one()
-            sequences = connection.execute(
-                text("SELECT count(*) FROM sku_sequences")
-            ).scalar_one()
+            settings = connection.execute(text("SELECT count(*) FROM app_settings")).scalar_one()
+            sequences = connection.execute(text("SELECT count(*) FROM sku_sequences")).scalar_one()
         return int(settings), int(sequences)
 
     before = counts()

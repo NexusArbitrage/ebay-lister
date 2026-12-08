@@ -8,10 +8,13 @@ The workflow is *label first*: print a sheet of QR labels, stick one on each ite
 photograph the label before the item's detail photos, and let the backend group the
 photos deterministically by SKU.
 
-> **Current status: Phase 1 · Step 1 — foundation & skeleton.**
-> Schema, migrations, system endpoints and the UI shell are in place. Photo ingestion,
-> QR decoding, AI copy generation and eBay publishing are *not* implemented yet
-> (Steps 2–6 in `PLAN.md`). Startup performs **zero network I/O**.
+> **Current status: Phase 1 · Step 6 complete — the whole pipeline is live.**
+> Schema, migrations, system endpoints, the UI shell, the label module (code issuance → QR
+> → PDF sheets), label-first photo ingestion (inbox watcher, QR slicing, orphan tray,
+> thumbnails, `/media` serving), the Vision AI listing engine, the local review queue, and
+> the Cloudflare R2 + call-efficient eBay publisher (estimate → dry run → three chunked bulk
+> stages → per-item ledger → retry-failed). Startup performs **zero network I/O**; the only
+> code that talks to eBay or R2 runs when you press a sync/publish button.
 
 ## Stack
 
@@ -28,7 +31,7 @@ photos deterministically by SKU.
 - Node.js **20+** with npm
 - macOS or Linux (Windows is untested)
 
-No API keys are needed for Step 1 — the app boots with every key blank.
+No API keys are needed for Steps 1–3 — the app boots with every key blank.
 
 ## Quickstart
 
@@ -41,13 +44,15 @@ make web                          # Vite dev server on http://127.0.0.1:5173 (se
 ```
 
 Then open <http://127.0.0.1:5173> — the app redirects to `/review` and the header pill
-turns **green** once it can reach the backend.
+turns **green** once it can reach the backend. Photo ingestion lives on `/ingest`: drop
+JPEGs into `data/inbox/` and either press **Scan inbox now** or start the watcher.
 
 Useful URLs and checks:
 
 ```bash
-curl -s http://127.0.0.1:8000/api/v1/health   # {"status":"ok", ...}
-open  http://127.0.0.1:8000/docs              # OpenAPI (system routes only)
+curl -s http://127.0.0.1:8000/api/v1/health        # {"status":"ok", ...}
+curl -s -X POST http://127.0.0.1:8000/api/v1/ingest/scan -H 'content-type: application/json' -d '{}'
+open  http://127.0.0.1:8000/docs                    # OpenAPI
 ```
 
 Make targets:
@@ -69,12 +74,16 @@ backend/            FastAPI app, SQLAlchemy models, Alembic migrations, pytest s
   app/core/         config, paths, logging, exceptions
   app/db/           engine + pragmas, enums, model registry
   app/models/       all 17 tables (including the Phase 2 ones)
-  app/api/v1/       health / config / stats, Phase 2 webhook stubs
-  alembic/versions/0001_initial.py
-  tests/            isolated temp SQLite DB, schema + API contract tests
+  app/services/     sku_service, qr_service (encode/decode), label_service (PDF),
+                    image_service (EXIF/thumbs/sha256), ingest_service (label-first slicing)
+  app/workers/      watcher (watchdog + debounce, single-flight scan)
+  app/schemas/      Pydantic v2 request/response models
+  app/api/v1/       health / config / stats, SKU labels, ingestion, media, Phase 2 webhook stubs
+  alembic/versions/0001_initial.py, 0002_ingest_vocabulary.py
+  tests/            isolated temp SQLite DB, schema + service + API contract tests
 frontend/           Vite + React + TS + Tailwind shell
-  src/api/          client.ts (typed fetch wrapper), types.ts (schema mirrors)
-  src/components/   Layout, SideNav, StatusPill, PageHeader, EmptyState
+  src/api/          client.ts (fetch wrapper), endpoints.ts (per-module calls), types.ts
+  src/components/   Layout, SideNav, StatusPill, PageHeader, EmptyState, labels/*, ingest/*
   src/pages/        ReviewQueue, SkuLabels, Ingestion, Publish, Settings
 data/               gitignored runtime data (created on boot / by migrations)
 PLAN.md             the agreed build plan (source of truth)
@@ -95,21 +104,303 @@ data/
 └── logs/app.log
 ```
 
-## API surface (Step 1)
+## API surface
+
+**System (Step 1)**
 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/v1/health` | liveness + SQLite + data-dir health (`200` healthy, `503` degraded) |
 | GET | `/api/v1/config` | non-secret config snapshot (marketplace, defaults, feature flags) |
-| GET | `/api/v1/stats` | dashboard counters, every product status present and zeroed |
+| GET | `/api/v1/stats` | dashboard counters: every product status (zeroed when empty) + `orphan_photos` |
 | POST | `/api/v1/ebay/notifications` | **Phase 2 stub** → `501 NOT_IMPLEMENTED` |
 | GET | `/api/v1/listings` | **Phase 2 stub** → `501 NOT_IMPLEMENTED` |
+
+**SKU labels (Step 2)**
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/v1/skus/layouts` | layout presets + which one `LABEL_LAYOUT` selects |
+| POST | `/api/v1/skus/batches` | `{count, prefix?, separator?, padding?, layout?, qr_size_mm?, include_text?, label?}` → batch + codes |
+| GET | `/api/v1/skus/batches` | paginated batch list (`?page=&page_size=`) |
+| GET | `/api/v1/skus/batches/{batch_id}` | batch detail with every SKU |
+| GET | `/api/v1/skus/batches/{batch_id}/label-sheet.pdf` | the PNG-free, print-ready PDF (cached on `pdf_path`) |
+| POST | `/api/v1/skus/batches/{batch_id}/regenerate` | force a PDF rebuild |
+| POST | `/api/v1/skus/batches/{batch_id}/void-unassigned` | void the remaining unused codes of a batch |
+| GET | `/api/v1/skus` | SKU directory (`?status=&q=&batch_id=&page=&page_size=`) |
+| GET | `/api/v1/skus/{code}` | one SKU + its linked product summary |
+| GET | `/api/v1/skus/{code}/label.pdf` | single-label PDF (`?qr_size_mm=20`) |
+| POST | `/api/v1/skus/{code}/void` | void an unused code (`409` once assigned) |
+
+**Ingestion (Step 3)**
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/v1/ingest/scan` | ingest the inbox now (`{"dry_run": true}` plans without writing) → run + counts |
+| GET | `/api/v1/ingest/status` | inbox depth, orphan count, scan flag, watcher snapshot, latest run |
+| POST | `/api/v1/ingest/watcher/start` \| `/stop` | control the filesystem watcher at runtime |
+| GET | `/api/v1/ingest/runs` | paginated run history (`?page=&page_size=`) |
+| GET | `/api/v1/ingest/runs/{run_id}` | one run plus its per-file detail rows |
+| GET | `/api/v1/ingest/orphans` | photos parked in `processed/_unassigned/` (`?limit=`) |
+| POST | `/api/v1/ingest/orphans/{photo_id}/assign` | `{sku_code}` or `{product_id}` → creates the product when needed |
+| GET | `/api/v1/media/photos/{photo_id}` | image bytes, `?size=thumb` (400 px) or `?size=full` |
+
+**Vision AI listing engine (Step 4)**
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/v1/products/{product_id}/generate` | draft a listing (`{"force": true}` or `?force=true` rerolls; body optional) → generation + updated product |
+| GET | `/api/v1/products/{product_id}/generations` | every draft for the product, newest first |
+| POST | `/api/v1/products/{product_id}/generations/{generation_id}/apply` | re-apply an older draft to the product |
+| POST | `/api/v1/ai/jobs` | `{product_ids, force?}` → `202` + job id; generation runs in the background |
+| GET | `/api/v1/ai/jobs` \| `/api/v1/ai/jobs/{job_id}` | job tray / per-product progress |
+| POST | `/api/v1/ai/preview-prompt` | render the prompt for one product without calling the model |
+| GET | `/api/v1/ai/rules`, PUT | read / replace `listing.seo_rules` (unknown keys → `422`) |
+| GET | `/api/v1/ai/prompt-templates`, PUT | list versioned prompts, activate one by id |
+
+**Review queue (Step 5)**
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/v1/products` | filter `status`, `q`, `storage_bin`, `has_ai`, `sort`, paginate (archived hidden unless asked for) |
+| GET | `/api/v1/products/{product_id}` | full draft: every column + ordered photos + excluded photos + latest AI attempt |
+| PATCH | `/api/v1/products/{product_id}` | partial edit (`title`, `description`, `brand`, `product_code`, taxonomy, `item_specifics`, price, condition, `storage_bin`, `notes`) |
+| PUT | `/api/v1/products/{product_id}/photos/order` | `{photo_ids}` → new `sort_index`; index 0 becomes primary |
+| POST | `/api/v1/products/{product_id}/photos/{photo_id}/exclude` | drop a photo, promoting the next one when the primary goes |
+| POST | `/api/v1/products/{product_id}/photos/{photo_id}/restore` | put it back at the end (the QR label photo is refused) |
+| POST | `/api/v1/products/{product_id}/approve` | validate §4.4 rules → `APPROVED` (`422` with `details.fields`) |
+| POST | `/api/v1/products/{product_id}/unapprove` | `APPROVED` → `DRAFT` |
+| POST | `/api/v1/products/{product_id}/archive` | soft delete + `archived_at` |
+| GET | `/api/v1/products/{product_id}/history` | `product_status_history`, oldest first |
+| GET | `/api/v1/review-queue` | FIFO drafts + badge counts (`draft_count`, `draft_missing_ai_count`, `approved_count`) |
+
+**Publishing (Step 6)**
+
+| Method | Path | Purpose | eBay calls |
+|---|---|---|---|
+| POST | `/api/v1/publish/estimate` | `{product_ids?, all_approved?}` → `{items, image_uploads, inventory_calls, offer_calls, publish_calls, total_ebay_calls, chunk_size, skipped}` | 0 |
+| POST | `/api/v1/publish/run` | `{product_ids?, all_approved?, dry_run?, wait?}` → `202` + run; `wait=true` blocks until finished | `3·⌈N/25⌉` (0 when `dry_run`) |
+| GET | `/api/v1/publish/runs` \| `/runs/{run_id}` | run history / one run with per-item ledger | 0 |
+| GET | `/api/v1/publish/runs/{run_id}/items` | per-product stage results + eBay `errors[]` | 0 |
+| POST | `/api/v1/publish/runs/{run_id}/retry-failed` | new run covering only the failed items (`409` when there are none) | varies |
+| POST | `/api/v1/products/{product_id}/publish` | single-item convenience path (`?dry_run=&wait=`) | ≤ 3 |
+
+**eBay cache & auth (Step 6)**
+
+| Method | Path | Purpose | eBay calls |
+|---|---|---|---|
+| GET | `/api/v1/ebay/auth/status` | environment, marketplace, token lifetime, cache freshness (**never** refreshes) | 0 |
+| POST | `/api/v1/ebay/auth/refresh` | force a new access token (the token itself is never returned) | 1 |
+| POST | `/api/v1/ebay/sync/policies` | fulfillment/payment/return policies → `ebay_policies` | 3 |
+| POST | `/api/v1/ebay/sync/categories` | full category tree → `ebay_categories` (`{tree_id?}`) | 1–2 |
+| POST | `/api/v1/ebay/sync/aspects` | `{category_ids}` (≤ 10) → `ebay_category_aspects` | n |
+| GET | `/api/v1/ebay/policies` | cached policies + the ids the publisher would use | 0 |
+| GET | `/api/v1/ebay/categories?q=&leaf_only=` | cached category search for the review picker | 0 |
+| GET | `/api/v1/ebay/categories/{category_id}/aspects` | cached aspects (auto-syncs once when missing and credentials exist) | 0–1 |
+
+**Settings (Step 6)**
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/v1/settings` | every `app_settings` row, ordered by key |
+| PUT | `/api/v1/settings/{key}` | edit a whitelisted key (`listing.defaults`, `listing.seo_rules`, `ebay.default_policies`, `ebay.marketplace`); anything else is `422 SETTING_NOT_EDITABLE` |
+| POST | `/api/v1/settings/storage/test` | `put` → `head` → `delete` on `_healthcheck/ping.txt`; reports `{ok, backend, url, error, latency_ms}` |
 
 All errors share one envelope:
 
 ```json
 { "error": { "code": "NOT_FOUND", "message": "Not Found", "details": {} } }
 ```
+
+## SKU labels (Step 2)
+
+Codes are issued from the `sku_sequences` counter with a single
+`UPDATE … RETURNING` (never `MAX(code)+1`), so two simultaneous batches can never
+collide. A prefix that has no counter yet is created on the fly
+(`BAG-0001`, `BAG-0002`, …). Voiding a code sets `VOID` and **never** rewinds the
+counter — a burnt number is never reissued on a physical item.
+
+| Preset | Page | Grid | Labels/page |
+|---|---|---|---|
+| `avery_5160` (default) | US Letter | 3 × 10 | 30 |
+| `avery_5163` | US Letter | 2 × 5 | 10 |
+| `a4_3x8` | A4 | 3 × 8 | 24 |
+| `thermal_50x25` | 50 × 25 mm roll | 1 × 1 | 1 |
+
+Each label carries a QR code (error-correction level **H**, 4-module quiet zone) and the
+human-readable code unless `include_text` is off. Cell sizes are clamped to the page, so
+a preset can never draw outside the sheet. PDFs land in `data/labels/` and the path is
+cached on the batch, so a second download streams the same file; `regenerate` rebuilds it
+after a layout or QR-size change.
+
+Everything on this screen is offline: no eBay, Gemini or R2 call is made.
+
+## Photo ingestion (Step 3)
+
+A scan is **two-phase**: first every file in `data/inbox` is inspected and a plan is built,
+then the plan is applied in one transaction. `POST /ingest/scan {"dry_run": true}` runs only
+the first phase, so you can see what *would* happen without moving a byte — and without
+leaving a run behind. A real scan (manual or watcher-triggered) is recorded in
+`ingestion_runs` with per-file detail rows (`/ingest/runs/{id}`), and a process-wide lock
+makes scans single-flight so the watcher and a manual click can never race.
+
+Per file the pipeline is:
+
+1. **Read EXIF** — `DateTimeOriginal` (+ UTC offset) wins, otherwise the file's mtime is used
+   and `captured_at_source` records which one it was. Photos are processed in `captured_at`
+   order, which is what makes label-first grouping deterministic.
+2. **SHA-256 dedupe** — a file whose hash already exists in `photos` is skipped as a
+   duplicate (re-dropping the same photo into the inbox is harmless).
+3. **Decode the QR symbol** — `zxing-cpp` first, `pyzbar` as fallback, then a preprocess pass
+   (upscale + grayscale) for marginal label shots. A decodable code must resolve to an
+   assignable `SKUs` row: an unknown code is parked as an orphan, and a `VOID` label parks
+   itself *and* the photos that follow it instead of opening a product.
+4. **Group label-first** — a QR-label photo *closes* the open product, *opens* a new DRAFT
+   product for that SKU (`is_qr_boundary = true`, status `EXCLUDED`, so it never ends up in a
+   listing's images) and every following non-QR photo is attached to it with `sort_index`
+   1…n until the next label photo. Photos seen before the first valid label become
+   `ORPHAN`.
+5. **Normalise and file away** — the original is moved to `processed/{sku}/01.jpg…`
+   (longest edge ≤ `PHOTO_MAX_DIMENSION`, EXIF orientation applied), a 400 px grid thumbnail
+   goes to `derived/thumbs/{id}.jpg` and a 1024 px vision copy to `derived/ai/{id}.jpg`.
+   Orphans are parked in `processed/_unassigned/` under
+   `YYYYmmdd-HHMMSS-<sha8>.jpg` so the tray sorts chronologically.
+6. **Assign orphans** — `POST /ingest/orphans/{id}/assign` with `{sku_code}` (or
+   `{product_id}`) moves the photo into the product folder. A `GENERATED` code gets a new
+   DRAFT product automatically; the first photo of a product becomes its `is_primary` image.
+
+`GET /media/photos/{id}?size=thumb|full` streams the derived thumbnail or the stored
+original, so the browser never needs access to `data/`.
+
+The watcher (`watchdog`, `WATCHER_ENABLED=true` by default) debounces a burst of synced files
+for `WATCHER_DEBOUNCE_SECONDS` and then runs the same scan, so a photo that lands while it is
+running is ingested within a few seconds. It can be started and stopped from `/ingest`
+without a restart, and its counters (`scans_completed`, `last_scan_at`, `last_error`) are part
+of `/ingest/status`.
+
+The `/ingest` page shows the watcher snapshot, manual scan / dry-run buttons, the documented
+shooting order, paginated run history with expandable per-file detail, and the orphan tray
+where each parked photo can be assigned to a SKU.
+
+## Vision AI listing (Step 4)
+
+`POST /products/{id}/generate` turns a product's photos into a draft title, description,
+brand, category suggestion and item specifics. The call is **optional and copy-on-demand**:
+the draft lands in `ai_generations` and the product row is updated from it, so nothing is
+written twice and the model's raw JSON is always kept for auditing (`raw_response`).
+
+* **Prompt = data, not code.** `prompt_templates` holds versioned system/user prompts and
+  the response schema; `GET/PUT /ai/prompt-templates` swaps the active one without a deploy.
+  `listing.seo_rules` is rendered into the prompt *and* enforced afterwards by
+  `enforce_listing_rules` (title clamped to `title_max_chars` on a word boundary, banned
+  words removed, packaging/condition wording kept out of the description, the bare
+  `product_code` appended exactly once), so a rule cannot be missed by a chatty model.
+* **Cache on the input hash.** Photos (`id` + hash, in order), notes, product code, prompt
+  version and the SEO rules all feed the hash. Re-generating an unchanged product returns the
+  stored draft with `cached: true` and costs no call; `{"force": true}` always rerolls, and
+  editing a rule invalidates the cache because the rules are part of the hash.
+* **Failures are data.** A provider error or a non-JSON reply is retried
+  (`GEMINI_MAX_RETRIES`), then recorded as a `status=ERROR` generation with an `error_code`
+  — it never becomes an HTTP error, and a failed draft is never cached or applied.
+* **Budget guard.** `GEMINI_DAILY_CALL_BUDGET` counts real attempts for the day; once it is
+  spent, generation refuses with `429 AI_BUDGET_EXCEEDED` instead of silently billing.
+* **Bulk jobs.** `POST /ai/jobs` returns `202` immediately and works through the batch in the
+  background: one session and one try/except per product, so a product with no usable photos
+  is marked `NO_PHOTOS` while the rest succeed. An exhausted budget stops the job (remaining
+  items stay `PENDING`) rather than half-failing it. The registry is in memory and pruned, so
+  a restart forgets the job list while the generations survive.
+* `POST /ai/preview-prompt` renders the exact system/user prompt and rule bullets for a
+  product (with optional rule/notes overrides) without spending a call — the fastest way to
+  see what a rule change actually does.
+
+`VISION_PROVIDER=fake` runs the whole pipeline offline against a deterministic provider, and
+`python scripts/seed_prompt.py` seeds the rules row and the active template without booting
+the API (the app also does it on startup — both are idempotent).
+
+## Local review queue (Step 5)
+
+The review page (`/review`) is the human gate: it lists `DRAFT` products oldest-first, edits
+one fully, and approves it for Step 6 to publish. Every call it makes is local.
+
+* **Approval is a validation pass, not a button.** `approval_service` enforces the §4.4
+  rules — title 1–80 chars, `price_cents > 0`, a condition, a category, at least one active
+  photo — and returns `422 APPROVAL_VALIDATION_FAILED` with
+  `details.fields = {"price_cents": "…"}` so the form can highlight exactly those inputs.
+  A product that is already `APPROVED` is a `409`, not a `422` (it is a state conflict).
+* **`storage_bin` and `product_code` never block approval** (plan decision A3). They stay
+  editable in *any* status, including after `PUBLISHED`: the shelf position changes without
+  the listing changing. A draft with no bin approves cleanly.
+* **One photo is primary, always.** `PUT .../photos/order` replaces the whole order (the
+  list must name every active photo exactly once), and `exclude`/`restore` are the only other
+  writers of `sort_index` / `is_primary`. Excluding the primary promotes the next photo, and
+  the QR label shot can never be restored into a listing.
+* **Categories are verified twice.** When `ebay_categories` has rows for
+  `EBAY_MARKETPLACE_ID` (after Step 6 syncs the taxonomy) the id must exist there; while the
+  cache is empty — Step 5 standalone — any non-empty id is accepted.
+* **History is append-only.** Approve, unapprove and archive each write one
+  `product_status_history` row with `actor=USER`, which `/products/{id}/history` returns in
+  chronological order.
+* **AI from the queue.** The editor's *Generate AI / Regenerate* calls
+  `POST /products/{id}/generate` (saving unsaved edits first), the history picker re-applies
+  an older draft, and *Bulk Generate AI* sends the visible drafts without copy to
+  `POST /ai/jobs` and polls the job id.
+* **Keyboard:** `j` / `k` step through the queue, `a` approves — all ignored while a text
+  field has focus, so typing a title never triggers them.
+* `/stats` reports the live per-status counters plus `orphan_photos`, so the dashboard and
+  the queue always agree.
+
+## R2 hosting + eBay publishing (Step 6)
+
+`/publish` is the only page that can spend money, so it is built around one number:
+**`3 × ⌈N/25⌉` eBay calls per run** — `bulkCreateOrReplaceInventoryItem` →
+`bulkCreateOffer` → `bulkPublishOffer`, one call per stage per chunk of 25. Images are
+hosted on Cloudflare R2 and sent to eBay as **public CDN URLs**, so the Trading API's
+image-upload endpoints are never used (`D8`), and a photo is uploaded exactly once.
+
+### Setup once
+
+```bash
+cp .env.example backend/.env      # fill the R2_* and EBAY_* blocks
+cd backend
+python scripts/ebay_oauth_bootstrap.py     # prints the consent URL, exchanges the pasted code
+# → paste the refresh token it prints into backend/.env, restart the API
+python scripts/seed_ebay_cache.py --all    # policies (3 calls) + category tree (1–2 calls)
+python scripts/seed_ebay_cache.py --aspects --category-ids 15687   # aspects, on demand
+```
+
+Everything above is also a button on `/settings`: **Test R2 Storage**, **Refresh Token**,
+**Sync Policies**, **Sync Categories**. Policy ids resolve `app_settings['ebay.default_policies']`
+→ `ebay_policies` cache → `EBAY_*_POLICY_ID`, so a run never touches the account API (`D10`).
+
+### What a run does
+
+1. **Validate** every `APPROVED` product again (cheap, local, no network).
+2. **Upload** each active photo whose `r2_url` is still empty → `photos.r2_url` + status `UPLOADED`.
+3. **Inventory items** in chunks of 25 → per-item `statusCode`/`errors[]` recorded.
+4. **Offers** in chunks of 25 → `offerId` saved on the product + `product_listings`.
+5. **Publish** in chunks of 25 → `listingId`, `published_at`, `status = PUBLISHED`, history row.
+6. **Reconcile** the meter: `publish_runs.actual_ebay_calls` vs `estimated_ebay_calls`; a
+   mismatch is logged and written to `error_summary` rather than hidden.
+
+* **Dry run** walks steps 1–5 in memory — validation, policy resolution, both payloads, the
+  chunk plan — and finishes with `actual == estimated` and **zero** HTTP requests.
+* **Per-item isolation (`D12`)**: one rejected item becomes `PUBLISH_FAILED` with eBay's own
+  `errors[]` on its `publish_items` row; the rest of the batch publishes, and *Retry failed*
+  re-runs just those items.
+* **Re-runs are safe**: `createOrReplace` is idempotent, cached `r2_url`s mean 0 new uploads,
+  and already-`PUBLISHED` products are recorded as `SKIPPED`.
+* `storage_bin` is never sent to eBay and never required to publish.
+
+### Smoke checklist
+
+| Check | Expected |
+|---|---|
+| `POST /publish/estimate` with 30 approved products | `total_ebay_calls = 6` (`3 × ⌈30/25⌉`) |
+| `POST /publish/run {dry_run: true, wait: true}` | `status=COMPLETED`, `estimated == actual = 6`, 0 requests |
+| `POST /publish/run {wait: true}` on 3 products | 3 `SUCCESS` items, `PUBLISHED` products, `ebay_offer_id`/`ebay_listing_id`/`published_at` set |
+| Same run again | items `SKIPPED`, 0 eBay calls, 0 R2 uploads |
+| One invalid item | only that product `PUBLISH_FAILED`, error JSON preserved, others `PUBLISHED` |
+| `POST /publish/runs/{id}/retry-failed` | new run with exactly the failed items; a clean run returns `409` |
 
 ## Database
 
@@ -136,7 +427,36 @@ make build-web   # production build of the frontend
 
 The test suite never touches `data/`: `tests/conftest.py` points `DATABASE_URL` and
 `DATA_DIR` at a temporary directory before the app is imported, and applies the Alembic
-migration to it.
+migration to it. An autouse fixture restores the seeded state after every test, because
+SKU numbers are global.
+
+Step 2 coverage:
+
+- **allocation** — two threads creating 25-code batches simultaneously yield 50 unique,
+  contiguous codes; custom prefixes auto-initialise their own counter;
+- **QR** — encode → PNG → `zxing-cpp` decode returns the exact code, including a rotated
+  label, at error-correction level H;
+- **PDF** — `%PDF` output, page count math (35 labels on `avery_5160` → 2 pages), cached
+  reuse, forced regeneration, single-label PDFs, and no printed text when
+  `include_text=False`;
+- **void rules** — `GENERATED` → `VOID` succeeds and numbers never rewind, `ASSIGNED` →
+  `409 SKU_ASSIGNED`, batch void skips assigned codes.
+
+Step 3 coverage (**113 tests in total**, 31 of them for ingestion):
+
+- **scan pipeline** — the 8-photo fixture set (`label-1, 3 photos, label-2, 3 photos`) yields
+  two products with three photos each, `sort_index` 1…3, files renamed `01.jpg…` in
+  `processed/{sku}/`, label shots flagged `is_qr_boundary` and `EXCLUDED`;
+- **idempotency** — a second scan finds nothing, and a re-dropped file is skipped by
+  `sha256`; a pre-label photo lands in `processed/_unassigned/` and shows up as `ORPHAN`;
+- **dry run** — counts are reported but nothing is moved and no run row is written;
+- **orphans** — assigning to a `GENERATED` code creates the DRAFT product, the first photo
+  becomes `is_primary`, assigning to an existing product appends the next `sort_index`;
+- **watcher** — a file dropped after `start` is ingested by the debounced scan and the run is
+  tagged `WATCH`, while Syncthing's `*.tmp` partials are ignored;
+- **API contract** — every ingest/media endpoint's status codes and envelope, including
+  `404` for an unknown photo, `409` for a reassignment or a `VOID` SKU, and the archive-copy
+  fallback when a thumbnail is missing.
 
 ## Phone → inbox setup (Syncthing)
 
@@ -145,7 +465,9 @@ migration to it.
 3. Point the phone camera/sync folder at that shared folder, so label + item photos land
    in `data/inbox`.
 
-The watcher that consumes `data/inbox` is built in Step 3.
+The watcher that consumes `data/inbox` is built (Step 3): it starts with the app when
+`WATCHER_ENABLED=true` (the default) and can be toggled on `/ingest` or through
+`POST /api/v1/ingest/watcher/start|stop`.
 
 ## Shooting workflow — **QR LABEL FIRST**
 
@@ -180,11 +502,11 @@ before the first label from the orphan tray on `/ingest`.
 | Step | Scope | Status |
 |---|---|---|
 | 1 | Foundation: schema, migrations, system endpoints, UI shell | **done** |
-| 2 | QR SKU label generator (codes → PDF sheets) | planned |
-| 3 | Inbox watcher, ingestion pipeline, thumbnail derivatives | planned |
-| 4 | Gemini vision drafting + review queue | planned |
-| 5 | R2 image upload + eBay inventory/offer publish (dry-run + live) | planned |
-| 6 | Publish progress, per-item error handling, sold-item status | planned |
+| 2 | QR SKU label generator (codes → PDF sheets) | **done** |
+| 3 | Inbox watcher, ingestion pipeline, thumbnail derivatives | **done** |
+| 4 | Gemini vision drafting | **done** |
+| 5 | Review queue: edit, photo curation, approve/archive | **done** |
+| 6 | R2 image upload + eBay inventory/offer publish (dry-run + live) | **done** |
 
 Phase 2 (webhooks, per-marketplace listing state) is scaffolded in the schema only.
 

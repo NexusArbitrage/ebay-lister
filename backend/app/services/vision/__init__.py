@@ -1,0 +1,72 @@
+"""Vision AI listing engine (Step 4).
+
+Public surface, so callers do not have to know the module layout::
+
+    from app.services.vision import get_vision_provider, render_prompt, VisionResult
+
+* :mod:`.base` — the provider protocol, :class:`VisionResult`, retry/parse helpers.
+* :mod:`.prompts` — ``render_prompt``, the SEO rule renderer, ``enforce_listing_rules``.
+* :mod:`.gemini` — the ``google-genai`` adapter (lazy: only imported when selected).
+* :mod:`.fake` — deterministic provider for ``VISION_PROVIDER=fake`` and the tests.
+* :mod:`.factory` — settings → provider instance.
+"""
+
+from __future__ import annotations
+
+from app.services.vision.base import (
+    ImageInput,
+    ListingContext,
+    VisionError,
+    VisionProvider,
+    VisionProviderError,
+    VisionRequest,
+    VisionResponse,
+    VisionResult,
+    VisionSchemaError,
+    parse_vision_result,
+    run_with_retries,
+    summarise_images,
+)
+from app.services.vision.factory import (
+    SUPPORTED_PROVIDERS,
+    get_vision_provider,
+    reset_vision_provider,
+)
+from app.services.vision.prompts import (
+    DEFAULT_SEO_RULES,
+    PROMPT_VERSION,
+    SEO_RULES_KEY,
+    RenderedPrompt,
+    build_response_schema,
+    enforce_listing_rules,
+    normalise_seo_rules,
+    render_prompt,
+    render_rule_instructions,
+)
+
+__all__ = [
+    "DEFAULT_SEO_RULES",
+    "ImageInput",
+    "ListingContext",
+    "PROMPT_VERSION",
+    "RenderedPrompt",
+    "SEO_RULES_KEY",
+    "SUPPORTED_PROVIDERS",
+    "VisionError",
+    "VisionProvider",
+    "VisionProviderError",
+    "VisionRequest",
+    "VisionResponse",
+    "VisionResult",
+    "VisionSchemaError",
+    "build_response_schema",
+    "enforce_listing_rules",
+    "get_vision_provider",
+    "normalise_seo_rules",
+    "parse_vision_result",
+    "render_prompt",
+    "render_rule_instructions",
+    "reset_vision_provider",
+    "run_with_retries",
+    "summarise_images",
+]

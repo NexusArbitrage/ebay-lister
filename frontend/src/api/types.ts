@@ -560,4 +560,258 @@ export interface AiJob {
   items: AiJobItem[];
 }
 
+/* ------------------------------------------------------------------------- *
+ * Module 5 — publishing (PLAN.md §4.6 / §4.7 / §4.8)
+ * ------------------------------------------------------------------------- */
 
+export type PublishRunMode = "DRY_RUN" | "LIVE";
+export type PublishRunStatus =
+  | "PENDING"
+  | "RUNNING"
+  | "COMPLETED"
+  | "COMPLETED_WITH_ERRORS"
+  | "FAILED"
+  | "CANCELLED";
+export type PublishStage = "IMAGE_UPLOAD" | "INVENTORY_ITEM" | "OFFER" | "PUBLISH" | "DONE";
+export type PublishItemStatus = "PENDING" | "RUNNING" | "SUCCESS" | "FAILED" | "SKIPPED";
+
+/** How a run picks its products. */
+export interface PublishTarget {
+  product_ids?: number[];
+  all_approved?: boolean;
+}
+
+/** A named product the backend will not publish, and why. */
+export interface SkippedProduct {
+  product_id: number;
+  sku_code: string;
+  reason: string;
+}
+
+/** `POST /publish/estimate` — the call-efficiency banner. */
+export interface PublishEstimate {
+  items: number;
+  image_uploads: number;
+  inventory_calls: number;
+  offer_calls: number;
+  publish_calls: number;
+  total_ebay_calls: number;
+  chunk_size: number;
+  product_ids: number[];
+  skipped: SkippedProduct[];
+}
+
+/** `POST /publish/run`. `wait` blocks server-side (used by scripts and tests). */
+export interface PublishRunRequest extends PublishTarget {
+  dry_run?: boolean;
+  wait?: boolean;
+}
+
+/** One eBay `errors[]` entry, stored verbatim from the bulk response body. */
+export interface PublishItemError {
+  code?: string | number;
+  errorId?: number;
+  message?: string;
+  longMessage?: string;
+  domain?: string;
+  details?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface PublishItem {
+  id: number;
+  run_id: number;
+  product_id: number;
+  sku_code: string | null;
+  product_title: string | null;
+  stage: PublishStage;
+  status: PublishItemStatus;
+  ebay_http_status: number | null;
+  ebay_errors: PublishItemError[] | null;
+  offer_id: string | null;
+  listing_id: string | null;
+  attempts: number;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface PublishRunCounts {
+  total: number;
+  succeeded: number;
+  failed: number;
+  skipped: number;
+  pending: number;
+}
+
+/** The call-efficiency ledger: `estimated_ebay_calls` should equal `actual_ebay_calls`. */
+export interface PublishRun {
+  id: number;
+  mode: PublishRunMode;
+  status: PublishRunStatus;
+  requested_product_count: number;
+  chunk_size: number;
+  estimated_ebay_calls: number;
+  actual_ebay_calls: number;
+  request_filter: Record<string, unknown> | null;
+  started_at: string | null;
+  finished_at: string | null;
+  error_summary: string | null;
+  created_at: string;
+  counts: PublishRunCounts;
+}
+
+export interface PublishRunDetail extends PublishRun {
+  items: PublishItem[];
+}
+
+export interface PublishRunPage {
+  items: PublishRun[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+/* --- eBay cache & auth ---------------------------------------------------- */
+
+export interface CacheStatus {
+  items: number;
+  fetched_at: string | null;
+}
+
+export interface CategoryCacheStatus extends CacheStatus {
+  tree_id: string | null;
+}
+
+export interface EbayAuthStatus {
+  configured: boolean;
+  environment: string;
+  marketplace_id: string;
+  content_language: string;
+  api_base_url: string;
+  token_present: boolean;
+  token_expires_at: string | null;
+  token_seconds_remaining: number | null;
+  policy_cache: CacheStatus;
+  category_cache: CategoryCacheStatus;
+}
+
+export interface EbayTokenRefresh {
+  token_present: boolean;
+  expires_at: string | null;
+  seconds_remaining: number | null;
+  environment: string;
+  marketplace_id: string;
+}
+
+export type EbayPolicyType = "FULFILLMENT" | "PAYMENT" | "RETURN";
+
+export interface EbayPolicy {
+  id: number;
+  policy_type: EbayPolicyType;
+  ebay_policy_id: string;
+  marketplace_id: string;
+  name: string | null;
+  description: string | null;
+  is_default: boolean;
+  fetched_at: string;
+}
+
+export interface EbayPolicyListResponse {
+  items: EbayPolicy[];
+  defaults: Record<string, string>;
+}
+
+export interface EbayCategory {
+  category_id: string;
+  name: string;
+  full_path: string | null;
+  parent_category_id: string | null;
+  is_leaf: boolean;
+  category_tree_id: string;
+}
+
+export interface EbayCategorySearchResponse {
+  items: EbayCategory[];
+  total: number;
+  query: string | null;
+  tree_id: string | null;
+  cached: number;
+}
+
+export type AspectMode = "FREE_TEXT" | "SELECTION_ONLY";
+export type AspectCardinality = "SINGLE" | "MULTI";
+
+export interface EbayAspect {
+  aspect_name: string;
+  is_required: boolean;
+  aspect_mode: AspectMode | null;
+  cardinality: AspectCardinality | null;
+  data_type: string | null;
+  allowed_values: string[] | null;
+  fetched_at: string;
+}
+
+export interface EbayAspectListResponse {
+  category_id: string;
+  items: EbayAspect[];
+  cached: boolean;
+}
+
+export interface PolicySyncResponse {
+  marketplace_id: string;
+  counts: Record<string, number>;
+  total: number;
+  defaults_applied: Record<string, string>;
+  fetched_at: string;
+}
+
+export interface CategorySyncResponse {
+  tree_id: string;
+  marketplace_id: string;
+  categories: number;
+  tree_version: string | null;
+  fetched_at: string;
+}
+
+export interface AspectSyncResponse {
+  tree_id: string;
+  categories: string[];
+  aspects: number;
+  per_category: Record<string, number>;
+  fetched_at: string;
+}
+
+/* --- Settings ------------------------------------------------------------- */
+
+export interface SettingEntry {
+  key: string;
+  value: unknown;
+  description: string | null;
+  updated_at: string | null;
+}
+
+export interface SettingsListResponse {
+  items: SettingEntry[];
+}
+
+export interface StorageTestResponse {
+  ok: boolean;
+  backend: string;
+  key: string;
+  url: string | null;
+  error: string | null;
+  error_code: string | null;
+  latency_ms: number;
+}
+
+
+
+/** `GET/PUT /ai/rules` — the effective SEO rules plus the built-in defaults. */
+export interface SeoRulesResponse {
+  rules: Record<string, unknown>;
+  defaults: Record<string, unknown>;
+}
+
+export interface SeoRulesUpdate {
+  rules: Record<string, unknown>;
+}

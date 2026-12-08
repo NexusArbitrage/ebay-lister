@@ -75,9 +75,7 @@ class ExternalServiceError(AppError):
     message = "An upstream service returned an unusable response."
 
 
-def error_body(
-    code: str, message: str, details: dict[str, Any] | None = None
-) -> dict[str, Any]:
+def error_body(code: str, message: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"error": {"code": code, "message": message, "details": details or {}}}
 
 
@@ -118,9 +116,7 @@ async def http_exception_handler(_: Request, exc: StarletteHTTPException) -> JSO
     )
 
 
-async def request_validation_handler(
-    _: Request, exc: RequestValidationError
-) -> JSONResponse:
+async def request_validation_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
     fields = [
         {
             "loc": ".".join(str(part) for part in error.get("loc", ())),
@@ -131,9 +127,7 @@ async def request_validation_handler(
     ]
     return JSONResponse(
         status_code=422,
-        content=error_body(
-            "VALIDATION_ERROR", "Request validation failed.", {"fields": fields}
-        ),
+        content=error_body("VALIDATION_ERROR", "Request validation failed.", {"fields": fields}),
     )
 
 

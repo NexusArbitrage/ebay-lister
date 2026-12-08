@@ -21,8 +21,8 @@ class IngestionRun(Base):
     trigger: Mapped[IngestionTrigger] = mapped_column(
         enum_type(IngestionTrigger, "ck_ingestion_runs_trigger"),
         nullable=False,
-        default=IngestionTrigger.WATCHER,
-        server_default=IngestionTrigger.WATCHER.value,
+        default=IngestionTrigger.WATCH,
+        server_default=IngestionTrigger.WATCH.value,
     )
     status: Mapped[IngestionStatus] = mapped_column(
         enum_type(IngestionStatus, "ck_ingestion_runs_status"),
@@ -36,10 +36,14 @@ class IngestionRun(Base):
     files_seen: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
-    photos_imported: Mapped[int] = mapped_column(
+    files_processed: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
-    photos_grouped: Mapped[int] = mapped_column(
+    #: Non-QR boundary photos attached to a product (``photos_linked`` in plan §3.3).
+    photos_linked: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    photos_orphaned: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
     duplicates_skipped: Mapped[int] = mapped_column(

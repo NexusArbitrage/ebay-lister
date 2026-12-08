@@ -40,6 +40,10 @@ class Product(Base):
     title: Mapped[str | None] = mapped_column(sa.Text)
     description: Mapped[str | None] = mapped_column(sa.Text)
     brand: Mapped[str | None] = mapped_column(sa.String(120))
+    #: Manufacturer part / model number (``774920``). Optional, typed in by the owner,
+    #: and appended verbatim to the bottom of the description when
+    #: ``listing.seo_rules.append_bare_product_code`` is set.
+    product_code: Mapped[str | None] = mapped_column(sa.Text)
 
     # --- eBay taxonomy ---------------------------------------------------
     category_id: Mapped[str | None] = mapped_column(sa.String(32))
@@ -148,7 +152,5 @@ class ProductStatusHistory(Base):
     product: Mapped[Product] = relationship(back_populates="status_history")
 
     __table_args__ = (
-        sa.Index(
-            "ix_product_status_history_product_created", "product_id", "created_at"
-        ),
+        sa.Index("ix_product_status_history_product_created", "product_id", "created_at"),
     )

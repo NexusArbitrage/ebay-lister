@@ -781,6 +781,12 @@ exactly 2 products created with 3 photos each, correct `sort_index`, label photo
 from the listing image set, files moved, rerunning `scan` is idempotent (0 new photos), a photo dropped while the watcher
 runs is ingested within ~7 s, duplicate file ignored by `sha256`, and a pre-QR photo lands in the orphan tray.
 **External calls:** 0.
+**Status:** ✅ done — `qr_service.decode` (zxing → pyzbar → preprocess), `image_service`
+(EXIF `captured_at`, 2000 px archive + 400 px thumb + 1024 px AI copy, sha256), `ingest_service`
+(two-phase plan/apply behind a single-flight lock, label-first grouping, orphan parking and
+assignment), `workers/watcher.py` (watchdog + debounce, start/stop at runtime), `/api/v1/ingest/*`,
+`/api/v1/media/photos/{id}`, migration `0002_ingest_vocabulary`, the `/ingest` page and 31 tests
+(113 in the suite).
 
 ---
 

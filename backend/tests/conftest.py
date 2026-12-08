@@ -8,6 +8,7 @@ SQLite file that was built by the real Alembic migration — never against ``dat
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
@@ -90,3 +92,125 @@ def client(migrated_db_path: Path) -> Iterator[TestClient]:
     application = create_app()
     with TestClient(application) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def inbox() -> Path:
+    """The ingestion inbox of the throwaway test data directory."""
+    from app.core.paths import get_data_paths
+
+    return get_data_paths().inbox
+
+
+@pytest.fixture
+def db_session(migrated_db_path: Path) -> Iterator[Session]:
+    """Function-scoped ORM session against the migrated test database."""
+    from app.db.base import get_session_factory
+
+    session = get_session_factory()()
+    try:
+        yield session
+    finally:
+        session.rollback()
+        session.close()
+
+
+#: Tables Steps 2+ write to. Cleared child-first so foreign keys stay satisfied.
+_MUTABLE_TABLES = (
+    "photos",
+    "ai_generations",
+    "publish_items",
+    "product_status_history",
+    "product_listings",
+    "ebay_notifications",
+    "ebay_category_aspects",
+    "ebay_categories",
+    "ebay_policies",
+    "publish_runs",
+    "ingestion_runs",
+    "products",
+    "skus",
+    "sku_batches",
+)
+
+
+@pytest.fixture(autouse=True)
+def reset_mutable_tables(migrated_db_path: Path) -> Iterator[None]:
+    """Restore the seeded state after every test.
+
+    SKU numbers are global, so a test that issues labels would otherwise shift the codes
+    every later test sees. This keeps each test independent without a per-test database.
+    """
+    yield
+
+    from app.core.paths import get_data_paths
+    from app.db.base import get_engine
+    from sqlalchemy import text
+
+    with get_engine().begin() as connection:
+        for table in _MUTABLE_TABLES:
+            connection.execute(text(f"DELETE FROM {table}"))
+        connection.execute(text("DELETE FROM sku_sequences WHERE prefix <> 'SKU'"))
+        connection.execute(
+            text(
+                "UPDATE sku_sequences SET next_number = 1, separator = '-', padding = 4 "
+                "WHERE prefix = 'SKU'"
+            )
+        )
+
+    for pdf in get_data_paths().labels.glob("*.pdf"):
+        pdf.unlink(missing_ok=True)
+
+    _clear_photo_tree()
+
+
+@pytest.fixture(autouse=True)
+def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
+    """Put the seeded SEO rules, prompt template and eBay policy defaults back.
+
+    Step 4's settings are global rows (one ``listing.seo_rules``, one active template) and
+    Step 6's ``ebay.default_policies`` is written by the policy sync, so a test that edits any
+    of them would otherwise change what later tests see.
+    """
+    yield
+
+    from app.db.base import session_scope
+    from app.services import prompt_service, settings_service
+    from app.services.ebay.mapper import DEFAULT_POLICIES_KEY
+    from app.services.vision import DEFAULT_SEO_RULES
+
+    with session_scope() as db:
+        settings_service.set_value(
+            db,
+            settings_service.SEO_RULES_KEY,
+            dict(DEFAULT_SEO_RULES),
+            description=settings_service.SEO_RULES_DESCRIPTION,
+        )
+        settings_service.set_value(
+            db,
+            DEFAULT_POLICIES_KEY,
+            {"fulfillment": "", "payment": "", "return": "", "merchant_location_key": ""},
+            description="eBay policy ids used by the publisher (PLAN.md §3.3).",
+        )
+        prompt_service.seed_default_template(db)
+
+
+def _clear_photo_tree() -> None:
+    """Remove ingested photos, derived images and leftovers from the test inbox.
+
+    Only the *contents* go: the directory skeleton is recreated immediately, because
+    ``derived/thumbs`` and ``derived/ai`` are part of the app's required layout and the
+    health check reports ``503`` when one of them is missing.
+    """
+    from app.core.paths import get_data_paths
+
+    paths = get_data_paths()
+    for directory in (paths.inbox, paths.processed, paths.derived):
+        if not directory.is_dir():
+            continue
+        for entry in directory.iterdir():
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+    paths.ensure()

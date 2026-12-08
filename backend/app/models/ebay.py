@@ -124,8 +124,8 @@ class ProductListing(Base):
     offer_status: Mapped[OfferStatus] = mapped_column(
         enum_type(OfferStatus, "ck_product_listings_offer_status"),
         nullable=False,
-        default=OfferStatus.DRAFT,
-        server_default=OfferStatus.DRAFT.value,
+        default=OfferStatus.CREATED,
+        server_default=OfferStatus.CREATED.value,
     )
     listing_format: Mapped[ListingFormat] = mapped_column(
         enum_type(ListingFormat, "ck_product_listings_listing_format"),
@@ -212,10 +212,6 @@ class EbayNotification(Base):
 
     __table_args__ = (
         sa.UniqueConstraint("notification_id", name="uq_ebay_notifications_notification_id"),
-        sa.Index(
-            "ix_ebay_notifications_status_received", "process_status", "received_at"
-        ),
+        sa.Index("ix_ebay_notifications_status_received", "process_status", "received_at"),
         sa.Index("ix_ebay_notifications_listing_id", "related_listing_id"),
     )
-
-

@@ -9,6 +9,7 @@
 
 import type { AiGeneration, ProductDetail, StatusHistoryEntry } from "../../api/types";
 
+import { CategoryPicker } from "./CategoryPicker";
 import { ItemSpecificsEditor } from "./ItemSpecificsEditor";
 import { MoneyInput } from "./MoneyInput";
 import type { ListingForm } from "./listingForm";
@@ -264,8 +265,18 @@ export function ListingEditor({
             <FieldError message={fieldErrors.condition_code} />
           </label>
 
+          <CategoryPicker
+            categoryId={form.categoryId}
+            categoryName={form.categoryName}
+            disabled={busy}
+            error={fieldErrors.category_id}
+            onSelect={({ categoryId, categoryName }) =>
+              onFormChange({ categoryId, categoryName })
+            }
+          />
+
           <label className="grid gap-1 text-xs font-medium text-slate-600">
-            Category ID
+            Category ID <span className="font-normal text-slate-400">(manual)</span>
             <input
               type="text"
               value={form.categoryId}
@@ -279,7 +290,6 @@ export function ListingEditor({
                   : "border-slate-300 focus:border-brand-500 focus:ring-brand-100",
               ].join(" ")}
             />
-            <FieldError message={fieldErrors.category_id} />
           </label>
 
           <label className="grid gap-1 text-xs font-medium text-slate-600">

@@ -1,0 +1,137 @@
+"""Ingestion endpoints — Module 2 (PLAN.md §3.3 / §4.3).
+
+Everything here is local: the inbox folder, the processed archive and SQLite. No
+Gemini, R2 or eBay call is made, so the photo pipeline works fully offline.
+
+Errors keep the project envelope: a scan that collides with a running one is a ``409``,
+an unknown photo or run is a ``404``.
+"""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Query
+
+from app.api.deps import DbSession, SettingsDep
+from app.core.paths import get_data_paths
+from app.db.enums import IngestionTrigger
+from app.schemas.ingest import (
+    IngestionRunPage,
+    IngestionRunRead,
+    IngestStatusResponse,
+    OrphanAssignRequest,
+    OrphanAssignResponse,
+    OrphanListResponse,
+    ScanRequest,
+    ScanResponse,
+    WatcherStatusRead,
+)
+from app.schemas.photo import PhotoRead
+from app.services import ingest_service
+from app.workers.watcher import get_watcher
+
+router = APIRouter(prefix="/ingest", tags=["ingest"])
+
+
+@router.post(
+    "/scan",
+    response_model=ScanResponse,
+    summary="Scan the inbox now",
+    responses={409: {"description": "Another ingestion scan is already running"}},
+)
+def scan(settings: SettingsDep, payload: ScanRequest | None = None) -> ScanResponse:
+    """Ingest (or, with ``dry_run``, only plan) everything in ``data/inbox``."""
+    result = ingest_service.scan_inbox(
+        IngestionTrigger.MANUAL,
+        dry_run=bool(payload and payload.dry_run),
+        settings=settings,
+    )
+    return ScanResponse.from_result(result)
+
+
+@router.get("/status", response_model=IngestStatusResponse, summary="Ingestion snapshot")
+def status(db: DbSession, settings: SettingsDep) -> IngestStatusResponse:
+    """Inbox depth, orphan backlog and the last run — everything the page needs."""
+    paths = get_data_paths()
+    latest = ingest_service.latest_run(db)
+    return IngestStatusResponse(
+        inbox_dir=str(paths.inbox),
+        inbox_files=ingest_service.inbox_file_count(paths, settings),
+        scanning=ingest_service.scan_is_running(),
+        orphan_count=ingest_service.orphan_count(db),
+        watcher=WatcherStatusRead.from_status(get_watcher(settings=settings).status()),
+        latest_run=IngestionRunRead.model_validate(latest) if latest is not None else None,
+    )
+
+
+@router.post("/watcher/start", response_model=WatcherStatusRead, summary="Start the inbox watcher")
+def start_watcher(settings: SettingsDep) -> WatcherStatusRead:
+    """Begin watching ``data/inbox`` (idempotent)."""
+    watcher = get_watcher(paths=get_data_paths(), settings=settings)
+    watcher.start()
+    return WatcherStatusRead.from_status(watcher.status())
+
+
+@router.post("/watcher/stop", response_model=WatcherStatusRead, summary="Stop the inbox watcher")
+def stop_watcher(settings: SettingsDep) -> WatcherStatusRead:
+    """Stop watching; a pending debounce is discarded."""
+    watcher = get_watcher(settings=settings)
+    watcher.stop()
+    return WatcherStatusRead.from_status(watcher.status())
+
+
+@router.get("/runs", response_model=IngestionRunPage, summary="Ingestion run history")
+def list_runs(
+    db: DbSession,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+) -> IngestionRunPage:
+    """Newest-first page of runs with their counters."""
+    runs, total = ingest_service.list_runs(db, page=page, page_size=page_size)
+    return IngestionRunPage(
+        items=[IngestionRunRead.model_validate(run) for run in runs],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/runs/{run_id}", response_model=IngestionRunRead, summary="One ingestion run")
+def get_run(run_id: int, db: DbSession) -> IngestionRunRead:
+    """A single run, including its per-file audit trail."""
+    return IngestionRunRead.model_validate(ingest_service.get_run(db, run_id))
+
+
+@router.get("/orphans", response_model=OrphanListResponse, summary="Photos awaiting a product")
+def list_orphans(db: DbSession, limit: int = Query(100, ge=1, le=500)) -> OrphanListResponse:
+    """Photos parked in ``processed/_unassigned`` (newest capture first)."""
+    photos = ingest_service.list_orphans(db, limit=limit)
+    return OrphanListResponse(
+        items=[PhotoRead.from_photo(photo) for photo in photos],
+        total=len(photos),
+    )
+
+
+@router.post(
+    "/orphans/{photo_id}/assign",
+    response_model=OrphanAssignResponse,
+    summary="Attach an orphan photo to a product",
+)
+def assign_orphan(
+    photo_id: int, payload: OrphanAssignRequest, db: DbSession
+) -> OrphanAssignResponse:
+    """Move the photo into ``processed/<SKU>/`` and give it a ``sort_index``.
+
+    A ``GENERATED`` SKU is bound to a new ``DRAFT`` product on the fly; an unknown,
+    ``VOID`` or already-assigned target is rejected.
+    """
+    result = ingest_service.assign_orphan_photo(
+        db, photo_id, sku_code=payload.sku_code, product_id=payload.product_id
+    )
+    db.commit()
+    return OrphanAssignResponse(
+        photo=PhotoRead.from_photo(result.photo),
+        product_id=result.product.id,
+        sku_code=result.sku_code,
+        is_primary=result.is_primary,
+        product_created=result.product_created,
+    )

@@ -49,23 +49,34 @@ class ProductStatus(enum.StrEnum):
 
 
 class PhotoStatus(enum.StrEnum):
+    """Photo lifecycle (PLAN §3.4).
+
+    ``ORPHAN`` — arrived before any valid QR label, parked in ``processed/_unassigned``.
+    ``INGESTED`` — attached to a product and part of its listing image set.
+    ``EXCLUDED`` — kept locally but never published (the QR label shot itself).
+    """
+
+    ORPHAN = "ORPHAN"
     INGESTED = "INGESTED"
-    PROCESSED = "PROCESSED"
-    UNASSIGNED = "UNASSIGNED"
-    SKIPPED = "SKIPPED"
+    EXCLUDED = "EXCLUDED"
+    UPLOADED = "UPLOADED"
+    UPLOAD_FAILED = "UPLOAD_FAILED"
 
 
 class CapturedAtSource(enum.StrEnum):
+    """Where ``photos.captured_at`` came from, in order of trustworthiness."""
+
     EXIF = "EXIF"
-    FILE_MTIME = "FILE_MTIME"
-    MANUAL = "MANUAL"
-    INGEST_TIME = "INGEST_TIME"
+    FILENAME = "FILENAME"
+    MTIME = "MTIME"
 
 
 class IngestionTrigger(enum.StrEnum):
-    WATCHER = "WATCHER"
+    """What kicked off an ingestion run."""
+
+    WATCH = "WATCH"
+    STARTUP = "STARTUP"
     MANUAL = "MANUAL"
-    CLI = "CLI"
 
 
 class IngestionStatus(enum.StrEnum):
@@ -76,21 +87,37 @@ class IngestionStatus(enum.StrEnum):
 
 
 class AiGenerationStatus(enum.StrEnum):
+    """Lifecycle of one vision call (PLAN.md §3.3: ``SUCCESS`` / ``ERROR``).
+
+    ``VALIDATION_FAILED`` was Step 1's extra state; a schema violation is now simply an
+    ``ERROR`` whose ``error_code`` says ``VISION_SCHEMA_INVALID``.
+    """
+
     PENDING = "PENDING"
     RUNNING = "RUNNING"
-    SUCCEEDED = "SUCCEEDED"
-    FAILED = "FAILED"
-    VALIDATION_FAILED = "VALIDATION_FAILED"
+    SUCCESS = "SUCCESS"
+    ERROR = "ERROR"
 
 
 class AiTrigger(enum.StrEnum):
+    """What asked for a generation.
+
+    ``PIPELINE`` — the ingestion worker will use it in a later step;
+    ``MANUAL`` — one product generated from the review UI;
+    ``BULK`` — a ``POST /api/v1/ai/jobs`` batch;
+    ``RETRY`` — a re-run after a failure.
+    """
+
     PIPELINE = "PIPELINE"
     MANUAL = "MANUAL"
+    BULK = "BULK"
     RETRY = "RETRY"
 
 
 class PublishRunMode(enum.StrEnum):
-    DRAFT = "DRAFT"
+    """``DRY_RUN`` validates and simulates; ``LIVE`` talks to R2 and eBay."""
+
+    DRY_RUN = "DRY_RUN"
     LIVE = "LIVE"
 
 
@@ -104,14 +131,19 @@ class PublishRunStatus(enum.StrEnum):
 
 
 class PublishStage(enum.StrEnum):
+    """The four write stages of a run (PLAN.md §3.3 ``publish_items.stage``)."""
+
+    IMAGE_UPLOAD = "IMAGE_UPLOAD"
+    INVENTORY_ITEM = "INVENTORY_ITEM"
     OFFER = "OFFER"
     PUBLISH = "PUBLISH"
+    DONE = "DONE"
 
 
 class PublishItemStatus(enum.StrEnum):
     PENDING = "PENDING"
     RUNNING = "RUNNING"
-    SUCCEEDED = "SUCCEEDED"
+    SUCCESS = "SUCCESS"
     FAILED = "FAILED"
     SKIPPED = "SKIPPED"
 
@@ -123,10 +155,14 @@ class EbayPolicyType(enum.StrEnum):
 
 
 class OfferStatus(enum.StrEnum):
-    DRAFT = "DRAFT"
+    """Lifecycle of one eBay offer (PLAN.md §3.3 ``product_listings.offer_status``)."""
+
+    CREATED = "CREATED"
     PUBLISHED = "PUBLISHED"
     ENDED = "ENDED"
-    OUT_OF_STOCK = "OUT_OF_STOCK"
+    SOLD = "SOLD"
+    SUSPENDED = "SUSPENDED"
+    ERROR = "ERROR"
 
 
 class ListingFormat(enum.StrEnum):

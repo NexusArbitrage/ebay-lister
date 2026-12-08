@@ -1,0 +1,164 @@
+"""eBay cache & auth schemas (PLAN.md §4.7)."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.db.enums import AspectCardinality, AspectMode, EbayPolicyType
+from app.schemas.common import UtcDatetime
+
+
+class CacheStatus(BaseModel):
+    """Row count plus freshness of one cache table (drives the staleness badge)."""
+
+    items: int = 0
+    fetched_at: UtcDatetime | None = None
+
+
+class CategoryCacheStatus(CacheStatus):
+    """Category cache plus the tree the rows belong to."""
+
+    tree_id: str | None = None
+
+
+class EbayAuthStatusResponse(BaseModel):
+    """``GET /api/v1/ebay/auth/status`` — everything Settings needs, no secrets."""
+
+    configured: bool
+    environment: str
+    marketplace_id: str
+    content_language: str
+    api_base_url: str
+    token_present: bool
+    token_expires_at: UtcDatetime | None = None
+    token_seconds_remaining: int | None = None
+    policy_cache: CacheStatus = Field(default_factory=CacheStatus)
+    category_cache: CategoryCacheStatus = Field(default_factory=CategoryCacheStatus)
+
+
+class EbayTokenRefreshResponse(BaseModel):
+    """``POST /api/v1/ebay/auth/refresh`` — the new token's lifetime, never the token."""
+
+    token_present: bool
+    expires_at: UtcDatetime | None = None
+    seconds_remaining: int | None = None
+    environment: str
+    marketplace_id: str
+
+
+class EbayPolicyRead(BaseModel):
+    """One cached business policy."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    policy_type: EbayPolicyType
+    ebay_policy_id: str
+    marketplace_id: str
+    name: str | None = None
+    description: str | None = None
+    is_default: bool = False
+    fetched_at: UtcDatetime
+
+
+class EbayPolicyListResponse(BaseModel):
+    """Cached policies plus the ids the publisher would use right now."""
+
+    items: list[EbayPolicyRead] = Field(default_factory=list)
+    defaults: dict[str, str] = Field(default_factory=dict)
+
+
+class EbayCategoryRead(BaseModel):
+    """One cached category (the picker's row)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    category_id: str
+    name: str
+    full_path: str | None = None
+    parent_category_id: str | None = None
+    is_leaf: bool = True
+    category_tree_id: str
+
+
+class EbayCategorySearchResponse(BaseModel):
+    """``GET /api/v1/ebay/categories?q=`` — search results over the local cache."""
+
+    items: list[EbayCategoryRead] = Field(default_factory=list)
+    total: int = 0
+    query: str | None = None
+    tree_id: str | None = None
+    cached: int = Field(0, description="Total cached categories for this tree")
+
+
+class EbayAspectRead(BaseModel):
+    """One cached item aspect (with the allowed values when eBay restricts them)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    aspect_name: str
+    is_required: bool = False
+    aspect_mode: AspectMode | None = None
+    cardinality: AspectCardinality | None = None
+    data_type: str | None = None
+    allowed_values: list[str] | None = None
+    fetched_at: UtcDatetime
+
+
+class EbayAspectListResponse(BaseModel):
+    """``GET /api/v1/ebay/categories/{id}/aspects``."""
+
+    category_id: str
+    items: list[EbayAspectRead] = Field(default_factory=list)
+    cached: bool = True
+
+    @property
+    def required_names(self) -> list[str]:
+        return [aspect.aspect_name for aspect in self.items if aspect.is_required]
+
+
+class CategorySyncRequest(BaseModel):
+    """Body for ``POST /api/v1/ebay/sync/categories`` (omitting ``tree_id`` auto-detects)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tree_id: str | None = None
+
+
+class AspectSyncRequest(BaseModel):
+    """Body for ``POST /api/v1/ebay/sync/aspects`` (≤ 10 category ids)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    category_ids: list[str] = Field(default_factory=list)
+    tree_id: str | None = None
+
+
+class PolicySyncResponse(BaseModel):
+    """Result of a 3-call policy sync."""
+
+    marketplace_id: str
+    counts: dict[str, int] = Field(default_factory=dict)
+    total: int = 0
+    defaults_applied: dict[str, str] = Field(default_factory=dict)
+    fetched_at: UtcDatetime
+
+
+class CategorySyncResponse(BaseModel):
+    """Result of a 1-call category tree sync."""
+
+    tree_id: str
+    marketplace_id: str
+    categories: int
+    tree_version: str | None = None
+    fetched_at: UtcDatetime
+
+
+class AspectSyncResponse(BaseModel):
+    """Result of an on-demand aspect sync."""
+
+    tree_id: str
+    categories: list[str] = Field(default_factory=list)
+    aspects: int = 0
+    per_category: dict[str, int] = Field(default_factory=dict)
+    fetched_at: UtcDatetime
