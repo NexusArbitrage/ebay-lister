@@ -1,0 +1,133 @@
+"""Schema-level guarantees: 17 tables, WAL, foreign keys and the seeded defaults."""
+
+from __future__ import annotations
+
+import pytest
+from app.db.models import MODEL_TABLES
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+EXPECTED_TABLES = {
+    "ai_generations",
+    "app_settings",
+    "ebay_categories",
+    "ebay_category_aspects",
+    "ebay_notifications",
+    "ebay_policies",
+    "ingestion_runs",
+    "photos",
+    "product_listings",
+    "product_status_history",
+    "products",
+    "prompt_templates",
+    "publish_items",
+    "publish_runs",
+    "sku_batches",
+    "sku_sequences",
+    "skus",
+}
+
+EXPECTED_SETTING_KEYS = {
+    "sku.defaults",
+    "listing.defaults",
+    "listing.seo_rules",
+    "vision.defaults",
+    "ebay.marketplace",
+    "ebay.default_policies",
+    "labels.defaults",
+    "ingest.photos",
+}
+
+
+def test_model_registry_declares_seventeen_tables() -> None:
+    assert len(MODEL_TABLES) == 17
+    assert set(MODEL_TABLES) == EXPECTED_TABLES
+
+
+def test_migration_creates_all_tables(engine) -> None:
+    with engine.connect() as connection:
+        created = {
+            row[0]
+            for row in connection.execute(
+                text("SELECT name FROM sqlite_master WHERE type='table'")
+            )
+        }
+
+    assert EXPECTED_TABLES <= created
+    assert "alembic_version" in created
+
+
+def test_alembic_head_is_recorded(engine) -> None:
+    with engine.connect() as connection:
+        revisions = [
+            row[0] for row in connection.execute(text("SELECT version_num FROM alembic_version"))
+        ]
+    assert revisions == ["0001"]
+
+
+def test_sqlite_wal_and_foreign_keys_enabled(engine) -> None:
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("PRAGMA journal_mode").scalar() == "wal"
+        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+
+
+def test_foreign_keys_are_enforced(engine) -> None:
+    """A bogus ``batch_id`` must be rejected, proving the pragma is live."""
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO skus "
+                    "(code, prefix, sequence_number, batch_id, status, created_at) "
+                    "VALUES ('SKU-9999', 'SKU', 9999, 12345, 'GENERATED', '2026-01-01 00:00:00')"
+                )
+            )
+
+
+def test_seed_settings_present(engine) -> None:
+    with engine.connect() as connection:
+        keys = {
+            row[0] for row in connection.execute(text("SELECT key FROM app_settings ORDER BY key"))
+        }
+    assert keys == EXPECTED_SETTING_KEYS
+
+
+def test_seed_sku_sequence_present(engine) -> None:
+    with engine.connect() as connection:
+        row = connection.execute(
+            text("SELECT prefix, separator, padding, next_number FROM sku_sequences")
+        ).one()
+    assert tuple(row) == ("SKU", "-", 4, 1)
+
+
+def test_seed_json_values_are_readable(engine) -> None:
+    from app.db.base import get_session_factory
+    from app.models.settings import AppSetting
+    from sqlalchemy import select
+
+    with get_session_factory()() as session:
+        seo_rules = session.execute(
+            select(AppSetting).where(AppSetting.key == "listing.seo_rules")
+        ).scalar_one()
+
+    assert seo_rules.value["title"]["max_chars"] == 80
+    assert seo_rules.value["description"]["require_sections"]
+
+
+def test_migration_seed_is_idempotent(engine, alembic_cfg) -> None:
+    """Re-running the migration must not duplicate seed rows."""
+    from alembic import command
+
+    def counts() -> tuple[int, int]:
+        with engine.connect() as connection:
+            settings = connection.execute(
+                text("SELECT count(*) FROM app_settings")
+            ).scalar_one()
+            sequences = connection.execute(
+                text("SELECT count(*) FROM sku_sequences")
+            ).scalar_one()
+        return int(settings), int(sequences)
+
+    before = counts()
+    command.upgrade(alembic_cfg, "head")
+    assert counts() == before

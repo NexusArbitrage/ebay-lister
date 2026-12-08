@@ -1,0 +1,17 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    @apply h-full;
+  }
+
+  body {
+    @apply h-full bg-slate-50 text-slate-900 antialiased;
+  }
+
+  #root {
+    @apply min-h-full;
+  }
+}

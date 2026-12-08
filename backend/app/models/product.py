@@ -1,0 +1,154 @@
+"""The product: one sellable item, owning the eBay listing fields and its history."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
+
+import sqlalchemy as sa
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base, utcnow
+from app.db.enums import ProductStatus, StatusActor, enum_type
+
+if TYPE_CHECKING:
+    from app.models.ai import AiGeneration
+    from app.models.ebay import EbayNotification, ProductListing
+    from app.models.photo import Photo
+    from app.models.publish import PublishItem
+    from app.models.sku import Sku
+
+
+class Product(Base):
+    """A single item moving through draft → approved → published → sold."""
+
+    __tablename__ = "products"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    sku_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("skus.id", ondelete="RESTRICT"), nullable=False
+    )
+    sku_code: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    status: Mapped[ProductStatus] = mapped_column(
+        enum_type(ProductStatus, "ck_products_status"),
+        nullable=False,
+        default=ProductStatus.DRAFT,
+        server_default=ProductStatus.DRAFT.value,
+    )
+
+    # --- Listing copy (AI draft, human edited) ---------------------------
+    title: Mapped[str | None] = mapped_column(sa.Text)
+    description: Mapped[str | None] = mapped_column(sa.Text)
+    brand: Mapped[str | None] = mapped_column(sa.String(120))
+
+    # --- eBay taxonomy ---------------------------------------------------
+    category_id: Mapped[str | None] = mapped_column(sa.String(32))
+    category_name: Mapped[str | None] = mapped_column(sa.String(255))
+    category_path: Mapped[str | None] = mapped_column(sa.String(512))
+    item_specifics: Mapped[dict[str, Any]] = mapped_column(
+        sa.JSON, nullable=False, default=dict, server_default=sa.text("'{}'")
+    )
+
+    # --- Condition / pricing ---------------------------------------------
+    condition_code: Mapped[str | None] = mapped_column(sa.String(64))
+    condition_description: Mapped[str | None] = mapped_column(sa.Text)
+    price_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    currency: Mapped[str] = mapped_column(
+        sa.String(3), nullable=False, default="USD", server_default="USD"
+    )
+    quantity: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=1, server_default=sa.text("1")
+    )
+
+    # --- Physical storage ------------------------------------------------
+    #: Optional bin/shelf label. Editable before *and* after publish.
+    storage_bin: Mapped[str | None] = mapped_column(sa.String(64))
+
+    # --- eBay identifiers (mirrored for fast lookups) --------------------
+    ebay_offer_id: Mapped[str | None] = mapped_column(sa.String(64))
+    ebay_listing_id: Mapped[str | None] = mapped_column(sa.String(64))
+    ebay_marketplace_id: Mapped[str | None] = mapped_column(sa.String(32))
+
+    # --- Lifecycle timestamps --------------------------------------------
+    published_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    sold_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    ended_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    last_ebay_sync_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    ai_generated_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    archived_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+
+    notes: Mapped[str | None] = mapped_column(sa.Text)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime, nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+    sku: Mapped[Sku] = relationship(back_populates="product")
+    photos: Mapped[list[Photo]] = relationship(
+        back_populates="product",
+        cascade="all, delete-orphan",
+        order_by="Photo.sort_index",
+    )
+    ai_generations: Mapped[list[AiGeneration]] = relationship(
+        back_populates="product",
+        cascade="all, delete-orphan",
+        order_by="AiGeneration.created_at",
+    )
+    status_history: Mapped[list[ProductStatusHistory]] = relationship(
+        back_populates="product",
+        cascade="all, delete-orphan",
+        order_by="ProductStatusHistory.created_at",
+    )
+    listings: Mapped[list[ProductListing]] = relationship(
+        back_populates="product", cascade="all, delete-orphan"
+    )
+    publish_items: Mapped[list[PublishItem]] = relationship(back_populates="product")
+    notifications: Mapped[list[EbayNotification]] = relationship(back_populates="product")
+
+    __table_args__ = (
+        sa.UniqueConstraint("sku_id", name="uq_products_sku_id"),
+        sa.UniqueConstraint("sku_code", name="uq_products_sku_code"),
+        sa.CheckConstraint(
+            "price_cents IS NULL OR price_cents >= 0",
+            name="ck_products_price_cents_non_negative",
+        ),
+        sa.CheckConstraint("quantity >= 1", name="ck_products_quantity_positive"),
+        sa.Index("ix_products_status", "status"),
+        sa.Index("ix_products_storage_bin", "storage_bin"),
+        sa.Index("ix_products_ebay_offer_id", "ebay_offer_id"),
+        sa.Index("ix_products_ebay_listing_id", "ebay_listing_id"),
+        sa.Index("ix_products_created_at", "created_at"),
+    )
+
+
+class ProductStatusHistory(Base):
+    """Append-only audit trail of every status transition."""
+
+    __tablename__ = "product_status_history"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    product_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("products.id", ondelete="CASCADE"), nullable=False
+    )
+    from_status: Mapped[ProductStatus | None] = mapped_column(
+        enum_type(ProductStatus, "ck_product_status_history_from_status"), nullable=True
+    )
+    to_status: Mapped[ProductStatus] = mapped_column(
+        enum_type(ProductStatus, "ck_product_status_history_to_status"), nullable=False
+    )
+    reason: Mapped[str | None] = mapped_column(sa.String(255))
+    actor: Mapped[StatusActor] = mapped_column(
+        enum_type(StatusActor, "ck_product_status_history_actor"),
+        nullable=False,
+        default=StatusActor.SYSTEM,
+        server_default=StatusActor.SYSTEM.value,
+    )
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+
+    product: Mapped[Product] = relationship(back_populates="status_history")
+
+    __table_args__ = (
+        sa.Index(
+            "ix_product_status_history_product_created", "product_id", "created_at"
+        ),
+    )
