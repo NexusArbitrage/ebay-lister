@@ -147,6 +147,10 @@ class ProductListing(Base):
     sold_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     ended_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     last_notification_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    #: When inventory sync last refreshed this row from eBay (the drawer's "as of" stamp).
+    last_synced_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    #: Why the last refresh of *this* row could not complete (the run itself keeps going).
+    last_sync_error: Mapped[str | None] = mapped_column(sa.Text)
     raw: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
     created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -169,6 +173,8 @@ class ProductListing(Base):
         ),
         sa.Index("ix_product_listings_product", "product_id"),
         sa.Index("ix_product_listings_ebay_listing_id", "ebay_listing_id"),
+        #: The inventory list filters on this column (live / ended / sold).
+        sa.Index("ix_product_listings_offer_status", "offer_status"),
     )
 
 

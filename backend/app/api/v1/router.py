@@ -9,6 +9,7 @@ from app.api.v1 import (
     ebay,
     health,
     ingest,
+    inventory,
     media,
     products,
     publish,
@@ -28,6 +29,7 @@ api_router.include_router(webhooks.router)
 api_router.include_router(ai.router)
 api_router.include_router(ebay.router)
 api_router.include_router(publish.router)
+api_router.include_router(inventory.router)
 api_router.include_router(settings.router)
 
 __all__ = ["api_router"]

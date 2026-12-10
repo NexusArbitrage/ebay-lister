@@ -210,6 +210,12 @@ class Settings(BaseSettings):
     ebay_request_timeout_seconds: int = 30
     #: eBay rejects a listing with more images than this; the mapper truncates.
     ebay_max_images_per_listing: int = 12
+    #: Records per page when inventory sync polls eBay (100 is eBay's maximum).
+    ebay_sync_page_size: int = 100
+    #: Hard cap on pages per collection, so one sync can never walk an unbounded feed.
+    ebay_sync_max_pages: int = 20
+    #: How far back the sync looks for sold units when it counts ``quantity_sold``.
+    ebay_sales_lookback_days: int = 60
 
     # --- Cloudflare R2 ---------------------------------------------------
     r2_account_id: str = ""

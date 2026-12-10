@@ -37,6 +37,14 @@ import type {
   SkuDetail,
   SkuPage,
   SkuStatus,
+  InventoryDetail,
+  InventoryEditResponse,
+  InventoryEndResponse,
+  InventoryPage,
+  InventorySort,
+  InventoryState,
+  InventorySyncResponse,
+  InventoryUpdatePayload,
   AspectSyncResponse,
   CategorySyncResponse,
   EbayAspectListResponse,
@@ -302,6 +310,77 @@ export const productApi = {
 
 /** A run can legitimately take a while (3 bulk calls × chunks), so it gets a longer budget. */
 const PUBLISH_TIMEOUT_MS = 180_000;
+
+/** Inventory reads are local; a sync walks eBay feeds, so it gets the long budget too. */
+const INVENTORY_SYNC_TIMEOUT_MS = 180_000;
+
+/** Queue filters the inventory table exposes (`ALL` omits the state parameter). */
+export interface InventoryListQuery extends PageQuery {
+  q?: string;
+  state?: InventoryState | "ALL";
+  sort?: InventorySort;
+}
+
+/**
+ * Live listing management (`/api/v1/inventory`).
+ *
+ * The price/quantity cells call `update` with one field, which the backend turns into exactly
+ * one `bulkUpdatePriceQuantity` call; the drawer's full save adds the copy fields and costs two
+ * (inventory item + offer). Each response reports `ebay_calls` so the UI can show the cost.
+ */
+export const inventoryApi = {
+  list: ({
+    page = 1,
+    pageSize = 25,
+    q,
+    state = "ALL",
+    sort = "updated",
+  }: InventoryListQuery = {}): Promise<InventoryPage> =>
+    request<InventoryPage>(
+      `/inventory${queryString({
+        page,
+        page_size: pageSize,
+        q,
+        state: state === "ALL" ? undefined : state,
+        sort,
+      })}`,
+    ),
+
+  get: (productId: number): Promise<InventoryDetail> =>
+    request<InventoryDetail>(`/inventory/${productId}`),
+
+  /** Partial edit; the response says how many eBay calls it spent and what changed. */
+  update: (productId: number, payload: InventoryUpdatePayload): Promise<InventoryEditResponse> =>
+    request<InventoryEditResponse>(`/inventory/${productId}`, {
+      method: "PATCH",
+      body: payload,
+      timeoutMs: 60_000,
+    }),
+
+  /**
+   * Reconcile every listing with eBay: one page per 100 inventory items, one offer lookup per
+   * SKU (eBay cannot page the offer collection) and one page per 100 orders.
+   */
+  sync: (): Promise<InventorySyncResponse> =>
+    request<InventorySyncResponse>("/inventory/sync", {
+      method: "POST",
+      timeoutMs: INVENTORY_SYNC_TIMEOUT_MS,
+    }),
+
+  /** Reconcile one listing (3 calls: inventory item, offer lookup, orders page). */
+  syncOne: (productId: number): Promise<InventorySyncResponse> =>
+    request<InventorySyncResponse>(`/inventory/${productId}/sync`, {
+      method: "POST",
+      timeoutMs: 60_000,
+    }),
+
+  /** End a live listing: one `withdraw` call, then the row is marked ENDED. */
+  endListing: (productId: number): Promise<InventoryEndResponse> =>
+    request<InventoryEndResponse>(`/inventory/${productId}/end`, {
+      method: "POST",
+      timeoutMs: 60_000,
+    }),
+};
 
 /** Publishing (Module 5). Estimates and run reads are local; a run is what spends calls. */
 export const publishApi = {

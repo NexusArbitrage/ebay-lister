@@ -199,6 +199,17 @@ data/
 | GET | `/api/v1/ebay/categories?q=&leaf_only=` | cached category search for the review picker | 0 |
 | GET | `/api/v1/ebay/categories/{category_id}/aspects` | cached aspects (auto-syncs once when missing and credentials exist) | 0–1 |
 
+**Inventory management (Step 7)**
+
+| Method | Path | Purpose | eBay calls |
+|---|---|---|---|
+| GET | `/api/v1/inventory` | `?q=&state=&sort=&page=&page_size=` → rows + KPI counts for every derived state | 0 |
+| GET | `/api/v1/inventory/{product_id}` | one row plus its listing photos (the drawer) | 0 |
+| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → inventory item + offer | 1 or 2 |
+| POST | `/api/v1/inventory/{product_id}/end` | withdraw the offer; product → `ENDED` with an audit row (`409` when already ended/sold) | 1 |
+| POST | `/api/v1/inventory/sync` | reconcile every listing: item pages, one offer lookup per SKU, order pages | `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` |
+| POST | `/api/v1/inventory/{product_id}/sync` | reconcile one listing | 3 |
+
 **Settings (Step 6)**
 
 | Method | Path | Purpose |
@@ -438,6 +449,59 @@ Everything above is also a button on `/settings`: **Test R2 Storage**, **Refresh
 | One invalid item | only that product `PUBLISH_FAILED`, error JSON preserved, others `PUBLISHED` |
 | `POST /publish/runs/{id}/retry-failed` | new run with exactly the failed items; a clean run returns `409` |
 | Retry after a `bulkPublishOffer` failure | the stored offer is `PUT`, no second offer / no `25002`, `PUBLISHED` |
+
+## Inventory management (Step 7)
+
+`/inventory` is the other half of the eBay relationship: publishing pushes local state out, the
+inventory tab pulls eBay's state back and lets you edit a live listing without leaving the page.
+
+**Reads are free.** The table, the KPI bar and the drawer are one scan of `products` +
+`product_listings` — 0 eBay calls, so search, filter and re-open as often as you like.
+
+**Writes are priced, and the response says so.**
+
+| Action | eBay calls | What happens |
+|---|---|---|
+| Inline price and/or quantity cell | **1** | `bulkUpdatePriceQuantity` for that one offer |
+| Drawer save that changes copy | **2** | `createOrReplaceInventoryItem`, then `updateOffer` (with `listingDescription`, because `updateOffer` is a full replace) |
+| Drawer save that changes both | **2** | the same two calls — the offer replace already carries the new price/quantity |
+| Drawer save on an unlisted product | **0** | stored locally, with a warning |
+| End listing | **1** | `withdraw` the offer, product becomes `ENDED` with an audit row |
+| Sync from eBay | `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` | item pages + **one offer lookup per SKU** + order pages (eBay cannot page the offer feed) |
+
+**States are derived, never stored:** `LIVE` (published, in stock), `OUT_OF_STOCK` (published at
+0 — eBay keeps the offer live), `SOLD` (sold out / eBay says sold), `ENDED` (withdrawn), and
+`NOT_LISTED` (no offer yet).
+
+**Sync properties worth knowing**
+
+* The item and order collections are paged (`EBAY_SYNC_PAGE_SIZE`) and capped
+  (`EBAY_SYNC_MAX_PAGES`). The offer collection **cannot** be paged — eBay requires a `sku` and
+  answers `25707` without one — so a run is `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` calls (the
+  leading `1` is the token exchange) and the response reports the metered count it spent.
+* A `404` on a SKU's offers is a state, not an error: the inventory item simply has no offer yet
+  (`NOT_LISTED`). A SKU eBay *refuses*, on the other hand, is reported in `errors` and on that
+  row's `last_sync_error` — one malformed SKU never aborts the run.
+* `quantity_sold` comes from the Sell Fulfillment orders feed (`EBAY_SALES_LOOKBACK_DAYS`), the
+  only place eBay says how many units left the shelf; refunded orders do not count.
+* A `403` on the orders feed (a refresh token minted before `sell.fulfillment`) degrades rather
+  than fails: quantity and status still sync and the response carries `orders_error`.
+* An omitted eBay quantity means "unknown", never `0`, so a partial response cannot mark your
+  catalogue sold out.
+* Status changes that come from eBay (`SOLD`, `ENDED`, a listing that turns out to be live) are
+  appended to `product_status_history` with `actor=EBAY`.
+
+### Smoke checklist
+
+| Check | Expected |
+|---|---|
+| `GET /inventory` after publishing 3 items | `total=3`, `counts.live=3`, 0 eBay requests |
+| Edit a price cell on a live row | `ebay_calls=1`, one `bulkUpdatePriceQuantity` request, no inventory-item PUT |
+| Save a title/description change in the drawer | `ebay_calls=2`, one inventory-item PUT + one offer PUT carrying `listingDescription` |
+| Set quantity to `0` | row stays `LIVE`-ish as `OUT_OF_STOCK`, `counts.out_of_stock` = 1 |
+| `POST /inventory/{id}/end` | `ebay_calls=1`, product `ENDED`, history row `actor=USER`; ending twice → `409` |
+| `POST /inventory/sync` with a `403` orders feed | `200` with `orders_error`, quantities still updated |
+| `POST /inventory/sync` call count | 1 item page + one offer lookup per SKU + 1 order page; **no** `GET /offer` without a `sku` |
 
 ## Database
 

@@ -1,0 +1,240 @@
+"""Inventory tab schemas — the read/write shape of a live listing.
+
+Mirrors ``app/services/inventory_service.py``: one row per product, with the eBay offer state
+flattened onto it (``state``, ``offer_status``, ``quantity_sold``, the sync stamps). The table
+renders :class:`InventoryItemRead`; the drawer opens :class:`InventoryDetail` (the same row plus
+its photos).
+
+``InventoryUpdate`` is the edit surface the drawer posts. It is deliberately *narrower* than
+``ProductUpdate``: it can only touch what eBay can be told about, plus nothing local that eBay
+would not see. A blank price is refused (eBay requires one) and quantity may be ``0`` (that is
+how a listing is marked sold out).
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from app.db.enums import OfferStatus, ProductStatus
+from app.schemas.common import UtcDatetime
+from app.schemas.photo import PhotoRead
+from app.schemas.product import ConditionStr, IdStr, ShortStr, TitleStr
+
+#: The five states the table filters on (derived, never stored — see ``inventory_state``).
+InventoryState = Literal["LIVE", "OUT_OF_STOCK", "ENDED", "SOLD", "NOT_LISTED"]
+
+#: A storage bin / shelf label is local only, so it stays editable but never reaches eBay.
+BinStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
+
+
+class InventoryCounts(BaseModel):
+    """KPI bar numbers: the whole catalogue, not the current page or filter."""
+
+    total: int = 0
+    live: int = 0
+    out_of_stock: int = 0
+    ended: int = 0
+    sold: int = 0
+    not_listed: int = 0
+
+
+class InventoryItemRead(BaseModel):
+    """One inventory row: the product, its offer state and the last sync result."""
+
+    product_id: int
+    sku_code: str
+    status: ProductStatus
+    state: InventoryState
+
+    # --- Listing copy (editable from the drawer) -------------------------- #
+    title: str | None = None
+    description: str | None = None
+    brand: str | None = None
+    product_code: str | None = None
+    category_id: str | None = None
+    category_name: str | None = None
+    category_path: str | None = None
+    item_specifics: dict[str, Any] = Field(default_factory=dict)
+    condition_code: str | None = None
+    condition_description: str | None = None
+
+    # --- Stock / price ---------------------------------------------------- #
+    price_cents: int | None = None
+    currency: str = "USD"
+    quantity: int = 0
+    quantity_sold: int = 0
+
+    # --- eBay identifiers ------------------------------------------------- #
+    storage_bin: str | None = None
+    ebay_offer_id: str | None = None
+    ebay_listing_id: str | None = None
+    ebay_marketplace_id: str | None = None
+    offer_status: OfferStatus | None = None
+
+    # --- Lifecycle / sync ------------------------------------------------- #
+    listed_at: UtcDatetime | None = None
+    sold_at: UtcDatetime | None = None
+    ended_at: UtcDatetime | None = None
+    last_synced_at: UtcDatetime | None = None
+    last_sync_error: str | None = None
+    updated_at: UtcDatetime
+
+    # --- Table helpers ---------------------------------------------------- #
+    photo_count: int = 0
+    primary_photo_id: int | None = None
+
+    @classmethod
+    def from_row(
+        cls,
+        row: Any,
+        *,
+        photo_count: int = 0,
+        primary_photo_id: int | None = None,
+    ) -> InventoryItemRead:
+        """Flatten a service ``InventoryRow`` (product + optional listing) into one model."""
+        product = row.product
+        listing = row.listing
+        return cls(
+            product_id=product.id,
+            sku_code=product.sku_code,
+            status=product.status,
+            state=row.state,
+            title=product.title,
+            description=product.description,
+            brand=product.brand,
+            product_code=product.product_code,
+            category_id=product.category_id,
+            category_name=product.category_name,
+            category_path=product.category_path,
+            item_specifics=dict(product.item_specifics or {}),
+            condition_code=product.condition_code,
+            condition_description=product.condition_description,
+            price_cents=product.price_cents,
+            currency=product.currency,
+            quantity=int(row.quantity),
+            quantity_sold=int(listing.quantity_sold or 0) if listing is not None else 0,
+            storage_bin=product.storage_bin,
+            ebay_offer_id=product.ebay_offer_id,
+            ebay_listing_id=product.ebay_listing_id,
+            ebay_marketplace_id=(
+                listing.marketplace_id if listing is not None else product.ebay_marketplace_id
+            ),
+            offer_status=listing.offer_status if listing is not None else None,
+            listed_at=listing.listed_at if listing is not None else None,
+            sold_at=listing.sold_at if listing is not None else None,
+            ended_at=listing.ended_at if listing is not None else None,
+            last_synced_at=listing.last_synced_at if listing is not None else None,
+            last_sync_error=listing.last_sync_error if listing is not None else None,
+            updated_at=product.updated_at,
+            photo_count=photo_count,
+            primary_photo_id=primary_photo_id,
+        )
+
+
+class InventoryDetail(InventoryItemRead):
+    """The drawer: the row plus its listing photos."""
+
+    photos: list[PhotoRead] = Field(default_factory=list)
+
+
+class InventoryPage(BaseModel):
+    """``GET /api/v1/inventory``: one page of rows plus the global KPI counts."""
+
+    items: list[InventoryItemRead]
+    total: int
+    page: int
+    page_size: int
+    counts: InventoryCounts
+
+
+class InventoryUpdate(BaseModel):
+    """The fields the drawer may edit (``extra="forbid"`` keeps the contract honest).
+
+    Every key is optional, so a ``PATCH`` only touches what was sent — that is what lets the
+    inline price/quantity cells spend one eBay call while the drawer's full save spends two.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: TitleStr | None = None
+    description: str | None = None
+    brand: ShortStr | None = None
+    #: The MPN ("manufacturer part number") the drawer labels ``mpn``.
+    product_code: ShortStr | None = None
+
+    category_id: IdStr | None = None
+    category_name: str | None = None
+    category_path: str | None = None
+    item_specifics: dict[str, str] | None = None
+
+    condition_code: ConditionStr | None = None
+    condition_description: str | None = None
+
+    #: eBay requires a price on a live offer, so ``0`` is refused here rather than by eBay.
+    price_cents: Annotated[int, Field(gt=0)] | None = None
+    #: ``0`` is legal: it is how a listing is marked sold out (or restocked from it).
+    quantity: Annotated[int, Field(ge=0, le=999_999)] | None = None
+
+    storage_bin: BinStr | None = None
+
+    def changes(self) -> dict[str, Any]:
+        """Only the fields the caller actually sent (``exclude_unset`` semantics)."""
+        return self.model_dump(exclude_unset=True)
+
+
+class InventoryEditResponse(BaseModel):
+    """Result of ``PATCH /api/v1/inventory/{product_id}``."""
+
+    item: InventoryDetail
+    ebay_calls: int = 0
+    price_quantity_updated: bool = False
+    details_updated: bool = False
+    offer_id: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
+class InventoryEndResponse(BaseModel):
+    """Result of ``POST /api/v1/inventory/{product_id}/end``."""
+
+    item: InventoryDetail
+    ebay_calls: int = 0
+    listing_id: str | None = None
+
+
+class InventorySyncResponse(BaseModel):
+    """Result of either sync route — what was read, what changed, and what it cost.
+
+    ``ebay_calls`` is the metered delta: ``⌈items/page⌉ + N_skus + ⌈orders/page⌉``, because the
+    offer collection is only readable one SKU at a time.
+    """
+
+    marketplace_id: str
+    inventory_items: int = 0
+    offers_seen: int = 0
+    orders_seen: int = 0
+    products_scanned: int = 0
+    products_updated: int = 0
+    listings_updated: int = 0
+    sold_skus: int = 0
+    ebay_calls: int = 0
+    started_at: UtcDatetime
+    finished_at: UtcDatetime
+    #: Set when the order feed could not be read (a missing ``sell.fulfillment`` scope, say).
+    orders_error: str | None = None
+    errors: list[str] = Field(default_factory=list)
+
+
+__all__ = [
+    "InventoryCounts",
+    "InventoryDetail",
+    "InventoryEditResponse",
+    "InventoryEndResponse",
+    "InventoryItemRead",
+    "InventoryPage",
+    "InventoryState",
+    "InventorySyncResponse",
+    "InventoryUpdate",
+]
+

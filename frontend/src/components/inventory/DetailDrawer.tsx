@@ -1,0 +1,485 @@
+/**
+ * The inventory drawer: one listing, fully editable.
+ *
+ * The table is for the two numbers that change weekly (price, quantity). The drawer is for the
+ * rest of the listing — title, description, condition, category, brand/MPN and item specifics —
+ * because those are the fields a revision touches, and the backend turns such a save into
+ * exactly two eBay calls: replace the inventory item, then replace the offer (whose
+ * `listingDescription` must be re-sent, since `updateOffer` is a full replace).
+ *
+ * Only what actually changed is sent, so opening the drawer and saving without edits costs
+ * nothing and never trips eBay's "you already published this" class of errors.
+ */
+
+import { useCallback, useEffect, useState, type ReactNode } from "react";
+
+import { ApiError } from "../../api/client";
+import { inventoryApi, productApi } from "../../api/endpoints";
+import type {
+  InventoryDetail,
+  InventoryItem,
+  InventoryUpdatePayload,
+} from "../../api/types";
+import { ItemSpecificsEditor } from "../review/ItemSpecificsEditor";
+import { MoneyInput } from "../review/MoneyInput";
+import {
+  CONDITION_OPTIONS,
+  DEFAULT_CONDITION_CODE,
+  TITLE_MAX_CHARS,
+  cleanSpecifics,
+  emptyToNull,
+} from "../review/reviewOptions";
+import { STATE_LABELS, STATE_TONES } from "./stateStyles";
+
+interface FormState {
+  title: string;
+  description: string;
+  brand: string;
+  productCode: string;
+  categoryId: string;
+  categoryPath: string;
+  conditionCode: string;
+  specifics: Record<string, string>;
+  priceCents: number | null;
+  quantity: number;
+}
+
+const EMPTY_FORM: FormState = {
+  title: "",
+  description: "",
+  brand: "",
+  productCode: "",
+  categoryId: "",
+  categoryPath: "",
+  conditionCode: DEFAULT_CONDITION_CODE,
+  specifics: {},
+  priceCents: null,
+  quantity: 1,
+};
+
+function errorMessage(error: unknown): string {
+  if (error instanceof ApiError) return error.message;
+  return error instanceof Error ? error.message : "Request failed";
+}
+
+/** eBay returns aspects as `{Brand: ["Nike"]}` in some payloads; the editor edits flat strings. */
+function toStringRecord(raw: Record<string, unknown>): Record<string, string> {
+  const flat: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === null || value === undefined) continue;
+    flat[key] = Array.isArray(value) ? value.join(", ") : String(value);
+  }
+  return flat;
+}
+
+function toForm(item: InventoryDetail): FormState {
+  return {
+    title: item.title ?? "",
+    description: item.description ?? "",
+    brand: item.brand ?? "",
+    productCode: item.product_code ?? "",
+    categoryId: item.category_id ?? "",
+    categoryPath: item.category_path ?? "",
+    conditionCode: item.condition_code ?? DEFAULT_CONDITION_CODE,
+    specifics: toStringRecord(item.item_specifics),
+    priceCents: item.price_cents,
+    quantity: item.quantity,
+  };
+}
+
+function sameRecord(left: Record<string, string>, right: Record<string, string>): boolean {
+  const leftKeys = Object.keys(left).sort();
+  const rightKeys = Object.keys(right).sort();
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key, index) => key === rightKeys[index] && left[key] === right[key]);
+}
+
+/** The `PATCH` body: every field the operator actually changed, and nothing else. */
+function buildPatch(form: FormState, item: InventoryDetail): InventoryUpdatePayload {
+  const patch: InventoryUpdatePayload = {};
+
+  if (form.title.trim() !== (item.title ?? "")) patch.title = form.title.trim();
+  if (form.description !== (item.description ?? "")) patch.description = form.description;
+
+  const brand = emptyToNull(form.brand);
+  if (brand !== (item.brand ?? null)) patch.brand = brand;
+  const productCode = emptyToNull(form.productCode);
+  if (productCode !== (item.product_code ?? null)) patch.product_code = productCode;
+
+  const categoryId = emptyToNull(form.categoryId);
+  if (categoryId !== (item.category_id ?? null)) patch.category_id = categoryId;
+  const categoryPath = emptyToNull(form.categoryPath);
+  if (categoryPath !== (item.category_path ?? null)) patch.category_path = categoryPath;
+
+  const condition = emptyToNull(form.conditionCode);
+  if (condition !== (item.condition_code ?? null)) patch.condition_code = condition;
+
+  const specifics = cleanSpecifics(form.specifics);
+  if (!sameRecord(specifics, toStringRecord(item.item_specifics))) {
+    patch.item_specifics = specifics;
+  }
+
+  if (form.priceCents !== item.price_cents) patch.price_cents = form.priceCents;
+  if (form.quantity !== item.quantity) patch.quantity = form.quantity;
+
+  return patch;
+}
+
+
+interface DetailDrawerProps {
+  /** `null` closes the drawer. */
+  productId: number | null;
+  onClose: () => void;
+  onSaved: (item: InventoryDetail, ebayCalls: number) => void;
+  onEnd: (item: InventoryItem) => void;
+}
+
+type Busy = "save" | "sync" | null;
+
+const INPUT_CLASS =
+  "mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100";
+
+/** Label + control pairing, so every field in the drawer lines up. */
+function Field({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: ReactNode;
+}) {
+  return (
+    <label className="block">
+      <span className="text-xs font-medium text-slate-600">{label}</span>
+      {children}
+      {hint ? <span className="mt-1 block text-[11px] text-slate-400">{hint}</span> : null}
+    </label>
+  );
+}
+
+export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawerProps) {
+  const [detail, setDetail] = useState<InventoryDetail | null>(null);
+  const [form, setForm] = useState<FormState>(EMPTY_FORM);
+  const [busy, setBusy] = useState<Busy>(null);
+  const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+
+  const load = useCallback(async (id: number) => {
+    setLoading(true);
+    try {
+      const next = await inventoryApi.get(id);
+      setDetail(next);
+      setForm(toForm(next));
+    } catch (error) {
+      setMessage({ tone: "error", text: errorMessage(error) });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setMessage(null);
+    if (productId === null) {
+      setDetail(null);
+      setForm(EMPTY_FORM);
+      return;
+    }
+    setDetail(null);
+    void load(productId);
+  }, [productId, load]);
+
+  const update = <K extends keyof FormState,>(key: K, value: FormState[K]) =>
+    setForm((current) => ({ ...current, [key]: value }));
+
+  const save = async () => {
+    if (!detail) return;
+    const patch = buildPatch(form, detail);
+    if (Object.keys(patch).length === 0) {
+      setMessage({ tone: "ok", text: "Nothing changed — no eBay call was made." });
+      return;
+    }
+    setBusy("save");
+    setMessage(null);
+    try {
+      const response = await inventoryApi.update(detail.product_id, patch);
+      setDetail(response.item);
+      setForm(toForm(response.item));
+      const parts = [`Saved in ${response.ebay_calls} eBay call(s).`];
+      if (response.details_updated) parts.push("Inventory item and offer replaced.");
+      if (response.price_quantity_updated) parts.push("Price/quantity updated.");
+      setMessage({ tone: "ok", text: [...parts, ...response.warnings].join(" ") });
+      onSaved(response.item, response.ebay_calls);
+    } catch (error) {
+      setMessage({ tone: "error", text: errorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const sync = async () => {
+    if (!detail) return;
+    setBusy("sync");
+    setMessage(null);
+    try {
+      const outcome = await inventoryApi.syncOne(detail.product_id);
+      await load(detail.product_id);
+      setMessage({
+        tone: outcome.orders_error ? "error" : "ok",
+        text:
+          `Refreshed in ${outcome.ebay_calls} eBay call(s).` +
+          (outcome.orders_error ? ` ${outcome.orders_error}` : ""),
+      });
+    } catch (error) {
+      setMessage({ tone: "error", text: errorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  if (productId === null) {
+    return null;
+  }
+
+  const live = detail?.state === "LIVE" || detail?.state === "OUT_OF_STOCK";
+  const titleLength = form.title.trim().length;
+
+  return (
+    <div className="fixed inset-0 z-40 flex justify-end">
+      <button
+        type="button"
+        aria-label="Close the inventory drawer"
+        onClick={onClose}
+        className="absolute inset-0 bg-slate-900/30"
+      />
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label="Inventory listing"
+        className="relative flex h-full w-full max-w-xl flex-col border-l border-slate-200 bg-white shadow-2xl"
+      >
+        <header className="flex items-start justify-between gap-3 border-b border-slate-200 px-4 py-3">
+          <div className="min-w-0">
+            <p className="truncate text-sm font-semibold text-slate-900">
+              {detail?.title || detail?.sku_code || "Loading…"}
+            </p>
+            <p className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+              <span className="font-mono">{detail?.sku_code ?? "—"}</span>
+              {detail ? (
+                <span
+                  className={`rounded-full px-2 py-0.5 font-semibold ring-1 ring-inset ${STATE_TONES[detail.state]}`}
+                >
+                  {STATE_LABELS[detail.state]}
+                </span>
+              ) : null}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-slate-300 px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+          >
+            Close
+          </button>
+        </header>
+
+        <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
+          {message ? (
+            <p
+              className={`rounded-lg px-3 py-2 text-xs ${
+                message.tone === "ok"
+                  ? "bg-emerald-50 text-emerald-700"
+                  : "bg-rose-50 text-rose-700"
+              }`}
+            >
+              {message.text}
+            </p>
+          ) : null}
+
+          {loading && !detail ? (
+            <p className="text-sm text-slate-500">Loading the listing…</p>
+          ) : null}
+
+          {detail ? (
+            <>
+              {detail.photos.length > 0 ? (
+                <div className="flex gap-2 overflow-x-auto pb-1">
+                  {detail.photos.map((photo) => (
+                    <img
+                      key={photo.id}
+                      src={productApi.photoUrl(photo, "thumb")}
+                      alt={photo.filename}
+                      className="h-16 w-16 shrink-0 rounded-md border border-slate-200 object-cover"
+                      loading="lazy"
+                    />
+                  ))}
+                </div>
+              ) : null}
+
+              <dl className="grid gap-1 rounded-lg bg-slate-50 px-3 py-2 text-[11px] text-slate-600 sm:grid-cols-2">
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">Offer</dt>
+                  <dd className="font-mono">{detail.ebay_offer_id ?? "—"}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">Listing</dt>
+                  <dd className="font-mono">{detail.ebay_listing_id ?? "—"}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">Sold</dt>
+                  <dd className="tabular-nums">{detail.quantity_sold}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">Last sync</dt>
+                  <dd>{detail.last_synced_at ? new Date(detail.last_synced_at).toLocaleString() : "never"}</dd>
+                </div>
+                {detail.last_sync_error ? (
+                  <div className="sm:col-span-2 rounded bg-rose-50 px-2 py-1 text-rose-700">
+                    {detail.last_sync_error}
+                  </div>
+                ) : null}
+              </dl>
+
+              <div className="grid gap-3">
+                <Field label="Title" hint={`${titleLength}/${TITLE_MAX_CHARS} characters`}>
+                  <input
+                    value={form.title}
+                    maxLength={TITLE_MAX_CHARS}
+                    onChange={(event) => update("title", event.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </Field>
+
+                <Field
+                  label="Description"
+                  hint="Sent verbatim to both the inventory item and the offer."
+                >
+                  <textarea
+                    value={form.description}
+                    rows={6}
+                    onChange={(event) => update("description", event.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </Field>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="Condition">
+                    <select
+                      value={form.conditionCode}
+                      onChange={(event) => update("conditionCode", event.target.value)}
+                      className={INPUT_CLASS}
+                    >
+                      {CONDITION_OPTIONS.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="Brand">
+                    <input
+                      value={form.brand}
+                      onChange={(event) => update("brand", event.target.value)}
+                      className={INPUT_CLASS}
+                    />
+                  </Field>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="MPN / product code">
+                    <input
+                      value={form.productCode}
+                      onChange={(event) => update("productCode", event.target.value)}
+                      className={INPUT_CLASS}
+                    />
+                  </Field>
+                  <Field label="Category id" hint="eBay leaf category (numeric)">
+                    <input
+                      value={form.categoryId}
+                      inputMode="numeric"
+                      onChange={(event) => update("categoryId", event.target.value)}
+                      className={INPUT_CLASS}
+                    />
+                  </Field>
+                </div>
+
+                <Field label="Category path">
+                  <input
+                    value={form.categoryPath}
+                    onChange={(event) => update("categoryPath", event.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </Field>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="Price">
+                    <MoneyInput
+                      value={form.priceCents}
+                      currency={detail.currency}
+                      onChange={(cents) => update("priceCents", cents)}
+                    />
+                  </Field>
+                  <Field
+                    label="Quantity"
+                    hint="0 marks it sold out; eBay keeps the offer published."
+                  >
+                    <input
+                      type="number"
+                      min={0}
+                      value={form.quantity}
+                      onChange={(event) =>
+                        update("quantity", Math.max(0, Number(event.target.value) || 0))
+                      }
+                      className={INPUT_CLASS}
+                    />
+                  </Field>
+                </div>
+
+                <div>
+                  <span className="text-xs font-medium text-slate-600">Item specifics</span>
+                  <div className="mt-1">
+                    <ItemSpecificsEditor
+                      value={form.specifics}
+                      onChange={(next) => update("specifics", next)}
+                    />
+                  </div>
+                </div>
+              </div>
+            </>
+          ) : null}
+        </div>
+
+        <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 px-4 py-3">
+          <button
+            type="button"
+            onClick={() => detail && onEnd(detail)}
+            disabled={!detail || !live || busy !== null}
+            className="rounded-lg border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-300 disabled:hover:bg-transparent"
+          >
+            End listing
+          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void sync()}
+              disabled={!detail || busy !== null}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {busy === "sync" ? "Refreshing…" : "Sync from eBay"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void save()}
+              disabled={!detail || busy !== null}
+              className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-semibold text-white hover:bg-brand-700 disabled:opacity-50"
+            >
+              {busy === "save" ? "Saving…" : "Save listing"}
+            </button>
+          </div>
+        </footer>
+      </aside>
+    </div>
+  );
+}
+
+

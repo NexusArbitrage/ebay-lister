@@ -1,0 +1,321 @@
+"""Service-level tests for :mod:`app.services.inventory_sync`.
+
+The HTTP layer is covered in ``test_inventory_api.py``; these tests call the service directly so
+they can prove the two properties the module exists for:
+
+* **Call shape** — one page of inventory items, one offer lookup per SKU (eBay refuses to page
+  the offer collection without a ``sku``), one page of orders, and a hard stop at
+  ``EBAY_SYNC_MAX_PAGES``.
+* **State rules** — a sold-out listing becomes ``SOLD``, an ended offer becomes ``ENDED``, a
+  quantity eBay omitted is left alone instead of being written as zero, and one rejected SKU
+  lookup is reported without costing the rest of the run.
+
+Rows are seeded straight into the session (a product, its SKU and its listing) because a service
+test starts from data, not from a publish run.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from app.db.enums import OfferStatus, ProductStatus, SkuStatus
+from app.models.ebay import ProductListing
+from app.models.product import Product
+from app.models.sku import Sku
+from app.services import inventory_sync
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from ebay_factory import (
+    INVENTORY_ITEM_PATH,
+    OFFERS_PATH,
+    ORDERS_PATH,
+    FakeEbay,
+    make_client,
+    make_settings,
+)
+
+MARKETPLACE = "EBAY_US"
+
+
+@pytest.fixture
+def fake() -> FakeEbay:
+    return FakeEbay()
+
+
+@pytest.fixture
+def sync_client(fake: FakeEbay) -> Iterator[tuple[Any, Any]]:
+    """``(settings, client)`` wired to the fake transport, with no retry sleeps."""
+    settings = make_settings()
+    yield settings, make_client(fake, settings)
+
+
+def _seed(
+    db: Session,
+    *,
+    sku: str,
+    sequence: int = 1,
+    quantity: int = 1,
+    price_cents: int = 2_450,
+    status: ProductStatus = ProductStatus.PUBLISHED,
+    offer_status: OfferStatus = OfferStatus.PUBLISHED,
+) -> Product:
+    """A published product with one listing row, the way a publish run leaves them."""
+    sku_row = Sku(code=sku, prefix="SKU", sequence_number=sequence, status=SkuStatus.ASSIGNED)
+    db.add(sku_row)
+    db.flush()
+    product = Product(
+        sku_id=sku_row.id,
+        sku_code=sku,
+        status=status,
+        title=f"Item {sku}",
+        description="A described item for the sync tests.",
+        category_id="15687",
+        price_cents=price_cents,
+        quantity=quantity,
+    )
+    db.add(product)
+    db.flush()
+    db.add(
+        ProductListing(
+            product_id=product.id,
+            marketplace_id=MARKETPLACE,
+            ebay_offer_id=f"OFFER-{sku}",
+            ebay_listing_id=f"LISTING-OFFER-{sku}",
+            offer_status=offer_status,
+            quantity=quantity,
+            price_cents=price_cents,
+        )
+    )
+    db.flush()
+    return product
+
+
+def _item(sku: str, quantity: int | None) -> dict[str, Any]:
+    """One ``GET /inventory_item`` row (``quantity=None`` omits the availability block)."""
+    item: dict[str, Any] = {"sku": sku, "product": {"title": f"Item {sku}"}}
+    if quantity is not None:
+        item["availability"] = {"shipToLocationAvailability": {"quantity": quantity}}
+    return item
+
+
+def _offer(sku: str, *, status: str = "PUBLISHED", price: str = "24.50") -> dict[str, Any]:
+    return {
+        "offerId": f"OFFER-{sku}",
+        "sku": sku,
+        "status": status,
+        "marketplaceId": MARKETPLACE,
+        "pricingSummary": {"price": {"value": price, "currency": "USD"}},
+        "listing": {"listingId": f"LISTING-OFFER-{sku}"},
+    }
+
+
+def _listing_row(db: Session, product: Product) -> ProductListing:
+    row = db.scalar(select(ProductListing).where(ProductListing.product_id == product.id))
+    assert row is not None
+    return row
+
+
+# --------------------------------------------------------------------------- #
+# Call shape
+# --------------------------------------------------------------------------- #
+def test_sync_pages_items_once_and_looks_up_each_sku(db_session, fake, sync_client) -> None:
+    settings, client = sync_client
+    for index in range(1, 4):
+        _seed(db_session, sku=f"SKU-{index:04d}", sequence=index)
+    fake.inventory_items = [_item(f"SKU-{index:04d}", 2) for index in range(1, 4)]
+    fake.all_offers = [_offer(f"SKU-{index:04d}") for index in range(1, 4)]
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert outcome.products_scanned == 3
+    assert outcome.products_updated == 3
+    assert outcome.offers_seen == 3
+    # 1 item page + 1 offer lookup per SKU + 1 orders page. eBay refuses to page the offer
+    # collection (25707 without a sku), so the SKU list is what bounds the cost.
+    assert outcome.ebay_calls == 5
+    assert fake.count(INVENTORY_ITEM_PATH) == 1
+    assert fake.count(ORDERS_PATH) == 1
+    assert [row["sku"] for row in fake.offer_lookups] == ["SKU-0001", "SKU-0002", "SKU-0003"]
+
+
+def test_sync_stops_at_max_pages(db_session, fake, sync_client) -> None:
+    settings = make_settings(ebay_sync_page_size=2, ebay_sync_max_pages=1)
+    client = make_client(fake, settings)
+
+    for index in range(1, 4):
+        _seed(db_session, sku=f"SKU-{index:04d}", sequence=index)
+    fake.inventory_items = [_item(f"SKU-{index:04d}", 2) for index in range(1, 4)]
+    fake.all_offers = [_offer(f"SKU-{index:04d}") for index in range(1, 4)]
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    # Only the first page of two records was read, and nothing walked a second page.
+    assert outcome.inventory_items == 2
+    assert fake.count(INVENTORY_ITEM_PATH) == 1
+    # Our own SKUs are still asked about — the page cap bounds eBay's feed, not our stock.
+    assert fake.count(OFFERS_PATH) == 3
+    assert outcome.ebay_calls == 5
+
+
+def test_sync_asks_about_a_sku_only_ebay_knows_once(db_session, fake, sync_client) -> None:
+    settings, client = sync_client
+    _seed(db_session, sku="SKU-0001")
+    # SKU-9999 exists on eBay but not in our catalogue: it is still looked up (once) and
+    # then simply matches no product.
+    fake.inventory_items = [_item("SKU-0001", 2), _item("SKU-9999", 1)]
+    fake.all_offers = [_offer("SKU-0001")]
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert [row["sku"] for row in fake.offer_lookups] == ["SKU-0001", "SKU-9999"]
+    assert outcome.inventory_items == 2
+    assert outcome.products_scanned == 1
+
+
+def test_sync_matches_a_sku_through_surrounding_whitespace(db_session, fake, sync_client) -> None:
+    settings, client = sync_client
+    # A label scan can leave a trailing space in sku_code; the lookup must still be exact.
+    product = _seed(db_session, sku=" SKU-0001 ")
+    fake.inventory_items = [_item("SKU-0001", 5)]
+    fake.all_offers = [_offer("SKU-0001")]
+
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert [row["sku"] for row in fake.offer_lookups] == ["SKU-0001"]
+    assert product.quantity == 5
+
+
+# --------------------------------------------------------------------------- #
+# Per-SKU offer lookups
+# --------------------------------------------------------------------------- #
+def test_sync_reads_an_offer_less_item_as_not_listed(db_session, fake, sync_client) -> None:
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", offer_status=OfferStatus.CREATED)
+    # The inventory item exists but no offer was ever created: eBay answers 404, which is a
+    # state (NOT_LISTED), not a problem worth reporting.
+    fake.inventory_items = [_item("SKU-0001", 3)]
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert outcome.errors == ()
+    assert outcome.offers_seen == 0
+    assert product.quantity == 3
+    listing = _listing_row(db_session, product)
+    assert listing.offer_status is OfferStatus.CREATED
+    assert listing.last_sync_error is None
+
+
+def test_sync_isolates_a_sku_whose_offer_lookup_is_rejected(
+    db_session, fake, sync_client
+) -> None:
+    settings, client = sync_client
+    healthy = _seed(db_session, sku="SKU-0001")
+    caught = _seed(db_session, sku="SKU-0002", sequence=2)
+    fake.inventory_items = [_item("SKU-0001", 4)]
+    fake.all_offers = [_offer("SKU-0001")]
+    # A malformed local SKU: eBay rejects that one lookup with 25707 and the run carries on.
+    fake.rejected_offer_lookup_skus = {"SKU-0002"}
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    # The healthy row synced.
+    assert healthy.quantity == 4
+    assert outcome.products_scanned == 2
+    # The refused one kept everything it had and carries the reason instead.
+    assert len(outcome.errors) == 1
+    assert outcome.errors[0].startswith("SKU-0002: eBay refused the offer lookup (25707")
+    listing = _listing_row(db_session, caught)
+    assert listing.last_sync_error is not None
+    assert listing.last_sync_error.startswith("eBay refused the offer lookup")
+    # A refused lookup is not evidence that eBay has never heard of the SKU.
+    assert inventory_sync.NO_EBAY_RECORD_ERROR not in listing.last_sync_error
+
+
+# --------------------------------------------------------------------------- #
+# State rules
+# --------------------------------------------------------------------------- #
+def test_sync_marks_a_sold_out_listing_as_sold(db_session, fake, sync_client) -> None:
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", 0)]
+    fake.all_offers = [_offer("SKU-0001")]
+    fake.orders = [
+        {"orderId": "O-1", "lineItems": [{"sku": "SKU-0001", "quantity": 1}]},
+    ]
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert product.status is ProductStatus.SOLD
+    assert product.sold_at is not None
+    listing = _listing_row(db_session, product)
+    assert listing.offer_status is OfferStatus.SOLD
+    assert listing.quantity == 0
+    assert listing.quantity_sold == 1
+    assert outcome.sold_skus == 1
+
+
+def test_sync_marks_an_ended_offer_as_ended(db_session, fake, sync_client) -> None:
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", 0)]
+    fake.all_offers = [_offer("SKU-0001", status="ENDED")]
+
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert product.status is ProductStatus.ENDED
+    assert product.ended_at is not None
+    assert _listing_row(db_session, product).offer_status is OfferStatus.ENDED
+
+
+def test_sync_keeps_the_stored_quantity_when_ebay_omits_it(db_session, fake, sync_client) -> None:
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", quantity=5)
+    fake.inventory_items = [_item("SKU-0001", None)]
+    fake.all_offers = [_offer("SKU-0001", price="31.00")]
+
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    # An omitted quantity means "unknown", never zero — and the price did update.
+    assert product.quantity == 5
+    assert _listing_row(db_session, product).quantity == 5
+    assert product.price_cents == 3_100
+
+
+def test_sync_counts_only_real_sales(db_session, fake, sync_client) -> None:
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", quantity=3)
+    fake.inventory_items = [_item("SKU-0001", 2)]
+    fake.all_offers = [_offer("SKU-0001")]
+    fake.orders = [
+        {"orderId": "O-1", "lineItems": [{"sku": "SKU-0001", "quantity": 2}]},
+        # Refunded orders never sold, so they must not inflate quantity_sold.
+        {
+            "orderId": "O-2",
+            "orderPaymentStatus": "FULLY_REFUNDED",
+            "lineItems": [{"sku": "SKU-0001", "quantity": 1}],
+        },
+        {"orderId": "O-3", "lineItems": [{"sku": "", "quantity": 1}]},
+    ]
+
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert _listing_row(db_session, product).quantity_sold == 2
+    assert product.status is ProductStatus.PUBLISHED
+
+
+def test_sync_reports_a_product_ebay_no_longer_knows(db_session, fake, sync_client) -> None:
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", quantity=1)
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert outcome.errors == (f"SKU-0001: {inventory_sync.NO_EBAY_RECORD_ERROR}",)
+    listing = _listing_row(db_session, product)
+    assert listing.last_sync_error == inventory_sync.NO_EBAY_RECORD_ERROR
+    assert listing.last_synced_at is not None
+    # Nothing was guessed: the stored numbers survive an empty eBay answer.
+    assert product.quantity == 1
+

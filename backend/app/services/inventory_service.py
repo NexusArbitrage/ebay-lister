@@ -1,0 +1,611 @@
+"""The inventory tab's local read/write surface (list, edit, end a listing).
+
+Three responsibilities, and nothing else:
+
+* **Reading** — :func:`list_inventory` returns every product with the state its eBay offer
+  implies, plus the KPI counts. One scan of ``products`` + ``product_listings`` feeds the table,
+  the KPIs and the detail drawer, so the state rule lives in exactly one function
+  (:func:`inventory_state`) instead of being re-derived in SQL, in the drawer and in the tests.
+* **Editing** — :func:`update_listing_details` splits a patch into *price/quantity* and
+  *content* and spends the smallest number of eBay calls that is still correct:
+
+  - price and/or quantity only → **one** ``bulkUpdatePriceQuantity``;
+  - title/description/condition/category/brand/mpn/item specifics → ``createOrReplaceInventoryItem``
+    + ``updateOffer`` (the offer body carries ``listingDescription`` because eBay replaces it
+    wholesale);
+  - a product that is not live on eBay → no eBay call at all.
+
+  eBay is written **first** and the local rows second: a rejected edit must not leave the
+  database claiming something eBay refused.
+* **Ending** — :func:`end_listing` withdraws the offer (one call) and moves the product to
+  ``ENDED`` with an audit row.
+
+The scan is bounded by :data:`MAX_SCAN_ROWS`. That is a deliberate trade: the state is derived
+from two tables (never from SQL arithmetic), and a personal eBay account is far smaller than the
+cap.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Final, Literal
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings, get_settings
+from app.core.exceptions import ConflictError, ExternalServiceError, ValidationAppError
+from app.core.logging import get_logger
+from app.db.base import utcnow
+from app.db.enums import OfferStatus, ProductStatus
+from app.models.ebay import ProductListing
+from app.models.product import Product
+from app.schemas.inventory import InventoryCounts, InventoryUpdate
+from app.services import approval_service, listing_service
+from app.services.ebay import inventory, mapper, offers
+from app.services.ebay.client import EbayClient
+from app.services.ebay.errors import EbayError
+
+logger = get_logger("inventory")
+
+#: ``LIVE`` = published and in stock, ``OUT_OF_STOCK`` = published at 0 units. Everything else
+#: is ``ENDED``/``SOLD``, or a product eBay has never seen (``NOT_LISTED``).
+InventoryState = Literal["LIVE", "OUT_OF_STOCK", "ENDED", "SOLD", "NOT_LISTED"]
+
+STATE_LIVE: Final = "LIVE"
+STATE_OUT_OF_STOCK: Final = "OUT_OF_STOCK"
+STATE_ENDED: Final = "ENDED"
+STATE_SOLD: Final = "SOLD"
+STATE_NOT_LISTED: Final = "NOT_LISTED"
+
+INVENTORY_STATES: Final = (
+    STATE_LIVE,
+    STATE_OUT_OF_STOCK,
+    STATE_ENDED,
+    STATE_SOLD,
+    STATE_NOT_LISTED,
+)
+
+DEFAULT_PAGE_SIZE: Final = 25
+MAX_PAGE_SIZE: Final = listing_service.MAX_PAGE_SIZE
+
+#: Rows one scan may load (the state is derived in Python, so this bounds the work).
+MAX_SCAN_ROWS: Final = 5_000
+
+#: Fields that need an eBay *content* write (inventory item + offer).
+CONTENT_FIELDS: Final = (
+    "title",
+    "description",
+    "condition_code",
+    "condition_description",
+    "category_id",
+    "category_name",
+    "category_path",
+    "brand",
+    "product_code",
+    "item_specifics",
+)
+
+#: Fields that only need ``bulkUpdatePriceQuantity``.
+PRICING_FIELDS: Final = ("price_cents", "quantity")
+
+#: Local-only fields: stored, never sent to eBay (the bin is a shelf label, not listing data).
+LOCAL_FIELDS: Final = ("storage_bin",)
+
+#: Accepted ``sort`` values for ``GET /api/v1/inventory``.
+SORT_KEYS: Final = ("updated", "newest", "oldest", "title", "price", "quantity", "sku")
+DEFAULT_SORT: Final = "updated"
+
+NO_CHANGES_CODE = "INVENTORY_NO_CHANGES"
+NO_OFFER_CODE = "NO_EBAY_OFFER"
+ALREADY_ENDED_CODE = "LISTING_ALREADY_ENDED"
+LISTING_SOLD_CODE = "LISTING_SOLD"
+PRICE_REQUIRED_CODE = "PRICE_REQUIRED"
+PRICE_QUANTITY_REJECTED_CODE = "EBAY_PRICE_QUANTITY_REJECTED"
+
+
+# --------------------------------------------------------------------------- #
+# Result shapes
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True, slots=True)
+class InventoryRow:
+    """One product with the listing row that describes its eBay state."""
+
+    product: Product
+    listing: ProductListing | None
+
+    @property
+    def state(self) -> InventoryState:
+        return inventory_state(self.product, self.listing)
+
+    @property
+    def offer_id(self) -> str:
+        return str(self.listing.ebay_offer_id or "").strip() if self.listing else ""
+
+    @property
+    def quantity(self) -> int:
+        """The listing's remaining units when eBay told us, else the product's own count."""
+        if self.listing is not None and self.listing.quantity is not None:
+            return int(self.listing.quantity)
+        return int(self.product.quantity or 0)
+
+
+@dataclass(frozen=True, slots=True)
+class InventoryEditOutcome:
+    """What one ``PATCH`` did, including the calls it spent (the UI shows the number)."""
+
+    row: InventoryRow
+    ebay_calls: int = 0
+    price_quantity_updated: bool = False
+    details_updated: bool = False
+    offer_id: str = ""
+    warnings: tuple[str, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True, slots=True)
+class InventoryEndOutcome:
+    """Result of ending a listing: the refreshed row and the withdrawn ``listingId``."""
+
+    row: InventoryRow
+    ebay_calls: int = 0
+    listing_id: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# Reading
+# --------------------------------------------------------------------------- #
+def inventory_state(product: Product, listing: ProductListing | None) -> InventoryState:
+    """The single rule that turns a product + listing pair into a table state.
+
+    Out-of-stock is **derived**, never stored: eBay keeps the offer published while the
+    quantity counts down, so ``PUBLISHED`` + ``0`` is a live listing nobody can buy — which is
+    exactly the difference the operator needs to see.
+    """
+    if listing is None:
+        return STATE_SOLD if product.status is ProductStatus.SOLD else STATE_NOT_LISTED
+    if listing.offer_status is OfferStatus.SOLD:
+        return STATE_SOLD
+    if listing.offer_status is OfferStatus.ENDED:
+        return STATE_ENDED
+    if listing.offer_status is OfferStatus.PUBLISHED:
+        quantity = listing.quantity if listing.quantity is not None else product.quantity
+        return STATE_OUT_OF_STOCK if int(quantity or 0) <= 0 else STATE_LIVE
+    return STATE_NOT_LISTED
+
+
+def list_inventory(
+    db: Session,
+    *,
+    q: str | None = None,
+    state: str | None = None,
+    sort: str = DEFAULT_SORT,
+    page: int = 1,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    marketplace_id: str | None = None,
+) -> tuple[list[InventoryRow], int, InventoryCounts]:
+    """The inventory table: matching rows, the unpaginated total, and the KPI counts."""
+    page, page_size = _normalise_pagination(page, page_size)
+    rows = _scan(db, _marketplace(marketplace_id))
+    counts = _counts(rows)
+    matching = [row for row in rows if _matches(row, q=q, state=state)]
+    ordered = _sorted(matching, sort)
+    start = (page - 1) * page_size
+    return ordered[start : start + page_size], len(ordered), counts
+
+
+def inventory_counts(db: Session, *, marketplace_id: str | None = None) -> InventoryCounts:
+    """Just the KPI numbers (one scan, no filtering)."""
+    return _counts(_scan(db, _marketplace(marketplace_id)))
+
+
+def get_inventory_row(
+    db: Session, product_id: int, *, marketplace_id: str | None = None
+) -> InventoryRow:
+    """One product's inventory row (``404`` when it does not exist)."""
+    product = listing_service.get_product(db, product_id)
+    listing = _best_listing(_listings_for(db, product.id), _marketplace(marketplace_id))
+    return InventoryRow(product=product, listing=listing)
+
+
+def _marketplace(marketplace_id: str | None) -> str:
+    return (marketplace_id or get_settings().ebay_marketplace_id).strip().upper()
+
+
+def _scan(db: Session, marketplace_id: str) -> list[InventoryRow]:
+    """Every non-archived product with its listing row, in two queries."""
+    products = list(
+        db.scalars(
+            select(Product)
+            .where(Product.status != ProductStatus.ARCHIVED)
+            .order_by(Product.id)
+            .limit(MAX_SCAN_ROWS)
+        )
+    )
+    if not products:
+        return []
+    listings: dict[int, list[ProductListing]] = {}
+    for listing in db.scalars(
+        select(ProductListing)
+        .where(ProductListing.product_id.in_([product.id for product in products]))
+        .order_by(ProductListing.id.desc())
+    ):
+        listings.setdefault(listing.product_id, []).append(listing)
+    return [
+        InventoryRow(
+            product=product,
+            listing=_best_listing(listings.get(product.id, []), marketplace_id),
+        )
+        for product in products
+    ]
+
+
+def _listings_for(db: Session, product_id: int) -> list[ProductListing]:
+    """This product's listing rows, newest first."""
+    return list(
+        db.scalars(
+            select(ProductListing)
+            .where(ProductListing.product_id == product_id)
+            .order_by(ProductListing.id.desc())
+        )
+    )
+
+
+def _best_listing(rows: list[ProductListing], marketplace_id: str) -> ProductListing | None:
+    """The row for the configured marketplace, else the newest one (a relist keeps old rows)."""
+    for row in rows:
+        if (row.marketplace_id or "").strip().upper() == marketplace_id:
+            return row
+    return rows[0] if rows else None
+
+
+def _counts(rows: list[InventoryRow]) -> InventoryCounts:
+    tally = {state: 0 for state in INVENTORY_STATES}
+    for row in rows:
+        tally[row.state] += 1
+    return InventoryCounts(
+        total=len(rows),
+        live=tally[STATE_LIVE],
+        out_of_stock=tally[STATE_OUT_OF_STOCK],
+        ended=tally[STATE_ENDED],
+        sold=tally[STATE_SOLD],
+        not_listed=tally[STATE_NOT_LISTED],
+    )
+
+
+def _matches(row: InventoryRow, *, q: str | None, state: str | None) -> bool:
+    """State filter plus a case-insensitive search over the fields an operator scans."""
+    if state and state != "ALL" and row.state != state:
+        return False
+    needle = (q or "").strip().lower()
+    if not needle:
+        return True
+    product = row.product
+    haystack = (
+        product.sku_code,
+        product.title,
+        product.brand,
+        product.product_code,
+        product.storage_bin,
+        product.category_name,
+        row.offer_id,
+        row.listing.ebay_listing_id if row.listing else "",
+    )
+    return any(needle in str(value or "").lower() for value in haystack)
+
+
+def _sorted(rows: list[InventoryRow], sort: str) -> list[InventoryRow]:
+    """Apply one of :data:`SORT_KEYS`; an unknown key is a field-mapped ``422``."""
+    if sort not in SORT_KEYS:
+        raise ValidationAppError(
+            f"'{sort}' is not a supported inventory sort.",
+            code="INVALID_SORT",
+            details={"sort": sort, "allowed": list(SORT_KEYS)},
+        )
+    key, reverse = _SORT_KEYS[sort]
+    return sorted(rows, key=key, reverse=reverse)
+
+
+def _quantity_sort(row: InventoryRow) -> int:
+    return row.quantity
+
+
+def _price_sort(row: InventoryRow) -> int:
+    price = row.product.price_cents
+    return -1 if price is None else int(price)
+
+
+def _last_sync(row: InventoryRow) -> Any:
+    synced = row.listing.last_synced_at if row.listing else None
+    return synced or row.product.updated_at
+
+
+#: ``sort`` → ``(key function, descending?)``. The two-tuple keeps the dispatch table readable.
+_SORT_KEYS: dict[str, tuple[Callable[[InventoryRow], Any], bool]] = {
+    "updated": (_last_sync, True),
+    "newest": (lambda row: row.product.created_at, True),
+    "oldest": (lambda row: row.product.created_at, False),
+    "title": (lambda row: str(row.product.title or "").lower(), False),
+    "price": (_price_sort, False),
+    "quantity": (_quantity_sort, False),
+    "sku": (lambda row: row.product.sku_code, False),
+}
+
+
+def _normalise_pagination(page: int, page_size: int) -> tuple[int, int]:
+    return max(1, int(page)), min(max(1, int(page_size)), MAX_PAGE_SIZE)
+
+
+# --------------------------------------------------------------------------- #
+# Writing: full listing details and inline price/quantity
+# --------------------------------------------------------------------------- #
+def update_listing_details(
+    db: Session,
+    product_id: int,
+    patch: InventoryUpdate,
+    *,
+    client: EbayClient,
+    settings: Settings | None = None,
+) -> InventoryEditOutcome:
+    """Apply an inventory edit, spending the fewest eBay calls that are still correct.
+
+    The split is the point: ``bulkUpdatePriceQuantity`` is *one* call and covers the inline
+    price/quantity cells, while a copy change has to rewrite the inventory item **and** the
+    offer (``updateOffer`` replaces the whole offer, which is why the body carries
+    ``listingDescription`` again). A product that is not live on eBay costs nothing.
+    """
+    resolved = settings or get_settings()
+    row = get_inventory_row(db, product_id, marketplace_id=resolved.ebay_marketplace_id)
+    changes = _clean_changes(patch)
+    content = {key: value for key, value in changes.items() if key in CONTENT_FIELDS}
+    pricing = {key: value for key, value in changes.items() if key in PRICING_FIELDS}
+    local = {key: value for key, value in changes.items() if key in LOCAL_FIELDS}
+    warnings: list[str] = []
+
+    # A cleared price cannot be sent to eBay (`price.value` is required), so it is treated as
+    # "no price change" instead of silently zeroing a live listing.
+    if "price_cents" in pricing and pricing["price_cents"] is None:
+        pricing.pop("price_cents")
+        warnings.append("A listing price is required, so the blank price was ignored.")
+
+    if not content and not pricing and not local:
+        raise ValidationAppError(
+            "This edit changes nothing that can be stored.",
+            code=NO_CHANGES_CODE,
+            details={"product_id": product_id},
+        )
+
+    live = _is_live(row)
+    calls_before = client.tracker.api_calls
+    # The payload builders read the ORM object, so the edit is applied in memory first and the
+    # session is only committed by the route once eBay has accepted it.
+    _apply_changes(row.product, changes)
+
+    if live:
+        try:
+            if content:
+                _push_content(db, client, row.product, row.offer_id, resolved)
+            else:
+                _push_price_quantity(client, row.product, row.offer_id, pricing, resolved)
+        except EbayError:
+            # eBay refused: drop the in-memory edit so the session cannot persist it.
+            db.rollback()
+            raise
+    else:
+        warnings.append(
+            "This product has no live eBay listing, so the change was saved locally only."
+        )
+
+    _mirror_listing(row, content=content, pricing=pricing)
+    return InventoryEditOutcome(
+        row=row,
+        ebay_calls=client.tracker.api_calls - calls_before,
+        price_quantity_updated=bool(pricing),
+        details_updated=bool(content),
+        offer_id=row.offer_id,
+        warnings=tuple(warnings),
+    )
+
+
+def end_listing(
+    db: Session,
+    product_id: int,
+    *,
+    client: EbayClient,
+    settings: Settings | None = None,
+    reason: str | None = None,
+) -> InventoryEndOutcome:
+    """End a live listing: withdraw the offer (1 call), then record the outcome locally."""
+    resolved = settings or get_settings()
+    row = get_inventory_row(db, product_id, marketplace_id=resolved.ebay_marketplace_id)
+    listing = row.listing
+    if listing is None or not row.offer_id:
+        raise ConflictError(
+            "This product has no eBay offer to end.",
+            code=NO_OFFER_CODE,
+            details={"product_id": product_id},
+        )
+    if listing.offer_status is OfferStatus.ENDED:
+        raise ConflictError(
+            "This listing is already ended.",
+            code=ALREADY_ENDED_CODE,
+            details={"product_id": product_id, "offer_id": row.offer_id},
+        )
+    if listing.offer_status is OfferStatus.SOLD:
+        raise ConflictError(
+            "This item sold, so its offer cannot be ended.",
+            code=LISTING_SOLD_CODE,
+            details={"product_id": product_id, "offer_id": row.offer_id},
+        )
+
+    calls_before = client.tracker.api_calls
+    payload = offers.withdraw_offer(client, row.offer_id)
+    now = utcnow()
+    listing.offer_status = OfferStatus.ENDED
+    listing.ended_at = now
+    listing.last_synced_at = now
+    listing.last_sync_error = None
+    listing.updated_at = now
+    withdrawn = str(payload.get("listingId") or "").strip()
+    if withdrawn:
+        listing.ebay_listing_id = withdrawn
+
+    if row.product.status is not ProductStatus.ENDED:
+        approval_service.record_status(
+            db,
+            row.product,
+            ProductStatus.ENDED,
+            reason=reason or "Ended from the inventory tab",
+        )
+        row.product.ended_at = now
+
+    return InventoryEndOutcome(
+        row=row,
+        ebay_calls=client.tracker.api_calls - calls_before,
+        listing_id=withdrawn or (listing.ebay_listing_id or ""),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Write helpers
+# --------------------------------------------------------------------------- #
+def _is_live(row: InventoryRow) -> bool:
+    """``True`` when eBay holds a *published* offer for this product."""
+    listing = row.listing
+    return (
+        listing is not None
+        and listing.offer_status is OfferStatus.PUBLISHED
+        and bool(row.offer_id)
+    )
+
+
+def _clean_changes(patch: InventoryUpdate) -> dict[str, Any]:
+    """Only the fields a caller sent, with item specifics cleaned like the review queue does."""
+    changes = patch.changes()
+    if "item_specifics" in changes:
+        changes["item_specifics"] = listing_service.clean_item_specifics(
+            changes["item_specifics"]
+        )
+    return changes
+
+
+def _apply_changes(product: Product, changes: dict[str, Any]) -> None:
+    """Write the patch onto the ORM object (committed by the route, not here)."""
+    for attribute, value in changes.items():
+        setattr(product, attribute, value)
+    product.updated_at = utcnow()
+
+
+def _mirror_listing(
+    row: InventoryRow, *, content: dict[str, Any], pricing: dict[str, Any]
+) -> None:
+    """Keep the ledger row in step with the values the operator just saved."""
+    listing = row.listing
+    if listing is None:
+        return
+    if "quantity" in pricing:
+        listing.quantity = int(row.product.quantity or 0)
+    if "price_cents" in pricing:
+        listing.price_cents = row.product.price_cents
+    if content or pricing:
+        listing.last_sync_error = None
+    listing.updated_at = utcnow()
+
+
+def _push_content(
+    db: Session,
+    client: EbayClient,
+    product: Product,
+    offer_id: str,
+    settings: Settings,
+) -> None:
+    """Two calls: replace the inventory item, then replace the offer behind the listing.
+
+    The inventory item carries title/description/condition/aspects/quantity; the offer carries
+    the price, category, policies and its own ``listingDescription`` — ``updateOffer`` is a full
+    replace, so omitting a field would clear it on eBay's side.
+    """
+    urls = mapper.image_urls(listing_service.active_photos(db, product), settings)
+    item = mapper.build_inventory_item_payload(product, urls, settings=settings)
+    inventory.create_or_replace_inventory_item(client, item)
+
+    policies = mapper.resolve_policies(db, settings)
+    offer = mapper.build_offer_payload(product, policies, settings=settings)
+    offers.update_offer(client, offer_id, offer)
+
+
+def _push_price_quantity(
+    client: EbayClient,
+    product: Product,
+    offer_id: str,
+    pricing: dict[str, Any],
+    settings: Settings,
+) -> None:
+    """One call: ``bulkUpdatePriceQuantity`` for exactly this product's offer."""
+    entry: dict[str, Any] = {"offerId": offer_id}
+    if "price_cents" in pricing:
+        price = int(product.price_cents or 0)
+        if price <= 0:
+            raise ValidationAppError(
+                "A listing price must be greater than zero.",
+                code=PRICE_REQUIRED_CODE,
+                details={"fields": {"price_cents": "Enter a price above zero."}},
+            )
+        entry["price"] = {
+            "value": mapper.money_value(price),
+            "currency": mapper.offer_currency(product, settings),
+        }
+    if "quantity" in pricing:
+        entry["availableQuantity"] = max(0, int(product.quantity or 0))
+    if len(entry) == 1:
+        raise ValidationAppError(
+            "There is nothing to send to eBay.",
+            code=NO_CHANGES_CODE,
+            details={"sku_code": product.sku_code},
+        )
+
+    responses = inventory.bulk_update_price_quantity(
+        client, [{"sku": product.sku_code, "offers": [entry]}]
+    )
+    failures = [result for response in responses for result in response.failed]
+    if failures:
+        raise ExternalServiceError(
+            "eBay rejected the price/quantity update.",
+            code=PRICE_QUANTITY_REJECTED_CODE,
+            details={
+                "sku_code": product.sku_code,
+                "offer_id": offer_id,
+                "errors": [error for result in failures for error in result.errors],
+            },
+        )
+
+
+__all__ = [
+    "CONTENT_FIELDS",
+    "DEFAULT_PAGE_SIZE",
+    "DEFAULT_SORT",
+    "INVENTORY_STATES",
+    "InventoryCounts",
+    "InventoryEditOutcome",
+    "InventoryEndOutcome",
+    "InventoryRow",
+    "InventoryState",
+    "LOCAL_FIELDS",
+    "MAX_PAGE_SIZE",
+    "MAX_SCAN_ROWS",
+    "PRICING_FIELDS",
+    "SORT_KEYS",
+    "STATE_ENDED",
+    "STATE_LIVE",
+    "STATE_NOT_LISTED",
+    "STATE_OUT_OF_STOCK",
+    "STATE_SOLD",
+    "end_listing",
+    "get_inventory_row",
+    "inventory_counts",
+    "inventory_state",
+    "list_inventory",
+    "update_listing_details",
+]
+
+

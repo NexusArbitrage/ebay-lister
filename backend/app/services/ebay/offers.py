@@ -9,16 +9,22 @@ partly knows about — created, never published. Asking eBay to create a *second
 SKU answers ``25002`` ("Offer entity already exists"), so the single-offer endpoints are
 wrapped here too: :func:`find_offer_id` names the offer behind a SKU and
 :func:`update_offer` replaces it with the payload the next attempt built.
+
+The offer collection is **not** walkable: ``GET /sell/inventory/v1/offer`` requires a ``sku`` and
+answers ``25707`` ("missing or invalid sku") without one. Inventory sync therefore reads offers
+with :func:`get_offers_for_sku`, one metered call per SKU, and treats a ``404`` as "no offer yet".
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from typing import Any
+from urllib.parse import quote
 
 from app.services.ebay.bulk import BulkResponse, post_bulk
 from app.services.ebay.chunking import DEFAULT_CHUNK_SIZE
 from app.services.ebay.client import EbayClient
+from app.services.ebay.errors import EbayApiError
 
 #: Sell Inventory bulk endpoints (PLAN.md §4.6 steps 4-5).
 BULK_CREATE_OFFER_PATH = "/sell/inventory/v1/bulk_create_offer"
@@ -28,6 +34,8 @@ BULK_PUBLISH_OFFER_PATH = "/sell/inventory/v1/bulk_publish_offer"
 #: offer already exists instead of failing the run.
 OFFERS_PATH = "/sell/inventory/v1/offer"
 OFFER_PATH = "/sell/inventory/v1/offer/{offerId}"
+#: ``POST`` with no body: ends the *offer* (and its active listing) at eBay's end.
+OFFER_WITHDRAW_PATH = "/sell/inventory/v1/offer/{offerId}/withdraw"
 
 #: eBay's error for "this SKU already has an offer" — the reason a retry must reuse it.
 OFFER_EXISTS_ERROR_ID = 25002
@@ -37,6 +45,9 @@ OFFER_EXISTS_HINT = "already exist"
 
 #: Offer statuses whose offer can still be updated (a published one is live and immutable).
 UPDATABLE_OFFER_STATUSES = frozenset({"UNPUBLISHED", "PUBLISHED_WITH_CHANGES"})
+
+#: Offer statuses that mean "there is a live listing behind this offer".
+LIVE_OFFER_STATUSES = frozenset({"PUBLISHED", "PUBLISHED_WITH_CHANGES"})
 
 
 def bulk_create_offer(
@@ -62,6 +73,16 @@ def bulk_publish_offer(
     )
 
 
+def withdraw_offer(client: EbayClient, offer_id: str) -> dict[str, Any]:
+    """End one offer — and the active listing behind it — at eBay's end (1 call).
+
+    eBay answers ``200`` with the ``listingId`` that was withdrawn. This is the "end listing"
+    button on the inventory tab: it is deliberately one offer at a time, because ending stock an
+    operator did not mean to end is not something to batch.
+    """
+    return client.post_json(OFFER_WITHDRAW_PATH.format(offerId=quote(offer_id, safe="")))
+
+
 def get_offers_for_sku(
     client: EbayClient,
     sku: str,
@@ -70,13 +91,21 @@ def get_offers_for_sku(
 ) -> list[dict[str, Any]]:
     """Every offer eBay holds for ``sku`` (``GET /sell/inventory/v1/offer?sku=…``).
 
-    ``marketplace_id`` narrows the answer at eBay's end; the caller still matches the rows it
-    gets back, because the same SKU can legitimately carry one offer per marketplace.
+    ``sku`` is mandatory: eBay refuses to list the collection account-wide (``25707``, "missing
+    or invalid sku"), which is why inventory sync asks once per SKU instead of paging a feed.
+    A ``404`` is not a failure — it means the SKU has no offer yet (``NOT_LISTED``), so it reads
+    as an empty list. ``marketplace_id`` narrows the answer at eBay's end; the caller still
+    matches the rows it gets back, because one SKU can carry an offer per marketplace.
     """
     params: dict[str, Any] = {"sku": sku}
     if marketplace_id:
         params["marketplace_id"] = marketplace_id
-    payload = client.get_json(OFFERS_PATH, params=params)
+    try:
+        payload = client.get_json(OFFERS_PATH, params=params)
+    except EbayApiError as exc:
+        if exc.http_status == 404:
+            return []
+        raise
     offers = payload.get("offers")
     if not isinstance(offers, list):
         return []
@@ -143,10 +172,12 @@ def is_existing_offer_error(errors: Sequence[Mapping[str, Any]]) -> bool:
 __all__ = [
     "BULK_CREATE_OFFER_PATH",
     "BULK_PUBLISH_OFFER_PATH",
+    "LIVE_OFFER_STATUSES",
     "OFFERS_PATH",
     "OFFER_EXISTS_ERROR_ID",
     "OFFER_EXISTS_HINT",
     "OFFER_PATH",
+    "OFFER_WITHDRAW_PATH",
     "UPDATABLE_OFFER_STATUSES",
     "bulk_create_offer",
     "bulk_publish_offer",
@@ -154,4 +185,6 @@ __all__ = [
     "get_offers_for_sku",
     "is_existing_offer_error",
     "update_offer",
+    "withdraw_offer",
 ]
+

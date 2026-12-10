@@ -58,6 +58,10 @@ os.environ.update(
         "EBAY_DEFAULT_CURRENCY": "USD",
         "EBAY_BULK_CHUNK_SIZE": "25",
         "EBAY_MAX_IMAGES_PER_LISTING": "12",
+        # Inventory sync: pinned so the call count a test asserts cannot depend on a .env.
+        "EBAY_SYNC_PAGE_SIZE": "100",
+        "EBAY_SYNC_MAX_PAGES": "20",
+        "EBAY_SALES_LOOKBACK_DAYS": "60",
         # No sleeps and no long hangs: the fake transports answer immediately.
         "EBAY_MAX_RETRIES": "0",
         "EBAY_RETRY_BACKOFF_SECONDS": "0",

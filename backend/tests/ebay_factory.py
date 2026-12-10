@@ -33,6 +33,15 @@ def _scopes(request: httpx.Request) -> list[str]:
     return parse_qs(request.content.decode() or "").get("scope", [""])[0].split()
 
 
+def _as_int(value: object, *, default: int) -> int:
+    """A query-string number, falling back to ``default`` when absent or unparseable."""
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+
 #: Path suffixes the fake understands.
 TOKEN_PATH = "/identity/v1/oauth2/token"
 INVENTORY_PATH = "/sell/inventory/v1/bulk_create_or_replace_inventory_item"
@@ -46,6 +55,14 @@ TREE_ID_PATH = "/commerce/taxonomy/v1/get_default_category_tree_id"
 TREE_PATH = "/commerce/taxonomy/v1/category_tree/"
 ASPECTS_PATH = "/commerce/taxonomy/v1/category_tree/0/get_item_aspects_for_category"
 LOCATION_PATH = "/sell/inventory/v1/location"
+
+#: Inventory-management paths (the Inventory tab): the item collection, the single item, the
+#: one-call price/quantity update, offer withdrawal and the orders feed.
+INVENTORY_ITEM_PATH = "/sell/inventory/v1/inventory_item"
+BULK_PRICE_QUANTITY_PATH = "/sell/inventory/v1/bulk_update_price_quantity"
+WITHDRAW_SUFFIX = "/withdraw"
+ORDERS_PATH = "/sell/fulfillment/v1/order"
+
 
 FULFILLMENT_POLICIES: dict[str, Any] = {
     "fulfillmentPolicies": [
@@ -136,6 +153,24 @@ OFFER_EXISTS_ERROR: dict[str, Any] = {
     "longMessage": "A user error has occurred. Offer entity already exists.",
 }
 
+#: Captured from real eBay: ``GET /sell/inventory/v1/offer`` cannot be walked account-wide, it
+#: needs a ``sku``. This is the ``400`` that used to abort a whole inventory sync.
+MISSING_SKU_ERROR: dict[str, Any] = {
+    "errorId": 25707,
+    "domain": "API_INVENTORY",
+    "category": "REQUEST",
+    "message": "Missing or invalid sku.",
+    "longMessage": "A sku is required to search for offers.",
+}
+
+#: eBay's ``404`` for a SKU that has an inventory item but no offer yet — a state, not a failure.
+OFFER_NOT_FOUND_ERROR: dict[str, Any] = {
+    "errorId": 25710,
+    "domain": "API_INVENTORY",
+    "category": "REQUEST",
+    "message": "Offer not found.",
+}
+
 
 @dataclass
 class FakeEbay:
@@ -177,7 +212,32 @@ class FakeEbay:
     existing_locations: set[str] = field(default_factory=lambda: {"default-location"})
     #: Bodies of every ``POST /sell/inventory/v1/location/{key}`` this fake received.
     created_locations: list[dict[str, Any]] = field(default_factory=list)
+
+    # --- Inventory tab -------------------------------------------------- #
+    #: Rows ``GET /sell/inventory/v1/inventory_item`` serves (paginated by the query string).
+    inventory_items: list[dict[str, Any]] = field(default_factory=list)
+    #: Every offer eBay holds. ``GET /sell/inventory/v1/offer`` is only readable per SKU, so a
+    #: lookup filters these by their own ``sku`` field.
+    all_offers: list[dict[str, Any]] = field(default_factory=list)
+    #: SKUs whose offer lookup eBay rejects (``400`` / ``25707``) — a malformed local SKU.
+    rejected_offer_lookup_skus: set[str] = field(default_factory=set)
+    #: Rows ``GET /sell/fulfillment/v1/order`` serves.
+    orders: list[dict[str, Any]] = field(default_factory=list)
+    #: When set, the orders feed answers this status (a missing scope is ``403``).
+    orders_failure_status: int | None = None
+    #: Bodies of every ``PUT /sell/inventory/v1/inventory_item/{sku}``.
+    written_inventory_items: list[dict[str, Any]] = field(default_factory=list)
+    #: Bodies of every ``bulk_update_price_quantity`` call.
+    price_quantity_requests: list[dict[str, Any]] = field(default_factory=list)
+    #: Offer ids whose ``withdraw`` this fake accepted.
+    withdrawn_offers: list[str] = field(default_factory=list)
+    #: SKUs the fake refuses in ``bulk_update_price_quantity``.
+    rejected_price_quantity_skus: set[str] = field(default_factory=set)
+    #: When set, ``withdraw`` answers with this status.
+    withdraw_failure_status: int | None = None
+
     requests: list[httpx.Request] = field(default_factory=list)
+
 
     # -- assertions ------------------------------------------------------ #
     @property
@@ -247,7 +307,18 @@ class FakeEbay:
                 )
 
         body = json.loads(request.content or b"{}")
+        if path.endswith(ORDERS_PATH):
+            return self._orders(request)
+        if path.endswith(BULK_PRICE_QUANTITY_PATH):
+            return self._bulk_price_quantity(body)
+        # Withdrawal is checked before the generic ``offer/{id}`` update: both live under
+        # ``/sell/inventory/v1/offer/``, and only the suffix tells them apart.
+        if path.endswith(WITHDRAW_SUFFIX):
+            return self._withdraw(path)
+        if INVENTORY_ITEM_PATH in path:
+            return self._inventory_item(request, body)
         if self.taxonomy_failure_status is not None and "/commerce/taxonomy/" in path:
+
             return httpx.Response(
                 self.taxonomy_failure_status,
                 json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
@@ -313,14 +384,28 @@ class FakeEbay:
         return httpx.Response(200, json={"responses": responses})
 
     def _offer_lookup(self, request: httpx.Request) -> httpx.Response:
-        """``GET /sell/inventory/v1/offer?sku=…`` — the offers eBay already holds for a SKU."""
-        sku = str(request.url.params.get("sku") or "")
+        """``GET /sell/inventory/v1/offer`` — one SKU's offers; ``sku`` is **not** optional.
+
+        Real eBay cannot page this collection: without a ``sku`` it answers ``400`` /
+        ``25707``, which is exactly how a whole sync run used to die.
+        """
+        sku = str(request.url.params.get("sku") or "").strip()
+        if not sku or sku in self.rejected_offer_lookup_skus:
+            return httpx.Response(400, json={"errors": [MISSING_SKU_ERROR]})
+        rows = self._offers_for_sku(sku, request)
+        if not rows:
+            # An inventory item with no offer created yet: eBay answers 404, not an empty list.
+            return httpx.Response(404, json={"errors": [OFFER_NOT_FOUND_ERROR]})
+        return httpx.Response(200, json={"offers": rows, "total": len(rows)})
+
+    def _offers_for_sku(self, sku: str, request: httpx.Request) -> list[dict[str, Any]]:
+        """The offers this fake holds for ``sku`` — the pool plus a pre-existing offer."""
         marketplace_id = str(
             request.url.params.get("marketplace_id")
             or request.headers.get("x-ebay-c-marketplace-id")
             or ""
         )
-        rows: list[dict[str, Any]] = []
+        rows = [dict(row) for row in self.all_offers if str(row.get("sku") or "") == sku]
         offer_id = self.existing_offers.get(sku)
         if offer_id:
             rows.append(
@@ -332,13 +417,74 @@ class FakeEbay:
                 }
             )
         rows.extend(dict(row) for row in self.extra_offer_rows)
-        return httpx.Response(200, json={"offers": rows, "total": len(rows)})
+        return rows
+
 
     def _offer_update(self, path: str, body: dict[str, Any]) -> httpx.Response:
         """``PUT /sell/inventory/v1/offer/{offerId}`` — eBay answers ``204`` with no body."""
         offer_id = path.rsplit("/", 1)[-1]
         self.updated_offers.append({"offerId": offer_id, **body})
         return httpx.Response(204)
+
+    # -- inventory management -------------------------------------------- #
+    def _page(
+        self, rows: list[dict[str, Any]], request: httpx.Request, key: str
+    ) -> httpx.Response:
+        """Serve one ``limit``/``offset`` window, exactly as eBay's collections do."""
+        limit = max(1, _as_int(request.url.params.get("limit"), default=100))
+        offset = max(0, _as_int(request.url.params.get("offset"), default=0))
+        window = rows[offset : offset + limit]
+        return httpx.Response(
+            200, json={key: window, "total": len(rows), "size": len(window), "offset": offset}
+        )
+
+    def _inventory_item(self, request: httpx.Request, body: dict[str, Any]) -> httpx.Response:
+        """The item collection (``GET``), one item (``GET``) and a replace (``PUT``)."""
+        sku = request.url.path[len(INVENTORY_ITEM_PATH) :].strip("/")
+        if request.method == "PUT":
+            self.written_inventory_items.append({"sku": sku, **body})
+            return httpx.Response(204)
+        if not sku:
+            return self._page(self.inventory_items, request, "inventoryItems")
+        for item in self.inventory_items:
+            if str(item.get("sku") or "") == sku:
+                return httpx.Response(200, json=item)
+        return httpx.Response(
+            404, json={"errors": [{"errorId": 25710, "message": "Item not found."}]}
+        )
+
+    def _bulk_price_quantity(self, body: dict[str, Any]) -> httpx.Response:
+        """``POST /bulk_update_price_quantity`` — the one call an inline edit spends."""
+        self.price_quantity_requests.append(body)
+        responses = []
+        for entry in body.get("requests", []):
+            sku = str(entry.get("sku") or "")
+            if sku in self.rejected_price_quantity_skus:
+                responses.append({"statusCode": 400, "sku": sku, "errors": [ITEM_ERROR]})
+            else:
+                responses.append({"statusCode": 200, "sku": sku})
+        return httpx.Response(200, json={"responses": responses})
+
+    def _withdraw(self, path: str) -> httpx.Response:
+        """``POST /offer/{offerId}/withdraw`` — ends the offer and answers its ``listingId``."""
+        if self.withdraw_failure_status is not None:
+            return httpx.Response(
+                self.withdraw_failure_status,
+                json={"errors": [{"errorId": 25709, "message": "Cannot withdraw offer."}]},
+            )
+        offer_id = path.split("/")[-2]
+        self.withdrawn_offers.append(offer_id)
+        return httpx.Response(200, json={"listingId": f"LISTING-{offer_id}"})
+
+    def _orders(self, request: httpx.Request) -> httpx.Response:
+        """``GET /sell/fulfillment/v1/order`` — the sales window (403 when scope is missing)."""
+        if self.orders_failure_status is not None:
+            return httpx.Response(
+                self.orders_failure_status,
+                json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
+            )
+        return self._page(self.orders, request, "orders")
+
 
     def _offer_failure(self, body: dict[str, Any]) -> httpx.Response:
         """A rejected batch: HTTP 4xx **with** eBay's per-item ``responses[]`` envelope."""
@@ -405,6 +551,9 @@ def make_settings(**overrides: Any) -> Settings:
         "ebay_payment_policy_id": "ENV-PAYMENT",
         "ebay_return_policy_id": "ENV-RETURN",
         "ebay_bulk_chunk_size": 25,
+        "ebay_sync_page_size": 100,
+        "ebay_sync_max_pages": 20,
+        "ebay_sales_lookback_days": 60,
         "ebay_max_retries": 1,
         "ebay_retry_backoff_seconds": 0.0,
         "ebay_max_images_per_listing": 12,
@@ -422,19 +571,24 @@ def make_storage() -> LocalFakeStorage:
 __all__ = [
     "ACCESS_TOKEN",
     "ASPECTS_PATH",
+    "BULK_PRICE_QUANTITY_PATH",
     "CATEGORY_TREE",
     "COMMERCE_SCOPE",
     "FULFILLMENT_POLICIES",
     "FULFILLMENT_PATH",
     "FakeEbay",
+    "INVENTORY_ITEM_PATH",
     "INVENTORY_PATH",
     "ITEM_ASPECTS",
     "ITEM_ERROR",
     "LOCATION_PATH",
+    "MISSING_SKU_ERROR",
     "OFFER_CURRENCY_ERROR",
     "OFFER_EXISTS_ERROR",
+    "OFFER_NOT_FOUND_ERROR",
     "OFFER_PATH",
     "OFFERS_PATH",
+    "ORDERS_PATH",
     "PAYMENT_POLICIES",
     "PAYMENT_PATH",
     "PUBLISH_PATH",
@@ -443,7 +597,9 @@ __all__ = [
     "TOKEN_PATH",
     "TREE_ID_PATH",
     "TREE_PATH",
+    "WITHDRAW_SUFFIX",
     "make_client",
     "make_settings",
     "make_storage",
 ]
+

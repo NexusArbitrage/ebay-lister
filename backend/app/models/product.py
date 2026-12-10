@@ -116,7 +116,10 @@ class Product(Base):
             "price_cents IS NULL OR price_cents >= 0",
             name="ck_products_price_cents_non_negative",
         ),
-        sa.CheckConstraint("quantity >= 1", name="ck_products_quantity_positive"),
+        #: Sold-out is a storable state (0), not an invalid one: eBay reports a depleted
+        #: inventory item and the inventory tab must be able to record it. "Never publish a
+        #: zero-quantity listing" is a mapper rule (``max(1, …)``), not a storage rule.
+        sa.CheckConstraint("quantity >= 0", name="ck_products_quantity_non_negative"),
         sa.Index("ix_products_status", "status"),
         sa.Index("ix_products_storage_bin", "storage_bin"),
         sa.Index("ix_products_ebay_offer_id", "ebay_offer_id"),

@@ -32,8 +32,9 @@ Deliberate details:
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
@@ -463,6 +464,27 @@ def money_value(price_cents: int | None) -> str:
     return f"{cents // 100}.{cents % 100:02d}"
 
 
+def money_to_cents(amount: Any, *, currency: str = "") -> int | None:
+    """The inverse of :func:`money_value`: eBay's ``{"value": "12.34"}`` → ``1234``.
+
+    eBay always sends its money as a decimal *string*, so this parses exactly (``Decimal``, not
+    ``float``) and rounds to the nearest cent. Anything unparseable is ``None`` — an offer whose
+    price eBay did not report must not overwrite a stored price with zero. ``currency`` is
+    accepted for symmetry with the payload shape and ignored.
+    """
+    raw = amount.get("value") if isinstance(amount, Mapping) else amount
+    if raw is None:
+        return None
+    text = str(raw).strip().replace(",", "")
+    if not text:
+        return None
+    try:
+        cents = Decimal(text) * 100
+    except InvalidOperation:
+        return None
+    return int(cents.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
 def normalise_aspects(item_specifics: dict[str, Any] | None) -> dict[str, list[str]]:
     """Coerce stored specifics into eBay's ``{name: [values]}`` shape.
 
@@ -499,6 +521,7 @@ __all__ = [
     "cached_policy_ids",
     "image_urls",
     "money_value",
+    "money_to_cents",
     "normalise_aspects",
     "offer_currency",
     "order_photos_for_listing",

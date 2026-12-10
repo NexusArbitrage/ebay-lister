@@ -2,6 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 
 import { Layout } from "./components/Layout";
 import { IngestionPage } from "./pages/IngestionPage";
+import { InventoryPage } from "./pages/InventoryPage";
 import { PublishPage } from "./pages/PublishPage";
 import { ReviewQueuePage } from "./pages/ReviewQueuePage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -17,6 +18,7 @@ export function App() {
           <Route path="labels" element={<SkuLabelsPage />} />
           <Route path="ingest" element={<IngestionPage />} />
           <Route path="publish" element={<PublishPage />} />
+          <Route path="inventory" element={<InventoryPage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/review" replace />} />
         </Route>

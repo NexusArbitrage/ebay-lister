@@ -596,6 +596,38 @@ Failures return `422` with a per-field `details` map the UI renders inline. `sto
 | GET | `/api/v1/ebay/categories?q=` | cached category search for the UI picker | 0 |
 | GET | `/api/v1/ebay/categories/{category_id}/aspects` | cached aspects + allowed values | 0 (auto-syncs once if missing) |
 
+### 4.7b Inventory management (`/inventory`)
+The read side is local; the write side is priced per action.
+
+| Method | Path | Purpose | Ext. calls |
+|---|---|---|---|
+| GET | `/api/v1/inventory` | `?q=&state=&sort=&page=&page_size=` → rows + KPI counts (`LIVE`, `OUT_OF_STOCK`, `ENDED`, `SOLD`, `NOT_LISTED`) | 0 |
+| GET | `/api/v1/inventory/{product_id}` | one row + its listing photos (drawer) | 0 |
+| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → `createOrReplaceInventoryItem` + `updateOffer` (`listingDescription` included) | 1 or 2 |
+| POST | `/api/v1/inventory/{product_id}/end` | `withdraw` the offer → product `ENDED` (+ audit row) | 1 |
+| POST | `/api/v1/inventory/sync` | reconcile every listing: item pages + **one offer lookup per SKU** + order pages | `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` (leading `1` = token exchange; capped by `EBAY_SYNC_MAX_PAGES`) |
+| POST | `/api/v1/inventory/{product_id}/sync` | reconcile one listing: item + offer lookup + orders page | 3 |
+
+**State rules (derived, never stored)**
+1. `LIVE` — offer `PUBLISHED` with quantity ≥ 1.
+2. `OUT_OF_STOCK` — offer `PUBLISHED` with quantity 0 (eBay keeps a sold-out offer live).
+3. `SOLD` — the offer sold out (`units_sold > 0` at quantity 0) or eBay reports `SOLD`; the product moves to `SOLD` with `actor=EBAY`.
+4. `ENDED` — the offer was withdrawn (locally via `/end`, or detected by sync).
+5. `NOT_LISTED` — no offer yet (draft/approved stock).
+
+**Sync properties**
+- `GET /sell/inventory/v1/inventory_item` and `GET /sell/fulfillment/v1/order` are paged (`EBAY_SYNC_PAGE_SIZE`) and hard-capped (`EBAY_SYNC_MAX_PAGES`).
+- The **offer collection cannot be paged**: eBay requires `sku` and answers `25707` ("missing or invalid sku") without one, so offers are read with one metered lookup per SKU, deduplicated across eBay's inventory items and our rows (`sku_code.strip()`). A run therefore costs `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` calls (the leading `1` is the OAuth token exchange, which the meter books separately).
+- A `404` on a SKU's offers means the inventory item has no offer yet — a state (`NOT_LISTED`), never a failure.
+- One refused SKU (a malformed local SKU → `25707`) is recorded in `errors` and on that row's `last_sync_error`; the rest of the catalogue still syncs.
+- `quantity_sold` comes from `GET /sell/fulfillment/v1/order` filtered to `EBAY_SALES_LOOKBACK_DAYS`; refunded orders do not count.
+- A `403` on the orders feed (a refresh token minted before `sell.fulfillment`) degrades the run: quantity/status still sync and the response carries `orders_error`.
+- An omitted eBay quantity means "unknown", never `0` — a partial response can never mark the catalogue sold out.
+- Status transitions coming from eBay are appended to `product_status_history` with `actor=EBAY`.
+
+**Migration 0005** relaxes `products.quantity` to `>= 0` (sold-out is storable; "never publish a 0" stays a mapper rule) and adds `product_listings.last_synced_at` / `last_sync_error` + an `offer_status` index.
+
+
 ### 4.8 Settings & Phase 2 stubs
 | Method | Path | Purpose |
 |---|---|---|
@@ -612,6 +644,7 @@ Failures return `422` with a per-field `details` map the UI renders inline. `sto
 | `/labels` | Create SKU batch, preview codes, download label PDF |
 | `/ingest` | Watcher status, manual scan, run history, orphan tray + assign |
 | `/publish` | Estimate calls, dry-run, live run progress, per-item eBay errors, published table |
+| `/inventory` | Live listings: KPI states, search/filter, inline price + quantity edits (1 call), drawer editing every listing field (2 calls), end listing, sync from eBay |
 | `/settings` | API/R2/auth status, cache refresh buttons, defaults, `listing.seo_rules` editor, active prompt |
 
 ---

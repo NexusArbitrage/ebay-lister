@@ -825,3 +825,150 @@ export interface SeoRulesResponse {
 export interface SeoRulesUpdate {
   rules: Record<string, unknown>;
 }
+
+/* ------------------------------------------------------------------------- *
+ * Inventory — live listing management (mirrors app/schemas/inventory.py)
+ * ------------------------------------------------------------------------- */
+
+/** Listing state, **derived** from the offer: `PUBLISHED` + 0 units is `OUT_OF_STOCK`. */
+export const INVENTORY_STATES = [
+  "LIVE",
+  "OUT_OF_STOCK",
+  "ENDED",
+  "SOLD",
+  "NOT_LISTED",
+] as const;
+
+export type InventoryState = (typeof INVENTORY_STATES)[number];
+
+/** eBay offer lifecycle (mirrors `app.db.enums.OfferStatus`). */
+export const OFFER_STATUSES = [
+  "CREATED",
+  "PUBLISHED",
+  "ENDED",
+  "SOLD",
+  "SUSPENDED",
+  "ERROR",
+] as const;
+
+export type OfferStatus = (typeof OFFER_STATUSES)[number];
+
+/** The `sort` values `GET /inventory` accepts (mirrors `inventory_service.SORT_KEYS`). */
+export type InventorySort =
+  | "updated"
+  | "newest"
+  | "oldest"
+  | "title"
+  | "price"
+  | "quantity"
+  | "sku";
+
+
+/** KPI bar numbers: the whole catalogue, not the current page or filter. */
+export interface InventoryCounts {
+  total: number;
+  live: number;
+  out_of_stock: number;
+  ended: number;
+  sold: number;
+  not_listed: number;
+}
+
+/** One row of `GET /api/v1/inventory`. */
+export interface InventoryItem {
+  product_id: number;
+  sku_code: string;
+  status: ProductStatus;
+  state: InventoryState;
+
+  title: string | null;
+  description: string | null;
+  brand: string | null;
+  product_code: string | null;
+  category_id: string | null;
+  category_name: string | null;
+  category_path: string | null;
+  item_specifics: Record<string, unknown>;
+  condition_code: string | null;
+  condition_description: string | null;
+
+  price_cents: number | null;
+  currency: string;
+  quantity: number;
+  quantity_sold: number;
+
+  storage_bin: string | null;
+  ebay_offer_id: string | null;
+  ebay_listing_id: string | null;
+  ebay_marketplace_id: string | null;
+  offer_status: OfferStatus | null;
+
+  listed_at: string | null;
+  sold_at: string | null;
+  ended_at: string | null;
+  last_synced_at: string | null;
+  last_sync_error: string | null;
+  updated_at: string;
+
+  photo_count: number;
+  primary_photo_id: number | null;
+}
+
+/** The drawer's payload: the row plus its listing photos. */
+export interface InventoryDetail extends InventoryItem {
+  photos: Photo[];
+}
+
+export interface InventoryPage extends Paginated<InventoryItem> {
+  counts: InventoryCounts;
+}
+
+/** The fields `PATCH /inventory/{id}` accepts — price/quantity is 1 eBay call, copy is 2. */
+export interface InventoryUpdatePayload {
+  title?: string | null;
+  description?: string | null;
+  brand?: string | null;
+  product_code?: string | null;
+  category_id?: string | null;
+  category_name?: string | null;
+  category_path?: string | null;
+  item_specifics?: Record<string, string> | null;
+  condition_code?: string | null;
+  condition_description?: string | null;
+  price_cents?: number | null;
+  quantity?: number | null;
+  storage_bin?: string | null;
+}
+
+export interface InventoryEditResponse {
+  item: InventoryDetail;
+  ebay_calls: number;
+  price_quantity_updated: boolean;
+  details_updated: boolean;
+  offer_id: string | null;
+  warnings: string[];
+}
+
+export interface InventoryEndResponse {
+  item: InventoryDetail;
+  ebay_calls: number;
+  listing_id: string | null;
+}
+
+/** Result of either sync route: what was read, what changed and what it cost. */
+export interface InventorySyncResponse {
+  marketplace_id: string;
+  inventory_items: number;
+  offers_seen: number;
+  orders_seen: number;
+  products_scanned: number;
+  products_updated: number;
+  listings_updated: number;
+  sold_skus: number;
+  ebay_calls: number;
+  started_at: string;
+  finished_at: string;
+  orders_error: string | null;
+  errors: string[];
+}
+

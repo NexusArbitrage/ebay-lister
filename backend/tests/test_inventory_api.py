@@ -1,0 +1,587 @@
+"""HTTP contract for ``/api/v1/inventory``.
+
+The app is the real one; only the two boundaries are swapped (``ebay_client_dependency`` →
+``MockTransport``, ``object_storage_dependency`` → ``LocalFakeStorage``) plus
+``settings_dependency`` so the edits see eBay credentials and policy ids. Everything else —
+the state derivation, the call-splitting, SQLite writes — is production code.
+
+Every test that asserts a call count reads it from the fake's recorded requests, so "1 call for
+a price edit" is *proven* rather than taken from the response body.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+import pytest
+from app.api.deps import (
+    ebay_client_dependency,
+    object_storage_dependency,
+    settings_dependency,
+)
+
+from ebay_factory import (
+    BULK_PRICE_QUANTITY_PATH,
+    ORDERS_PATH,
+    FakeEbay,
+    make_client,
+    make_settings,
+    make_storage,
+)
+from product_factory import make_product
+from publish_factory import ApprovedProduct, make_approved_products
+
+INVENTORY = "/api/v1/inventory"
+PRODUCTS = "/api/v1/products"
+
+
+@pytest.fixture
+def ebay(client) -> Iterator[tuple[FakeEbay, object]]:
+    """Wire the app to the fakes and put the overrides back afterwards."""
+    settings = make_settings()
+    fake = FakeEbay()
+    storage = make_storage()
+    ebay_client = make_client(fake, settings)
+
+    overrides = client.app.dependency_overrides
+    overrides[settings_dependency] = lambda: settings
+    overrides[ebay_client_dependency] = lambda: ebay_client
+    overrides[object_storage_dependency] = lambda: storage
+    try:
+        yield fake, storage
+    finally:
+        overrides.pop(settings_dependency, None)
+        overrides.pop(ebay_client_dependency, None)
+        overrides.pop(object_storage_dependency, None)
+
+
+def _published(client, inbox, count: int = 1) -> list[ApprovedProduct]:
+    """Approve and really publish ``count`` products (so each one has a live offer)."""
+    approved = make_approved_products(client, inbox, count)
+    run = client.post("/api/v1/publish/run", json={"all_approved": True, "wait": True})
+    assert run.status_code == 202, run.text
+    assert run.json()["counts"]["succeeded"] == count, run.text
+    return approved
+
+
+def _item(client, product_id: int) -> dict:
+    response = client.get(f"{INVENTORY}/{product_id}")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _ebay_state(fake: FakeEbay, sku: str, *, quantity: int, price: str = "24.50") -> None:
+    """Make the fake report one live listing, as a real sync would find it."""
+    fake.inventory_items = [
+        {
+            "sku": sku,
+            "product": {"title": "Vintage tee"},
+            "condition": "USED_GOOD",
+            "availability": {"shipToLocationAvailability": {"quantity": quantity}},
+        }
+    ]
+    fake.all_offers = [
+        {
+            "offerId": f"OFFER-{sku}",
+            "sku": sku,
+            "status": "PUBLISHED",
+            "marketplaceId": "EBAY_US",
+            "pricingSummary": {"price": {"value": price, "currency": "USD"}},
+            "listing": {"listingId": f"LISTING-OFFER-{sku}"},
+        }
+    ]
+
+
+# --------------------------------------------------------------------------- #
+# Reads
+# --------------------------------------------------------------------------- #
+def test_list_returns_the_row_states_and_kpis(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    published = _published(client, inbox, 1)
+    before = len(fake.requests)
+
+    response = client.get(INVENTORY)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total"] == 1
+    assert body["page"] == 1
+    item = body["items"][0]
+    assert item["product_id"] == published[0].product_id
+    assert item["sku_code"] == published[0].sku_code
+    assert item["state"] == "LIVE"
+    assert item["offer_status"] == "PUBLISHED"
+    assert item["ebay_offer_id"] == f"OFFER-{published[0].sku_code}"
+    assert item["ebay_listing_id"] == f"LISTING-OFFER-{published[0].sku_code}"
+    assert item["quantity"] == 1
+    assert item["price_cents"] == 2_450
+    assert body["counts"] == {
+        "total": 1,
+        "live": 1,
+        "out_of_stock": 0,
+        "ended": 0,
+        "sold": 0,
+        "not_listed": 0,
+    }
+    # Reads are entirely local: not one extra eBay request.
+    assert len(fake.requests) == before
+
+
+def test_list_filters_by_derived_state_and_search(client, inbox, ebay) -> None:
+    published = _published(client, inbox, 1)
+    draft = make_product(client, inbox, title="Plain white tee")
+
+    not_listed = client.get(INVENTORY, params={"state": "NOT_LISTED"}).json()
+    assert [row["product_id"] for row in not_listed["items"]] == [draft.product_id]
+    assert not_listed["total"] == 1
+
+    live = client.get(INVENTORY, params={"state": "LIVE"}).json()
+    assert [row["product_id"] for row in live["items"]] == [published[0].product_id]
+
+    searched = client.get(INVENTORY, params={"q": published[0].sku_code}).json()
+    assert searched["total"] == 1
+    assert searched["items"][0]["product_id"] == published[0].product_id
+    # The KPI bar always describes the whole catalogue, never the filtered slice.
+    assert live["counts"]["total"] == 2
+
+
+def test_detail_returns_the_row_with_its_photos(client, inbox, ebay) -> None:
+    published = _published(client, inbox, 1)
+
+    item = _item(client, published[0].product_id)
+
+    assert item["state"] == "LIVE"
+    assert item["item_specifics"]["Size"] == "M"
+    assert item["condition_code"] == "USED_GOOD"
+    assert len(item["photos"]) == 1
+    assert item["primary_photo_id"] == item["photos"][0]["id"]
+    assert item["last_synced_at"] is None
+    assert item["last_sync_error"] is None
+
+
+# --------------------------------------------------------------------------- #
+# Inline price / quantity edits (1 eBay call)
+# --------------------------------------------------------------------------- #
+def test_patch_price_and_quantity_spends_one_call(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+
+    response = client.patch(
+        f"{INVENTORY}/{product_id}", json={"price_cents": 1_999, "quantity": 3}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ebay_calls"] == 1
+    assert body["price_quantity_updated"] is True
+    assert body["details_updated"] is False
+    assert body["warnings"] == []
+    assert body["item"]["price_cents"] == 1_999
+    assert body["item"]["quantity"] == 3
+    assert body["item"]["state"] == "LIVE"
+
+    assert fake.count(BULK_PRICE_QUANTITY_PATH) == 1
+    sent = fake.price_quantity_requests[0]["requests"]
+    assert sent == [
+        {
+            "sku": sku,
+            "offers": [
+                {
+                    "offerId": f"OFFER-{sku}",
+                    "price": {"value": "19.99", "currency": "USD"},
+                    "availableQuantity": 3,
+                }
+            ],
+        }
+    ]
+    # No inventory-item write and no offer replace: one call really is enough.
+    assert fake.written_inventory_items == []
+    assert fake.updated_offers == []
+
+
+def test_patch_quantity_zero_marks_the_listing_out_of_stock(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+
+    response = client.patch(f"{INVENTORY}/{product_id}", json={"quantity": 0})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["item"]["quantity"] == 0
+    assert body["item"]["state"] == "OUT_OF_STOCK"
+    assert fake.price_quantity_requests[0]["requests"][0]["offers"][0]["availableQuantity"] == 0
+    # The KPI bar counts it as a live-but-dead listing, not as ended stock.
+    kpis = client.get(INVENTORY).json()["counts"]
+    assert kpis["out_of_stock"] == 1
+    assert kpis["live"] == 0
+
+
+def test_patch_is_rejected_by_ebay_without_touching_the_row(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    fake.rejected_price_quantity_skus = {sku}
+
+    response = client.patch(f"{INVENTORY}/{product_id}", json={"quantity": 9})
+
+    assert response.status_code == 502, response.text
+    error = response.json()["error"]
+    assert error["code"] == "EBAY_PRICE_QUANTITY_REJECTED"
+    assert error["details"]["errors"][0]["errorId"] == 25002
+    assert _item(client, product_id)["quantity"] != 9
+
+
+# --------------------------------------------------------------------------- #
+# Full listing details (2 eBay calls: inventory item + offer)
+# --------------------------------------------------------------------------- #
+def test_patch_content_rewrites_the_inventory_item_and_the_offer(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    new_title = "Vintage 1994 Band Tee — single stitch"
+    new_description = "Soft faded black tee. Measures 21in pit to pit.\n\nShips next day."
+
+    response = client.patch(
+        f"{INVENTORY}/{product_id}",
+        json={
+            "title": new_title,
+            "description": new_description,
+            "condition_code": "USED_VERY_GOOD",
+            "brand": "Screen Stars",
+            "product_code": "774920",
+            "category_id": "15687",
+            "category_path": "Clothing > Men's T-Shirts",
+            "item_specifics": {"Type": "T-Shirt", "Size": "L"},
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ebay_calls"] == 2
+    assert body["details_updated"] is True
+    assert body["price_quantity_updated"] is False
+    assert body["item"]["title"] == new_title
+    assert body["item"]["brand"] == "Screen Stars"
+    assert body["item"]["item_specifics"] == {"Type": "T-Shirt", "Size": "L"}
+
+    # 1. The inventory item carries the copy, condition and aspects.
+    assert len(fake.written_inventory_items) == 1
+    item_body = fake.written_inventory_items[0]
+    assert item_body["sku"] == sku
+    assert item_body["product"]["title"] == new_title
+    assert item_body["product"]["description"] == new_description
+    assert item_body["product"]["aspects"]["Size"] == ["L"]
+    assert item_body["product"]["aspects"]["MPN"] == ["774920"]
+    assert item_body["condition"] == "USED_VERY_GOOD"
+
+    # 2. The offer is replaced wholesale — including its own listingDescription.
+    assert len(fake.updated_offers) == 1
+    offer_body = fake.updated_offers[0]
+    assert offer_body["offerId"] == f"OFFER-{sku}"
+    assert offer_body["listingDescription"] == new_description
+    assert offer_body["categoryId"] == "15687"
+    assert offer_body["pricingSummary"]["price"] == {"value": "24.50", "currency": "USD"}
+    # Copy alone never needs the bulk price/quantity call.
+    assert fake.price_quantity_requests == []
+
+
+def test_patch_content_and_price_uses_the_two_call_path(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+
+    response = client.patch(
+        f"{INVENTORY}/{product_id}",
+        json={"title": "Re-titled vintage tee", "price_cents": 3_100, "quantity": 2},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ebay_calls"] == 2
+    assert body["details_updated"] is True
+    assert body["price_quantity_updated"] is True
+    assert body["item"]["price_cents"] == 3_100
+    assert body["item"]["quantity"] == 2
+    # The offer replace carries the new price and quantity, so the bulk call is not spent.
+    assert fake.price_quantity_requests == []
+    replaced = fake.updated_offers[0]
+    assert replaced["pricingSummary"]["price"]["value"] == "31.00"
+    assert replaced["availableQuantity"] == 2
+    assert fake.written_inventory_items[0]["availability"]["shipToLocationAvailability"] == {
+        "quantity": 2
+    }
+
+
+def test_patch_on_a_product_that_is_not_on_ebay_stays_local(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    draft = make_product(client, inbox, title="Unlisted tee")
+    before = len(fake.requests)
+
+    response = client.patch(f"{INVENTORY}/{draft.product_id}", json={"title": "Unlisted tee v2"})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ebay_calls"] == 0
+    assert body["item"]["title"] == "Unlisted tee v2"
+    assert body["item"]["state"] == "NOT_LISTED"
+    assert body["warnings"] and "locally only" in body["warnings"][0]
+    assert len(fake.requests) == before
+
+
+# --------------------------------------------------------------------------- #
+# Validation
+# --------------------------------------------------------------------------- #
+def test_patch_rejects_an_empty_body(client, inbox, ebay) -> None:
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+
+    response = client.patch(f"{INVENTORY}/{product_id}", json={})
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "INVENTORY_NO_CHANGES"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"title": "x" * 81},
+        {"price_cents": 0},
+        {"quantity": -1},
+        {"not_a_field": 1},
+    ],
+)
+def test_patch_rejects_invalid_field_values(client, inbox, ebay, payload) -> None:
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+
+    response = client.patch(f"{INVENTORY}/{product_id}", json=payload)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+def test_unknown_product_is_a_404_and_an_unknown_sort_a_422(client, ebay) -> None:
+    assert client.get(f"{INVENTORY}/999999").status_code == 404
+    assert client.patch(f"{INVENTORY}/999999", json={"quantity": 1}).status_code == 404
+
+    response = client.get(INVENTORY, params={"sort": "sideways"})
+
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "INVALID_SORT"
+
+
+# --------------------------------------------------------------------------- #
+# Ending a listing
+# --------------------------------------------------------------------------- #
+def test_end_listing_withdraws_once_and_audits_the_status(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+
+    response = client.post(f"{INVENTORY}/{product_id}/end")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ebay_calls"] == 1
+    assert body["listing_id"] == f"LISTING-OFFER-{sku}"
+    assert body["item"]["state"] == "ENDED"
+    assert body["item"]["offer_status"] == "ENDED"
+    assert body["item"]["ended_at"] is not None
+    assert fake.withdrawn_offers == [f"OFFER-{sku}"]
+
+    product = client.get(f"{PRODUCTS}/{product_id}").json()
+    assert product["status"] == "ENDED"
+    history = client.get(f"{PRODUCTS}/{product_id}/history").json()
+    assert history[-1]["to_status"] == "ENDED"
+    assert history[-1]["actor"] == "USER"
+
+
+def test_end_listing_conflicts_when_there_is_nothing_to_end(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    draft = make_product(client, inbox, title="Never listed")
+
+    no_offer = client.post(f"{INVENTORY}/{draft.product_id}/end")
+    assert no_offer.status_code == 409
+    assert no_offer.json()["error"]["code"] == "NO_EBAY_OFFER"
+    assert fake.withdrawn_offers == []
+
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    assert client.post(f"{INVENTORY}/{product_id}/end").status_code == 200
+
+    twice = client.post(f"{INVENTORY}/{product_id}/end")
+    assert twice.status_code == 409
+    assert twice.json()["error"]["code"] == "LISTING_ALREADY_ENDED"
+
+
+# --------------------------------------------------------------------------- #
+# Sync
+# --------------------------------------------------------------------------- #
+def test_sync_pulls_quantity_price_and_units_sold(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    _ebay_state(fake, sku, quantity=4, price="19.99")
+    fake.orders = [
+        {
+            "orderId": "ORDER-1",
+            "orderPaymentStatus": "PAID",
+            "lineItems": [{"sku": sku, "quantity": 2}],
+        }
+    ]
+
+    response = client.post(f"{INVENTORY}/sync")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # 1 inventory-item page + 1 offer lookup for the SKU + 1 orders page.
+    assert body["ebay_calls"] == 3
+    assert [row["sku"] for row in fake.offer_lookups] == [sku]
+    assert body["inventory_items"] == 1
+    assert body["offers_seen"] == 1
+    assert body["orders_seen"] == 1
+    assert body["sold_skus"] == 1
+    assert body["products_updated"] == 1
+    assert body["listings_updated"] == 1
+    assert body["orders_error"] is None
+
+    item = _item(client, product_id)
+    assert item["quantity"] == 4
+    assert item["quantity_sold"] == 2
+    assert item["price_cents"] == 1_999
+    assert item["state"] == "LIVE"
+    assert item["last_synced_at"] is not None
+    assert item["last_sync_error"] is None
+
+
+def test_sync_looks_offers_up_per_sku_never_as_a_feed(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    first, second = _published(client, inbox, 2)
+    for sku in (first.sku_code, second.sku_code):
+        _ebay_state(fake, sku, quantity=2)
+    # ``_ebay_state`` replaces the pool, so give both SKUs their offer row back.
+    fake.all_offers = [
+        {
+            "offerId": f"OFFER-{item.sku_code}",
+            "sku": item.sku_code,
+            "status": "PUBLISHED",
+            "marketplaceId": "EBAY_US",
+            "pricingSummary": {"price": {"value": "24.50", "currency": "USD"}},
+            "listing": {"listingId": f"LISTING-OFFER-{item.sku_code}"},
+        }
+        for item in (first, second)
+    ]
+
+    response = client.post(f"{INVENTORY}/sync")
+
+    assert response.status_code == 200, response.text
+    # Every offer request names a SKU: the unscoped feed answers 25707 on real eBay (and now
+    # in the fake, so this passing at all is the proof).
+    assert [row["sku"] for row in fake.offer_lookups] == sorted(
+        [first.sku_code, second.sku_code]
+    )
+    assert all("marketplace_id" in row for row in fake.offer_lookups)
+    assert response.json()["offers_seen"] == 2
+
+
+def test_sync_isolates_a_rejected_sku_lookup(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    healthy, caught = _published(client, inbox, 2)
+    fake.inventory_items = [
+        {
+            "sku": healthy.sku_code,
+            "availability": {"shipToLocationAvailability": {"quantity": 5}},
+        }
+    ]
+    fake.all_offers = [
+        {
+            "offerId": f"OFFER-{healthy.sku_code}",
+            "sku": healthy.sku_code,
+            "status": "PUBLISHED",
+            "marketplaceId": "EBAY_US",
+            "pricingSummary": {"price": {"value": "24.50", "currency": "USD"}},
+            "listing": {"listingId": f"LISTING-OFFER-{healthy.sku_code}"},
+        }
+    ]
+    # One malformed SKU must not cost the whole run its sync.
+    fake.rejected_offer_lookup_skus = {caught.sku_code}
+
+    response = client.post(f"{INVENTORY}/sync")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["products_scanned"] == 2
+    assert body["products_updated"] == 1
+    assert len(body["errors"]) == 1
+    assert body["errors"][0].startswith(
+        f"{caught.sku_code}: eBay refused the offer lookup (25707"
+    )
+
+    healthy_item = _item(client, healthy.product_id)
+    caught_item = _item(client, caught.product_id)
+    assert healthy_item["quantity"] == 5
+    assert healthy_item["last_sync_error"] is None
+    assert caught_item["last_sync_error"].startswith("eBay refused the offer lookup")
+
+
+def test_sync_survives_a_forbidden_order_feed(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    _ebay_state(fake, sku, quantity=2)
+    fake.orders_failure_status = 403
+
+    response = client.post(f"{INVENTORY}/sync")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["orders_error"].startswith("eBay refused the orders feed")
+    assert body["orders_seen"] == 0
+    # Quantity and status still landed.
+    assert body["products_updated"] == 1
+    item = _item(client, product_id)
+    assert item["quantity"] == 2
+    assert item["quantity_sold"] == 0
+
+
+def test_sync_one_costs_three_calls_and_reports_missing_records(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+
+    response = client.post(f"{INVENTORY}/{product_id}/sync")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ebay_calls"] == 3
+    assert body["products_scanned"] == 1
+    # eBay returned neither an item nor an offer, so the row says so instead of guessing.
+    assert body["errors"] and sku in body["errors"][0]
+    assert _item(client, product_id)["last_sync_error"]
+    assert fake.count(ORDERS_PATH) == 1
+
+
+def test_sync_marks_an_ended_offer_as_ended(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    _ebay_state(fake, sku, quantity=0)
+    fake.all_offers[0]["status"] = "ENDED"
+
+    response = client.post(f"{INVENTORY}/sync")
+
+    assert response.status_code == 200, response.text
+    item = _item(client, product_id)
+    assert item["state"] == "ENDED"
+    assert item["offer_status"] == "ENDED"
+    product = client.get(f"{PRODUCTS}/{product_id}").json()
+    assert product["status"] == "ENDED"
+    history = client.get(f"{PRODUCTS}/{product_id}/history").json()
+    assert history[-1]["actor"] == "EBAY"
+
+
+
+
+
