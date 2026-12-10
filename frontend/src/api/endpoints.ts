@@ -475,12 +475,22 @@ export const ebayApi = {
       { signal, timeoutMs: 8_000 },
     ),
 
-  aspects: (categoryId: string, refresh = false): Promise<EbayAspectListResponse> =>
+  /**
+   * The item specifics eBay publishes for one leaf category (cached server-side).
+   *
+   * `refresh` re-fetches from eBay instead of answering from the cache — the escape hatch for a
+   * `SELECTION_ONLY` list that went stale. The review and inventory editors call this as soon as
+   * a leaf category is picked, and the backend then validates aspects locally at publish time.
+   */
+  aspects: (
+    categoryId: string,
+    { refresh = false, signal }: { refresh?: boolean; signal?: AbortSignal } = {},
+  ): Promise<EbayAspectListResponse> =>
     request<EbayAspectListResponse>(
       `/ebay/categories/${encodeURIComponent(categoryId)}/aspects${
         refresh ? "?refresh=true" : ""
       }`,
-      { timeoutMs: 60_000 },
+      { signal, timeoutMs: 60_000 },
     ),
 
   /**

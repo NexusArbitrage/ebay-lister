@@ -13,13 +13,15 @@ from pathlib import Path
 import pytest
 from app.db.base import session_scope
 from app.db.enums import (
+    AspectCardinality,
+    AspectMode,
     OfferStatus,
     ProductStatus,
     PublishItemStatus,
     PublishRunStatus,
     PublishStage,
 )
-from app.models.ebay import ProductListing
+from app.models.ebay import EbayCategoryAspect, ProductListing
 from app.models.photo import Photo
 from app.models.product import Product, ProductStatusHistory
 from app.services.ebay import mapper, publisher
@@ -179,6 +181,50 @@ def test_live_run_publishes_every_product_and_uploads_each_photo_once(
     assert fake.count(OFFER_PATH) == 1
     assert fake.count(PUBLISH_PATH) == 1
     assert fake.count(TOKEN_PATH) == 1
+
+
+def test_publish_sends_ebays_spelling_for_a_selection_only_aspect(
+    client, inbox, runtime
+) -> None:
+    """The category's cache is what turns a model's ``nike`` into eBay's ``Nike``."""
+    settings, fake, ebay_client, storage = runtime
+    approved = _products(1, client, inbox)
+
+    with session_scope() as db:
+        product = db.get(Product, approved[0].product_id)
+        assert product is not None
+        product.brand = None
+        product.item_specifics = {**product.item_specifics, "brand": "nike"}
+        db.add(
+            EbayCategoryAspect(
+                category_tree_id="0",
+                category_id="15687",
+                aspect_name="Brand",
+                is_required=True,
+                aspect_mode=AspectMode.SELECTION_ONLY,
+                cardinality=AspectCardinality.SINGLE,
+                allowed_values=["Nike", "Adidas"],
+            )
+        )
+        db.flush()
+
+        run = publisher.run_publish(
+            db,
+            product_ids=[product.id],
+            settings=settings,
+            storage=storage,
+            client=ebay_client,
+        )
+        assert run.status is PublishRunStatus.COMPLETED
+        assert [item.status for item in publisher.list_items(db, run.id)] == [
+            PublishItemStatus.SUCCESS
+        ]
+
+    body = fake.bodies_for(INVENTORY_PATH)[0]["requests"][0]
+    aspects = body["product"]["aspects"]
+    assert aspects["brand"] == ["Nike"]
+    # The reviewer's own key is canonicalised; no duplicate ``Brand`` aspect is invented.
+    assert "Brand" not in aspects
 
 
 def test_live_run_sends_r2_urls_policies_and_a_fixed_price(client, inbox, runtime) -> None:

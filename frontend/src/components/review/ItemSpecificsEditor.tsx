@@ -8,13 +8,21 @@
  * and only pushes the *non-blank* pairs up, so an empty row never reaches the API. A change
  * coming from outside — an AI regeneration, or switching products — replaces the rows; one
  * coming from this editor does not, because that would reset the caret on every keystroke.
+ *
+ * `aspects` carries the picked category's rules: a required aspect gets a badge, and a
+ * `SELECTION_ONLY` aspect becomes a dropdown of eBay's own values — that list is the difference
+ * between an approvable listing and a 422, so it must not be typed freehand.
  */
 
 import { useEffect, useRef, useState } from "react";
 
+import { aspectForName, aspectValuesWithSelection, type AspectOption } from "./reviewOptions";
+
 interface ItemSpecificsEditorProps {
   value: Record<string, string>;
   onChange: (next: Record<string, string>) => void;
+  /** The picked category's aspect rules; empty until a category's aspects are cached. */
+  aspects?: AspectOption[];
   disabled?: boolean;
   error?: string;
 }
@@ -47,6 +55,7 @@ function toRecord(rows: Row[]): Record<string, string> {
 export function ItemSpecificsEditor({
   value,
   onChange,
+  aspects = [],
   disabled = false,
   error,
 }: ItemSpecificsEditorProps) {
@@ -86,53 +95,93 @@ export function ItemSpecificsEditor({
                 </td>
               </tr>
             ) : null}
-            {rows.map((row) => (
-              <tr key={row.id}>
-                <td className="px-2 py-1">
-                  <input
-                    aria-label="Aspect name"
-                    value={row.key}
-                    disabled={disabled}
-                    placeholder="Size"
-                    onChange={(event) =>
-                      push(
-                        rows.map((item) =>
-                          item.id === row.id ? { ...item, key: event.target.value } : item,
-                        ),
-                      )
-                    }
-                    className="w-full rounded-md border border-transparent bg-transparent px-2 py-1 text-sm text-slate-800 outline-none focus:border-slate-300 focus:bg-white"
-                  />
-                </td>
-                <td className="px-2 py-1">
-                  <input
-                    aria-label="Aspect value"
-                    value={row.value}
-                    disabled={disabled}
-                    placeholder="Large"
-                    onChange={(event) =>
-                      push(
-                        rows.map((item) =>
-                          item.id === row.id ? { ...item, value: event.target.value } : item,
-                        ),
-                      )
-                    }
-                    className="w-full rounded-md border border-transparent bg-transparent px-2 py-1 text-sm text-slate-800 outline-none focus:border-slate-300 focus:bg-white"
-                  />
-                </td>
-                <td className="px-1 py-1 text-center">
-                  <button
-                    type="button"
-                    aria-label={`Remove ${row.key || "aspect"}`}
-                    disabled={disabled}
-                    onClick={() => push(rows.filter((item) => item.id !== row.id))}
-                    className="rounded-md px-2 py-1 text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
-                  >
-                    ×
-                  </button>
-                </td>
-              </tr>
-            ))}
+            {rows.map((row) => {
+              const aspect = aspectForName(aspects, row.key);
+              const options =
+                aspect && aspect.selectionOnly && aspect.allowedValues.length > 0
+                  ? aspectValuesWithSelection(aspect, row.value)
+                  : null;
+              return (
+                <tr key={row.id}>
+                  <td className="px-2 py-1">
+                    <div className="flex items-center gap-1">
+                      <input
+                        aria-label="Aspect name"
+                        value={row.key}
+                        disabled={disabled}
+                        placeholder="Size"
+                        onChange={(event) =>
+                          push(
+                            rows.map((item) =>
+                              item.id === row.id ? { ...item, key: event.target.value } : item,
+                            ),
+                          )
+                        }
+                        className="w-full rounded-md border border-transparent bg-transparent px-2 py-1 text-sm text-slate-800 outline-none focus:border-slate-300 focus:bg-white"
+                      />
+                      {aspect?.isRequired ? (
+                        <span
+                          title="eBay requires this aspect for the selected category"
+                          className="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-700"
+                        >
+                          req
+                        </span>
+                      ) : null}
+                    </div>
+                  </td>
+                  <td className="px-2 py-1">
+                    {options ? (
+                      <select
+                        aria-label="Aspect value"
+                        value={row.value}
+                        disabled={disabled}
+                        onChange={(event) =>
+                          push(
+                            rows.map((item) =>
+                              item.id === row.id ? { ...item, value: event.target.value } : item,
+                            ),
+                          )
+                        }
+                        className="w-full rounded-md border border-transparent bg-transparent px-2 py-1 text-sm text-slate-800 outline-none focus:border-slate-300 focus:bg-white"
+                      >
+                        <option value="">Choose…</option>
+                        {options.map((option) => (
+                          <option key={option} value={option}>
+                            {option}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        aria-label="Aspect value"
+                        value={row.value}
+                        disabled={disabled}
+                        placeholder="Large"
+                        onChange={(event) =>
+                          push(
+                            rows.map((item) =>
+                              item.id === row.id ? { ...item, value: event.target.value } : item,
+                            ),
+                          )
+                        }
+                        className="w-full rounded-md border border-transparent bg-transparent px-2 py-1 text-sm text-slate-800 outline-none focus:border-slate-300 focus:bg-white"
+                      />
+                    )}
+                  </td>
+                  <td className="px-1 py-1 text-center">
+                    <button
+                      type="button"
+                      aria-label={`Remove ${row.key || "aspect"}`}
+                      disabled={disabled}
+                      onClick={() => push(rows.filter((item) => item.id !== row.id))}
+                      className="rounded-md px-2 py-1 text-slate-400 transition-colors hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
+                    >
+                      ×
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>

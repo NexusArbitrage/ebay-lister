@@ -19,6 +19,9 @@ from app.api.deps import (
     object_storage_dependency,
     settings_dependency,
 )
+from app.db.enums import AspectCardinality, AspectMode
+from app.models.ebay import EbayCategoryAspect
+from sqlalchemy.orm import Session
 
 from ebay_factory import (
     BULK_PRICE_QUANTITY_PATH,
@@ -328,6 +331,65 @@ def test_patch_on_a_product_that_is_not_on_ebay_stays_local(client, inbox, ebay)
     assert body["item"]["state"] == "NOT_LISTED"
     assert body["warnings"] and "locally only" in body["warnings"][0]
     assert len(fake.requests) == before
+
+
+# --------------------------------------------------------------------------- #
+# Category-required item specifics (the cached aspect rules)
+# --------------------------------------------------------------------------- #
+def _cache_brand_aspect(db: Session) -> None:
+    """One required, selection-only brand rule for the seeded category (0 eBay calls)."""
+    db.add(
+        EbayCategoryAspect(
+            category_tree_id="0",
+            category_id="15687",
+            aspect_name="Brand",
+            is_required=True,
+            aspect_mode=AspectMode.SELECTION_ONLY,
+            cardinality=AspectCardinality.SINGLE,
+            allowed_values=["Nike", "Adidas"],
+        )
+    )
+    db.commit()
+
+
+def test_an_off_list_selection_value_is_refused_before_any_ebay_call(
+    client, inbox, ebay, db_session: Session
+) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    _cache_brand_aspect(db_session)
+
+    response = client.patch(
+        f"{INVENTORY}/{product_id}",
+        json={"item_specifics": {"Type": "T-Shirt", "Size": "L", "Brand": "Puma"}},
+    )
+
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "ASPECTS_INVALID"
+    assert "Puma" in error["details"]["fields"]["item_specifics"]
+    # Nothing was written to eBay and the stored specifics are unchanged.
+    assert fake.written_inventory_items == []
+    assert fake.updated_offers == []
+    assert "Brand" not in (_item(client, product_id)["item_specifics"] or {})
+
+
+def test_a_selection_value_is_sent_with_ebays_own_spelling(
+    client, inbox, ebay, db_session: Session
+) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    _cache_brand_aspect(db_session)
+
+    response = client.patch(
+        f"{INVENTORY}/{product_id}",
+        json={"item_specifics": {"Type": "T-Shirt", "Size": "L", "Brand": "nike"}},
+    )
+
+    assert response.status_code == 200, response.text
+    assert fake.written_inventory_items[0]["product"]["aspects"]["Brand"] == ["Nike"]
 
 
 # --------------------------------------------------------------------------- #

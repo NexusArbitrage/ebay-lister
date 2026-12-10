@@ -13,7 +13,12 @@ import { CategoryPicker } from "./CategoryPicker";
 import { ItemSpecificsEditor } from "./ItemSpecificsEditor";
 import { MoneyInput } from "./MoneyInput";
 import type { ListingForm } from "./listingForm";
-import { TITLE_MAX_CHARS, conditionOptionsWithSelection } from "./reviewOptions";
+import {
+  TITLE_MAX_CHARS,
+  conditionOptionsWithSelection,
+  requiredAspectGaps,
+} from "./reviewOptions";
+import { useCategoryAspects } from "./useCategoryAspects";
 import { useConditionOptions } from "./useConditionOptions";
 
 interface ListingEditorProps {
@@ -78,6 +83,23 @@ export function ListingEditor({
     conditions.options,
     form.conditionCode,
   );
+  // The aspects eBay publishes for the picked category: required ones are badged and
+  // SELECTION_ONLY ones become dropdowns. No cache yet simply means no rules to show — the
+  // backend validates the same list at approve time, so this hint is guidance, not the gate.
+  const aspects = useCategoryAspects(form.categoryId);
+  const aspectGaps = requiredAspectGaps(aspects.options, form.itemSpecifics, {
+    brand: form.brand,
+    productCode: form.productCode,
+  });
+  const aspectsHint = aspects.loading
+    ? "Loading this category's eBay item specifics…"
+    : aspects.message
+      ? aspects.message
+      : aspects.options.length === 0
+        ? "Pick a leaf eBay category to see the item specifics it requires."
+        : aspectGaps.length > 0
+          ? `eBay requires: ${aspectGaps.join(", ")}.`
+          : "Every item specific this category requires is filled in.";
 
   return (
     <div className="flex flex-col gap-4">
@@ -382,9 +404,28 @@ export function ListingEditor({
       </section>
 
       <section className="rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="mb-2 text-sm font-semibold text-slate-900">Item specifics</h3>
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-slate-900">Item specifics</h3>
+          <button
+            type="button"
+            onClick={aspects.refresh}
+            disabled={busy || !aspects.active || aspects.loading}
+            title="Ask eBay for this category's current item specifics (bypasses the cache)"
+            className="rounded-md px-1.5 py-0.5 text-xs font-medium text-brand-700 underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:text-slate-300 disabled:no-underline"
+          >
+            Refresh
+          </button>
+        </div>
+        <p
+          className={`mb-2 text-xs ${
+            aspectGaps.length > 0 ? "text-amber-700" : "text-slate-500"
+          }`}
+        >
+          {aspectsHint}
+        </p>
         <ItemSpecificsEditor
           value={form.itemSpecifics}
+          aspects={aspects.options}
           disabled={busy}
           error={fieldErrors.item_specifics}
           onChange={(next) => onFormChange({ itemSpecifics: next })}

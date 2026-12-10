@@ -36,6 +36,11 @@ SEO_RULES_KEY = "listing.seo_rules"
 #: (it is part of the input hash, so a bump invalidates every cached draft).
 PROMPT_VERSION = "v1"
 
+#: Caps for the rendered aspect block: a large category publishes 60+ aspects, and pasting all
+#: of them (with every allowed value) would cost more prompt tokens than the photos.
+MAX_PROMPT_ASPECTS = 25
+MAX_PROMPT_ASPECT_VALUES = 15
+
 #: ``prompt_templates.name`` of the seeded, active template.
 TEMPLATE_NAME = "ebay_listing"
 
@@ -95,7 +100,7 @@ SKU: {sku_code}
 {product_code_block}{notes_block}{category_block}
 Copy rules for this listing — these override your own preferences:
 {rule_instructions}
-
+{aspect_block}
 How to write it:
 1. Study every photo first: identify the item, its visible features, the material and
    colours, any label, tag, part number or stamp, and any flaw, wear or damage.
@@ -106,8 +111,10 @@ How to write it:
    what makes it useful, what is included, and any flaw you can see. Do not re-state the
    condition label.
 4. item_specifics: 5-15 aspects, each one object with a "name" and a "value" (Brand, Type,
-   Size, Colour, Material, Style, Model, MPN, Features, Theme...). Use "Does not apply" only
-   when an aspect truly cannot be known.
+   Size, Colour, Material, Style, Model, MPN, Features, Theme...). Cover every aspect eBay
+   requires for the category under its exact name, and when an aspect lists the accepted
+   values, use one of them verbatim. Use "Does not apply" only when an aspect truly cannot be
+   known.
 5. suggested_condition_code: one of NEW, NEW_OTHER, NEW_WITH_DEFECTS, USED_EXCELLENT,
    USED_GOOD, USED_ACCEPTABLE, FOR_PARTS.
 6. confidence: 0.0-1.0, honestly reflecting how clearly the photos identify the item.
@@ -341,6 +348,31 @@ def _category_block(context: ListingContext) -> str:
     return f"Categories this seller has used recently: {', '.join(hints)}\n"
 
 
+def _aspects_block(context: ListingContext) -> str:
+    """The picked category's aspect rules as a bullet list (empty when no category is known).
+
+    Only the first :data:`MAX_PROMPT_ASPECTS` aspects and :data:`MAX_PROMPT_ASPECT_VALUES` values
+    are rendered: required aspects come first from the cache, so a huge category costs a bounded
+    number of prompt tokens instead of a second page of vocabulary.
+    """
+    hints = [hint for hint in context.aspect_hints if hint.name][:MAX_PROMPT_ASPECTS]
+    if not hints:
+        return ""
+
+    lines = ["Item specifics for this category (eBay's own list):"]
+    for hint in hints:
+        detail = "required" if hint.is_required else "optional"
+        if hint.selection_only and hint.allowed_values:
+            values = ", ".join(hint.allowed_values[:MAX_PROMPT_ASPECT_VALUES])
+            detail += f"; use one of: {values}"
+        lines.append(f"- {hint.name} ({detail})")
+    lines.append(
+        "Answer every required aspect under its exact name, and use a listed value verbatim "
+        "wherever one is given."
+    )
+    return "\n".join(lines) + "\n"
+
+
 def render_prompt(template: PromptTemplateLike | None, context: ListingContext) -> RenderedPrompt:
     """Render the system prompt, user prompt and schema for one product.
 
@@ -350,6 +382,7 @@ def render_prompt(template: PromptTemplateLike | None, context: ListingContext) 
     """
     rules = normalise_seo_rules(context.seo_rules)
     instructions = render_rule_instructions(rules)
+    aspect_block = _aspects_block(context)
 
     system_prompt = (getattr(template, "system_prompt", None) or SYSTEM_PROMPT).strip()
     user_template = getattr(template, "user_prompt_template", None) or USER_PROMPT_TEMPLATE
@@ -365,9 +398,16 @@ def render_prompt(template: PromptTemplateLike | None, context: ListingContext) 
             "product_code_block": _product_code_block(context, rules),
             "notes_block": _notes_block(context),
             "category_block": _category_block(context),
+            "aspect_block": aspect_block,
             "rule_instructions": instructions,
         },
     ).strip()
+
+    if aspect_block and "{aspect_block}" not in user_template:
+        # A ``prompt_templates`` row seeded before the aspect block existed must still receive the
+        # category's requirements: the row is editable and long-lived, so it is appended rather
+        # than re-seeded. Required aspects would otherwise be lost on every generation.
+        user_prompt = f"{user_prompt}\n\n{aspect_block.strip()}".strip()
 
     schema = prepare_response_schema(
         getattr(template, "response_schema", None) or build_response_schema()
@@ -486,6 +526,8 @@ __all__ = [
     "DEFAULT_SEO_RULES",
     "DEFAULT_TITLE_MAX_CHARS",
     "ITEM_SPECIFICS_SCHEMA",
+    "MAX_PROMPT_ASPECTS",
+    "MAX_PROMPT_ASPECT_VALUES",
     "PROMPT_VERSION",
     "RESPONSE_SCHEMA",
     "RenderedPrompt",

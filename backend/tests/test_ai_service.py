@@ -14,11 +14,12 @@ import pytest
 from app.core.config import get_settings
 from app.core.exceptions import ConflictError, ValidationAppError
 from app.db.base import get_session_factory
-from app.db.enums import AiGenerationStatus, AiTrigger
+from app.db.enums import AiGenerationStatus, AiTrigger, AspectCardinality, AspectMode
 from app.models.ai import AiGeneration
+from app.models.ebay import EbayCategoryAspect
 from app.models.photo import Photo
 from app.services import ai_service, settings_service
-from app.services.vision import DEFAULT_SEO_RULES, SEO_RULES_KEY, VisionResult
+from app.services.vision import DEFAULT_SEO_RULES, SEO_RULES_KEY, AspectHint, VisionResult
 from app.services.vision.fake import FakeVisionProvider
 from sqlalchemy import func, select
 
@@ -267,3 +268,99 @@ def test_input_hash_tracks_every_input() -> None:
     assert digest != ai_service.compute_input_hash(
         **{**base, "seo_rules": {**DEFAULT_SEO_RULES, "banned_words": ["replica"]}}
     )
+
+
+def test_input_hash_covers_the_category_aspect_rules() -> None:
+    base = {
+        "prompt_version": "v1",
+        "seo_rules": DEFAULT_SEO_RULES,
+        "photo_hashes": ["a", "b"],
+        "notes": None,
+        "product_code": None,
+    }
+    brand = AspectHint(
+        name="Brand",
+        is_required=True,
+        selection_only=True,
+        allowed_values=("Nike", "Adidas"),
+    )
+
+    assert ai_service.compute_input_hash(
+        **base, aspect_hints=(brand,)
+    ) != ai_service.compute_input_hash(**base)
+
+
+# --------------------------------------------------------------------------- #
+# Category aspect hints (what the AI is told the category requires)
+# --------------------------------------------------------------------------- #
+def cache_brand_aspect(category_id: str = "15687") -> None:
+    """One required, selection-only brand rule — as ``sync_category_aspects`` stores it."""
+    with session() as db:
+        db.add(
+            EbayCategoryAspect(
+                category_tree_id="0",
+                category_id=category_id,
+                aspect_name="Brand",
+                is_required=True,
+                aspect_mode=AspectMode.SELECTION_ONLY,
+                cardinality=AspectCardinality.SINGLE,
+                allowed_values=["Nike", "Adidas"],
+            )
+        )
+        db.commit()
+
+
+def test_a_cached_category_puts_its_aspects_in_the_prompt(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    with session() as db:
+        product = ai_service.get_product(db, seeded.product_id)
+        product.category_id = "15687"
+        db.commit()
+
+    cache_brand_aspect()
+
+    with session() as db:
+        product = ai_service.get_product(db, seeded.product_id)
+        hints = ai_service.aspect_hints_for(db, product)
+        preview = ai_service.preview_prompt(db, product)
+
+    assert [(hint.name, hint.is_required) for hint in hints] == [("Brand", True)]
+    assert hints[0].allowed_values == ("Nike", "Adidas")
+    assert "Item specifics for this category (eBay's own list):" in preview.rendered.user_prompt
+    assert "- Brand (required; use one of: Nike, Adidas)" in preview.rendered.user_prompt
+
+
+def test_without_a_category_there_are_no_aspect_hints(client, inbox: Path) -> None:
+    """Ingest has no category yet, so the first draft is written blind — by design."""
+    seeded = seed_product(client, inbox)
+
+    with session() as db:
+        product = ai_service.get_product(db, seeded.product_id)
+        assert product.category_id is None
+        assert ai_service.aspect_hints_for(db, product) == ()
+        preview = ai_service.preview_prompt(db, product)
+
+    assert "Item specifics for this category" not in preview.rendered.user_prompt
+
+
+def test_apply_result_canonicalises_a_selection_only_aspect(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    cache_brand_aspect()
+    result = VisionResult.model_validate(
+        {
+            "title": "Nike Running Tee",
+            "description": "A black running tee.",
+            "item_specifics": [
+                {"name": "brand", "value": "nike"},
+                {"name": "Size", "value": "L"},
+            ],
+            "confidence": 0.6,
+        }
+    )
+
+    with session() as db:
+        product = ai_service.get_product(db, seeded.product_id)
+        product.category_id = "15687"
+        ai_service.apply_result(db, product, result)
+
+        assert product.item_specifics == {"brand": "Nike", "Size": "L"}

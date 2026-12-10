@@ -28,6 +28,111 @@ export const CONDITION_OPTIONS: ConditionOption[] = [
 
 export const DEFAULT_CONDITION_CODE = "USED_GOOD";
 
+/** One row of `GET /ebay/categories/{id}/aspects` (the fields the editor needs). */
+export interface EbayAspectRow {
+  aspect_name: string;
+  is_required: boolean;
+  aspect_mode: string | null;
+  allowed_values: string[] | null;
+}
+
+/**
+ * An item-specific rule for the picked category, in the shape the editor renders.
+ *
+ * `selectionOnly` turns the value cell into a dropdown: eBay rejects a `SELECTION_ONLY` value it
+ * does not publish, and the backend refuses the listing, so the reviewer should not be able to
+ * type one in the first place.
+ */
+export interface AspectOption {
+  name: string;
+  isRequired: boolean;
+  selectionOnly: boolean;
+  allowedValues: string[];
+}
+
+/** Aspect names the product's own columns answer (mirrors `mapper.BRAND_ASPECT_NAMES`). */
+export const BRAND_ASPECT_NAMES = ["brand"];
+/** Aspect names the product's own columns answer (mirrors `mapper.MPN_ASPECT_NAMES`). */
+export const MPN_ASPECT_NAMES = ["mpn", "manufacturer part number"];
+
+/** eBay's per-category aspect list → the dropdowns/badges the item-specifics editor uses. */
+export function aspectOptionsFromEbay(rows: EbayAspectRow[]): AspectOption[] {
+  const options: AspectOption[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const name = row.aspect_name.trim();
+    const key = name.toLowerCase();
+    if (!name || seen.has(key)) continue;
+    const allowed = (row.allowed_values ?? [])
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    options.push({
+      name,
+      isRequired: row.is_required,
+      selectionOnly:
+        (row.aspect_mode ?? "").toUpperCase() === "SELECTION_ONLY" && allowed.length > 0,
+      allowedValues: allowed,
+    });
+    seen.add(key);
+  }
+  return options;
+}
+
+/** The rule for one aspect name (case-insensitive, like the backend's lookup). */
+export function aspectForName(
+  options: AspectOption[],
+  name: string,
+): AspectOption | undefined {
+  const wanted = name.trim().toLowerCase();
+  if (!wanted) return undefined;
+  return options.find((option) => option.name.trim().toLowerCase() === wanted);
+}
+
+/**
+ * Keep a value the category's list no longer contains selectable.
+ *
+ * A draft saved before the list was refreshed can hold a value eBay dropped. Dropping it from the
+ * dropdown would hide what the record says (and the backend still reports the mismatch), so it is
+ * appended instead.
+ */
+export function aspectValuesWithSelection(option: AspectOption, selected: string): string[] {
+  const value = selected.trim();
+  if (!value) return option.allowedValues;
+  const known = option.allowedValues.some(
+    (allowed) => allowed.toLowerCase() === value.toLowerCase(),
+  );
+  return known ? option.allowedValues : [...option.allowedValues, value];
+}
+
+/**
+ * Required aspects that still have no answer — the hint shown above the editor.
+ *
+ * Brand/MPN count as answered by the dedicated form fields, exactly like the backend's
+ * `check_item_specifics`: the mapper mirrors those columns into the aspects at publish time, so
+ * demanding them twice would flag a listing that is ready.
+ */
+export function requiredAspectGaps(
+  options: AspectOption[],
+  specifics: Record<string, string>,
+  columns: { brand?: string; productCode?: string } = {},
+): string[] {
+  const answered = new Set(
+    Object.entries(specifics)
+      .filter(([, value]) => value.trim().length > 0)
+      .map(([key]) => key.trim().toLowerCase()),
+  );
+  return options
+    .filter((option) => {
+      if (!option.isRequired) return false;
+      const key = option.name.trim().toLowerCase();
+      if (answered.has(key)) return false;
+      if (BRAND_ASPECT_NAMES.includes(key)) return !(columns.brand ?? "").trim();
+      if (MPN_ASPECT_NAMES.includes(key)) return !(columns.productCode ?? "").trim();
+      return true;
+    })
+    .map((option) => option.name);
+}
+
 /** One row of `GET /ebay/categories/{id}/conditions` (the fields the dropdown needs). */
 export interface EbayConditionRow {
   condition_id: number;

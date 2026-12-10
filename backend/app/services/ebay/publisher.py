@@ -47,7 +47,7 @@ from app.models.photo import Photo
 from app.models.product import Product
 from app.models.publish import PublishItem, PublishRun
 from app.services import approval_service, image_service, listing_service
-from app.services.ebay import chunking, inventory, mapper, offers
+from app.services.ebay import chunking, inventory, mapper, offers, taxonomy
 from app.services.ebay.bulk import BulkItemResult
 from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import EbayError
@@ -453,7 +453,12 @@ def _simulate_dry_run(
         item.stage = PublishStage.INVENTORY_ITEM
         try:
             urls = _planned_image_urls(product, db, settings, storage)
-            mapper.build_inventory_item_payload(product, urls, settings=settings)
+            mapper.build_inventory_item_payload(
+                product,
+                urls,
+                settings=settings,
+                aspect_constraints=taxonomy.constraints_for(db, product.category_id or ""),
+            )
             if policies is None:  # pragma: no cover - policy_error is set instead
                 continue
             mapper.build_offer_payload(product, policies, settings=settings)
@@ -671,7 +676,12 @@ def _stage_inventory(
     mappable: list[tuple[Product, list[str], dict[str, Any]]] = []
     for product, urls in ready:
         try:
-            payload = mapper.build_inventory_item_payload(product, urls, settings=settings)
+            payload = mapper.build_inventory_item_payload(
+                product,
+                urls,
+                settings=settings,
+                aspect_constraints=taxonomy.constraints_for(db, product.category_id or ""),
+            )
         except AppError as exc:
             item = items[product.id]
             _mark_publish_failed(db, product)

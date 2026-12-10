@@ -12,9 +12,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from app.services.vision.base import ListingContext, VisionResult
+from app.services.vision.base import AspectHint, ListingContext, VisionResult
 from app.services.vision.prompts import (
     DEFAULT_SEO_RULES,
+    MAX_PROMPT_ASPECT_VALUES,
+    MAX_PROMPT_ASPECTS,
     PROMPT_VERSION,
     TEMPLATE_NAME,
     build_response_schema,
@@ -151,6 +153,63 @@ def test_render_prompt_omits_empty_blocks() -> None:
     assert "Product code (printed on the item" not in rendered.user_prompt
     assert "Categories this seller has used recently" not in rendered.user_prompt
     assert "1 image," in rendered.user_prompt  # singular, and not "1 images"
+
+
+# --------------------------------------------------------------------------- #
+# Category aspect hints
+# --------------------------------------------------------------------------- #
+def test_aspect_hints_render_required_and_selection_only_lines() -> None:
+    hints = (
+        AspectHint(
+            name="Brand",
+            is_required=True,
+            selection_only=True,
+            allowed_values=("Nike", "Adidas"),
+        ),
+        AspectHint(name="Size"),
+    )
+
+    prompt = render_prompt(None, context(aspect_hints=hints)).user_prompt
+
+    assert "Item specifics for this category (eBay's own list):" in prompt
+    assert "- Brand (required; use one of: Nike, Adidas)" in prompt
+    assert "- Size (optional)" in prompt
+    assert "Answer every required aspect under its exact name" in prompt
+
+
+def test_no_hints_means_no_aspect_block() -> None:
+    assert "Item specifics for this category" not in render_prompt(None, context()).user_prompt
+
+
+def test_aspect_hints_are_appended_to_a_stored_template_without_the_placeholder() -> None:
+    """The seeded row predates the block, so it is appended rather than silently dropped."""
+    rendered = render_prompt(StoredTemplate(), context(aspect_hints=(AspectHint(name="Brand"),)))
+
+    assert rendered.user_prompt.startswith("SKU-0001 | 2 images |  | ")
+    assert "Item specifics for this category (eBay's own list):" in rendered.user_prompt
+    assert rendered.user_prompt.endswith(
+        "Answer every required aspect under its exact name, and use a listed value verbatim "
+        "wherever one is given."
+    )
+
+
+def test_the_aspect_block_and_its_value_lists_are_capped() -> None:
+    many = tuple(AspectHint(name=f"Colour {index}") for index in range(MAX_PROMPT_ASPECTS + 5))
+    capped = render_prompt(None, context(aspect_hints=many)).user_prompt
+    assert f"- Colour {MAX_PROMPT_ASPECTS - 1} (optional)" in capped
+    assert f"- Colour {MAX_PROMPT_ASPECTS} (optional)" not in capped
+
+    values = tuple(f"Value {index}" for index in range(MAX_PROMPT_ASPECT_VALUES + 5))
+    rendered = render_prompt(
+        None,
+        context(
+            aspect_hints=(
+                AspectHint(name="Brand", selection_only=True, allowed_values=values),
+            )
+        ),
+    ).user_prompt
+    assert f"Value {MAX_PROMPT_ASPECT_VALUES - 1}" in rendered
+    assert f"Value {MAX_PROMPT_ASPECT_VALUES}" not in rendered
 
 
 @dataclass

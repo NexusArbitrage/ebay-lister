@@ -28,7 +28,9 @@ import {
   cleanSpecifics,
   conditionOptionsWithSelection,
   emptyToNull,
+  requiredAspectGaps,
 } from "../review/reviewOptions";
+import { useCategoryAspects } from "../review/useCategoryAspects";
 import { useConditionOptions } from "../review/useConditionOptions";
 import { STATE_LABELS, STATE_TONES } from "./stateStyles";
 
@@ -58,8 +60,23 @@ const EMPTY_FORM: FormState = {
   quantity: 1,
 };
 
+/** Field messages the API put in `details.fields` (its per-input 422 map), if any. */
+function fieldMessages(error: ApiError): string[] {
+  const fields = error.details.fields;
+  if (typeof fields !== "object" || fields === null) return [];
+  return Object.values(fields as Record<string, unknown>)
+    .filter((value): value is string => typeof value === "string")
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0);
+}
+
 function errorMessage(error: unknown): string {
-  if (error instanceof ApiError) return error.message;
+  if (error instanceof ApiError) {
+    // A 422 from the aspect rules names the problem on a field, which is more useful than the
+    // envelope's generic sentence ("The request could not be validated.").
+    const fields = fieldMessages(error);
+    return fields.length > 0 ? fields.join(" ") : error.message;
+  }
   return error instanceof Error ? error.message : "Request failed";
 }
 
@@ -206,6 +223,23 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
       (conditions.source === "ebay"
         ? "Only the grades this category accepts are listed."
         : undefined);
+
+  // The category's item specifics (same contract as the review queue): required aspects are
+  // badged, SELECTION_ONLY ones are dropdowns, and Refresh re-reads eBay's list on demand.
+  const aspects = useCategoryAspects(form.categoryId);
+  const aspectGaps = requiredAspectGaps(aspects.options, form.specifics, {
+    brand: form.brand,
+    productCode: form.productCode,
+  });
+  const aspectsHint = aspects.loading
+    ? "Loading this category's eBay item specifics…"
+    : aspects.message
+      ? aspects.message
+      : aspects.options.length === 0
+        ? "No cached item specifics for this category yet."
+        : aspectGaps.length > 0
+          ? `eBay requires: ${aspectGaps.join(", ")}.`
+          : "Every item specific this category requires is filled in.";
 
   const save = async () => {
     if (!detail) return;
@@ -451,10 +485,29 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
                 </div>
 
                 <div>
-                  <span className="text-xs font-medium text-slate-600">Item specifics</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-slate-600">Item specifics</span>
+                    <button
+                      type="button"
+                      onClick={aspects.refresh}
+                      disabled={busy !== null || !aspects.active || aspects.loading}
+                      title="Ask eBay for this category's current item specifics (bypasses the cache)"
+                      className="rounded-md px-1.5 py-0.5 text-xs font-medium text-brand-700 underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:text-slate-300 disabled:no-underline"
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                  <p
+                    className={`mt-1 text-[11px] ${
+                      aspectGaps.length > 0 ? "text-amber-700" : "text-slate-400"
+                    }`}
+                  >
+                    {aspectsHint}
+                  </p>
                   <div className="mt-1">
                     <ItemSpecificsEditor
                       value={form.specifics}
+                      aspects={aspects.options}
                       onChange={(next) => update("specifics", next)}
                     />
                   </div>

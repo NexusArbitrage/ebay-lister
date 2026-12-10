@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
-from app.db.enums import ProductStatus, StatusActor
-from app.models.ebay import EbayCategory
+from app.db.enums import AspectCardinality, AspectMode, ProductStatus, StatusActor
+from app.models.ebay import EbayCategory, EbayCategoryAspect
 from app.schemas.product import TITLE_MAX_CHARS
 from app.services import approval_service, listing_service
 from sqlalchemy.orm import Session
@@ -194,6 +194,107 @@ def test_a_parent_category_is_rejected_once_the_cache_knows_it(
 
     assert errors["category_id"].startswith(approval_service.MSG_CATEGORY_NOT_LEAF)
     assert "182064" in errors["category_id"]
+
+
+# --------------------------------------------------------------------------- #
+# Category-required item specifics (the cached aspect rules)
+# --------------------------------------------------------------------------- #
+def _cache_aspects(
+    db: Session,
+    *,
+    category_id: str = "15687",
+    name: str = "Brand",
+    is_required: bool = True,
+    allowed_values: list[str] | None = None,
+    mode: AspectMode | None = AspectMode.SELECTION_ONLY,
+) -> None:
+    """Put one aspect rule in the cache, exactly as ``sync_category_aspects`` would."""
+    db.add(
+        EbayCategoryAspect(
+            category_tree_id="0",
+            category_id=category_id,
+            aspect_name=name,
+            is_required=is_required,
+            aspect_mode=mode,
+            cardinality=AspectCardinality.SINGLE,
+            allowed_values=allowed_values,
+        )
+    )
+    db.commit()
+
+
+def test_a_missing_required_aspect_blocks_approval(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox, brand=None)
+    _cache_aspects(db_session, name="Colour")
+
+    with pytest.raises(ValidationAppError) as caught:
+        approval_service.approve_product(db_session, seeded.product_id)
+
+    assert set(caught.value.details["fields"]) == {"item_specifics"}
+    assert "Colour" in caught.value.details["fields"]["item_specifics"]
+    assert _status(client, seeded.product_id) == "DRAFT"
+
+
+def test_the_brand_column_answers_a_required_brand_aspect(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """The mapper mirrors ``products.brand`` into the aspects, so it must count here too."""
+    # Case is ignored on the way in, and eBay's spelling is applied to the payload later.
+    seeded = make_product(client, inbox, brand="screen stars")
+    _cache_aspects(db_session, allowed_values=["Screen Stars", "Screen Stars II"])
+
+    product = listing_service.get_product(db_session, seeded.product_id)
+    assert approval_service.validate_for_approval(db_session, product) == {}
+
+
+def test_an_off_list_selection_value_blocks_approval(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox, patch={"item_specifics": {"Type": "T-Shirt"}})
+    _cache_aspects(
+        db_session,
+        name="Condition type",
+        is_required=False,
+        allowed_values=["New", "Used"],
+    )
+
+    product = listing_service.get_product(db_session, seeded.product_id)
+    errors = approval_service.validate_for_approval(db_session, product)
+    assert "item_specifics" not in errors  # nothing says "New" or "Used" — and nothing must
+
+    product.item_specifics = {**product.item_specifics, "Condition type": "Minty"}
+    db_session.commit()
+    errors = approval_service.validate_for_approval(db_session, product)
+    assert errors["item_specifics"] == (
+        approval_service.MSG_SPECIFICS_SELECTION.format(
+            name="Condition type", allowed="New, Used"
+        )
+        + " Got: Minty."
+    )
+
+
+def test_a_case_only_difference_is_not_a_selection_failure(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox, brand=None, patch={"item_specifics": {"Brand": "nike"}})
+    _cache_aspects(db_session, allowed_values=["Nike", "Adidas"])
+
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    assert approval_service.validate_for_approval(db_session, product) == {}
+
+
+def test_the_aspect_check_is_skipped_while_the_cache_is_empty(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """Never fetched means nothing to enforce: drafting must not depend on an eBay call."""
+    seeded = make_product(client, inbox, brand=None)
+
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    assert approval_service.validate_for_approval(db_session, product) == {}
 
 
 # --------------------------------------------------------------------------- #

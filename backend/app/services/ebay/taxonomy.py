@@ -13,6 +13,7 @@ need?" without an eBay call, so:
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -67,6 +68,32 @@ class AspectSyncResult:
     categories: list[str] = field(default_factory=list)
     aspects: int = 0
     per_category: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class AspectConstraint:
+    """One cached aspect in the shape the validators, the mapper and the prompt share.
+
+    Deliberately a value object rather than an ORM row: the approval gate, the inventory editor,
+    the payload builder and the AI prompt all read the same frozen object, so none of them can
+    accidentally write through to the session — and ``allowed_values`` is a tuple, which makes
+    "is this value on eBay's list?" a pure, testable question.
+    """
+
+    name: str
+    is_required: bool = False
+    selection_only: bool = False
+    cardinality: AspectCardinality | None = None
+    allowed_values: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        """JSON-safe shape — what the prompt hint and the cache digest are built from."""
+        return {
+            "name": self.name,
+            "required": self.is_required,
+            "selection_only": self.selection_only,
+            "values": list(self.allowed_values),
+        }
 
 
 def _taxonomy_json(
@@ -401,6 +428,198 @@ def get_category(db: Session, category_id: str) -> EbayCategory | None:
     )
 
 
+# --------------------------------------------------------------------------- #
+# Aspect constraints (required / selection-only rules, 0 eBay calls)
+# --------------------------------------------------------------------------- #
+def constraints_for(db: Session, category_id: str) -> list[AspectConstraint]:
+    """The cached aspects of one category as immutable constraints.
+
+    An unknown category — or one whose aspects were never looked up — yields ``[]``, which every
+    caller reads as "eBay published nothing here". Validation is therefore *skipped* rather than
+    blocking a publish on a cache that was never warmed, the same leniency
+    :func:`app.services.approval_service.check_category` applies before the taxonomy sync.
+    """
+    identifier = str(category_id or "").strip()
+    if not identifier:
+        return []
+    constraints: list[AspectConstraint] = []
+    for row in get_cached_aspects(db, identifier):
+        allowed = tuple(str(raw).strip() for raw in (row.allowed_values or []))
+        constraints.append(
+            AspectConstraint(
+                name=row.aspect_name,
+                is_required=bool(row.is_required),
+                selection_only=row.aspect_mode is AspectMode.SELECTION_ONLY,
+                cardinality=row.cardinality,
+                allowed_values=tuple(value for value in allowed if value),
+            )
+        )
+    return constraints
+
+
+def _constraint_named(
+    constraints: Sequence[AspectConstraint], name: str
+) -> AspectConstraint | None:
+    """The constraint for ``name`` (case-insensitive — eBay's casing is not stable)."""
+    wanted = name.strip().lower()
+    for constraint in constraints:
+        if constraint.name.strip().lower() == wanted:
+            return constraint
+    return None
+
+
+def _split_values(raw: str) -> list[str]:
+    """Split a comma-joined aspect value into its parts (multi-valued aspects are stored flat)."""
+    return [part.strip() for part in str(raw).split(",") if part.strip()]
+
+
+def _allowed_value(aspect: AspectConstraint, value: str) -> str | None:
+    """eBay's spelling of ``value`` if the list holds it, else ``None`` (case-insensitive)."""
+    wanted = value.strip().lower()
+    if not wanted:
+        return None
+    for allowed in aspect.allowed_values:
+        if allowed.strip().lower() == wanted:
+            return allowed
+    return None
+
+
+def canonical_value(aspect: AspectConstraint, raw: object) -> str | None:
+    """eBay's spelling of one value for a ``SELECTION_ONLY`` aspect, or ``None`` when off-list.
+
+    Case and padding are what a model (or a hurried typist) gets wrong, and eBay matches its list
+    exactly — so ``nike `` becomes ``Nike``. A value already on the list keeps its spelling. A
+    comma-joined multi-value string is canonicalised part by part only when **every** part is on
+    the list, so an unrecognised value is never quietly rewritten into something else.
+    """
+    if not aspect.selection_only or not aspect.allowed_values:
+        return None
+    text = str(raw).strip() if raw is not None else ""
+    if not text:
+        return None
+    whole = _allowed_value(aspect, text)
+    if whole is not None:
+        return whole
+    parts = _split_values(text)
+    if len(parts) < 2:
+        return None
+    matched = [_allowed_value(aspect, part) for part in parts]
+    if any(value is None for value in matched):
+        return None
+    return ", ".join(value for value in matched if value is not None)
+
+
+def canonicalise_specifics(
+    constraints: Sequence[AspectConstraint], specifics: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Rewrite selection-only values to eBay's spelling; every other pair is untouched.
+
+    Never raises and never drops a key: an off-list value is left exactly as written so the
+    reviewer can see what they typed — :func:`invalid_selection` is what *blocks* it. A value
+    stored as a list (eBay's own ``{aspect: [values]}`` shape) is canonicalised element by
+    element and stays a list.
+    """
+    canonical: dict[str, Any] = dict(specifics)
+    for key, value in specifics.items():
+        aspect = _constraint_named(constraints, str(key))
+        if aspect is None:
+            continue
+        if isinstance(value, (list, tuple)):
+            canonical[key] = [canonical_value(aspect, item) or item for item in value]
+            continue
+        replacement = canonical_value(aspect, value)
+        if replacement is not None:
+            canonical[key] = replacement
+    return canonical
+
+
+def canonicalise_values(
+    constraints: Sequence[AspectConstraint], values: Mapping[str, Sequence[str]]
+) -> dict[str, list[str]]:
+    """List-preserving variant of :func:`canonicalise_specifics` (the payload shape)."""
+    canonical: dict[str, list[str]] = {}
+    for name, items in values.items():
+        aspect = _constraint_named(constraints, str(name))
+        canonical[str(name)] = (
+            [canonical_value(aspect, item) or item for item in items]
+            if aspect is not None
+            else list(items)
+        )
+    return canonical
+
+
+def _aspect_values(
+    aspect: AspectConstraint,
+    specifics: Mapping[str, Any],
+    extra_aspects: Mapping[str, str],
+) -> list[str]:
+    """Every value supplied for one aspect, falling back to the product's own columns.
+
+    ``extra_aspects`` carries the values the dedicated columns already satisfy (``brand`` →
+    ``Brand``, ``product_code`` → ``MPN``), so a product whose brand lives in ``products.brand``
+    is not asked for an aspect it can already answer. The columns only count when the specifics
+    map has nothing for that aspect — a stale aspect must not hide the column's value.
+    """
+    wanted = aspect.name.strip().lower()
+    values: list[str] = []
+    for key, raw in specifics.items():
+        if str(key).strip().lower() != wanted:
+            continue
+        entries = [str(item) for item in raw] if isinstance(raw, (list, tuple)) else [str(raw)]
+        for entry in entries:
+            text = entry.strip()
+            if not text:
+                continue
+            if _allowed_value(aspect, text) is not None:
+                values.append(text)  # a listed value may legitimately contain a comma
+            else:
+                values.extend(_split_values(text))
+    if values:
+        return values
+    for key, raw in extra_aspects.items():
+        text = str(raw).strip()
+        if key.strip().lower() == wanted and text:
+            values.append(text)
+    return values
+
+
+def missing_required(
+    constraints: Sequence[AspectConstraint],
+    specifics: Mapping[str, Any],
+    *,
+    extra_aspects: Mapping[str, str] | None = None,
+) -> list[AspectConstraint]:
+    """Required aspects nobody has answered yet (input order, which is required-first)."""
+    extras = extra_aspects or {}
+    return [
+        aspect
+        for aspect in constraints
+        if aspect.is_required and not _aspect_values(aspect, specifics, extras)
+    ]
+
+
+def invalid_selection(
+    constraints: Sequence[AspectConstraint],
+    specifics: Mapping[str, Any],
+    *,
+    extra_aspects: Mapping[str, str] | None = None,
+) -> list[tuple[AspectConstraint, tuple[str, ...]]]:
+    """``SELECTION_ONLY`` aspects holding at least one value eBay's list does not contain."""
+    extras = extra_aspects or {}
+    problems: list[tuple[AspectConstraint, tuple[str, ...]]] = []
+    for aspect in constraints:
+        if not aspect.selection_only or not aspect.allowed_values:
+            continue
+        off_list = tuple(
+            value
+            for value in _aspect_values(aspect, specifics, extras)
+            if _allowed_value(aspect, value) is None
+        )
+        if off_list:
+            problems.append((aspect, off_list))
+    return problems
+
+
 def category_cache_stats(db: Session) -> tuple[int, datetime | None]:
     """``(row count, newest fetched_at)`` — the staleness badge in Settings."""
     total = int(db.scalar(select(func.count()).select_from(EbayCategory)) or 0)
@@ -415,11 +634,18 @@ __all__ = [
     "ITEM_ASPECTS_PATH",
     "MAX_ASPECT_CATEGORIES",
     "MAX_SEARCH_LIMIT",
+    "AspectConstraint",
     "AspectSyncResult",
     "CategorySyncResult",
+    "canonical_value",
+    "canonicalise_specifics",
+    "canonicalise_values",
     "category_cache_stats",
+    "constraints_for",
     "get_cached_aspects",
     "get_category",
+    "invalid_selection",
+    "missing_required",
     "resolve_tree_id",
     "search_categories",
     "sync_categories",

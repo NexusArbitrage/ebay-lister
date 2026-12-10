@@ -43,7 +43,7 @@ from app.models.ebay import ProductListing
 from app.models.product import Product
 from app.schemas.inventory import InventoryCounts, InventoryUpdate
 from app.services import approval_service, listing_service
-from app.services.ebay import inventory, mapper, offers
+from app.services.ebay import inventory, mapper, offers, taxonomy
 from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import EbayError
 
@@ -377,6 +377,24 @@ def update_listing_details(
 
     live = _is_live(row)
     calls_before = client.tracker.api_calls
+    # The category's aspect rules are checked *before* the edit lands on the ORM object: a
+    # rejected value must not survive in the session for the route to commit. The check is local
+    # (the aspects are cached) and only applies to the copy fields that feed the payload.
+    aspects_error = (
+        approval_service.check_item_specifics(db, row.product, changes=content)
+        if content
+        else None
+    )
+    if aspects_error is not None:
+        raise ValidationAppError(
+            aspects_error,
+            code=approval_service.ASPECTS_INVALID_CODE,
+            details={
+                "product_id": product_id,
+                "fields": {"item_specifics": aspects_error},
+            },
+        )
+
     # The payload builders read the ORM object, so the edit is applied in memory first and the
     # session is only committed by the route once eBay has accepted it.
     _apply_changes(row.product, changes)
@@ -526,7 +544,12 @@ def _push_content(
     replace, so omitting a field would clear it on eBay's side.
     """
     urls = mapper.image_urls(listing_service.active_photos(db, product), settings)
-    item = mapper.build_inventory_item_payload(product, urls, settings=settings)
+    item = mapper.build_inventory_item_payload(
+        product,
+        urls,
+        settings=settings,
+        aspect_constraints=taxonomy.constraints_for(db, product.category_id or ""),
+    )
     inventory.create_or_replace_inventory_item(client, item)
 
     policies = mapper.resolve_policies(db, settings)

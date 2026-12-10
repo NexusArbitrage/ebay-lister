@@ -213,6 +213,30 @@ class ImageInput:
 
 
 @dataclass(frozen=True, slots=True)
+class AspectHint:
+    """One aspect the selected eBay category asks for (a prompt input, not a result field).
+
+    ``selection_only`` aspects can only be answered with one of ``allowed_values``: the renderer
+    prints that list and the approval gate refuses anything else, so the model is handed the
+    vocabulary instead of guessing it.
+    """
+
+    name: str
+    is_required: bool = False
+    selection_only: bool = False
+    allowed_values: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        """Stable JSON shape — used by the prompt block and by the generation cache digest."""
+        return {
+            "name": self.name,
+            "required": self.is_required,
+            "selection_only": self.selection_only,
+            "values": list(self.allowed_values),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class ListingContext:
     """Everything the prompt needs besides the photos."""
 
@@ -222,6 +246,10 @@ class ListingContext:
     product_code: str | None = None
     category_hints: tuple[str, ...] = ()
     photo_count: int = 0
+    #: Aspect requirements of the picked category. Empty until a category is chosen *and* its
+    #: aspects are cached — the first ingest therefore drafts blind, and regenerating after the
+    #: operator picks a category is what fills the category-required specifics.
+    aspect_hints: tuple[AspectHint, ...] = ()
 
 
 def _sanitise_schema_node(node: Any, dropped: list[str], path: str) -> Any:
@@ -421,6 +449,7 @@ __all__ = [
     "DEVELOPER_API_UNSUPPORTED_SCHEMA_KEYWORDS",
     "ITEM_SPECIFICS_LIMIT",
     "ITEM_SPECIFICS_SCHEMA",
+    "AspectHint",
     "ImageInput",
     "ItemSpecific",
     "ListingContext",

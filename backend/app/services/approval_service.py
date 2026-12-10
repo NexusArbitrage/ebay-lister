@@ -15,12 +15,16 @@ Step 6's taxonomy sync the table is empty, and Step 5 has to work standalone —
 id is accepted then and re-verified (against a real tree) once the cache exists. When the cache
 *does* know the id, it must be a **leaf**: eBay creates an offer for a parent category but
 refuses to *publish* it, and that failure lands on the last stage after the offer exists.
+
+Item specifics follow the same shape of rule: the requirements come from the cached aspects of
+the picked leaf category (``ebay_category_aspects``), and an unwarmed cache means "nothing to
+enforce" rather than a block — so a draft stays approvable while eBay is unreachable.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -33,6 +37,7 @@ from app.models.ebay import EbayCategory
 from app.models.product import Product, ProductStatusHistory
 from app.schemas.product import TITLE_MAX_CHARS
 from app.services import listing_service
+from app.services.ebay import mapper, taxonomy
 
 #: The single error code the review UI keys on to render inline field errors.
 APPROVAL_ERROR_CODE: Final = "APPROVAL_VALIDATION_FAILED"
@@ -52,6 +57,14 @@ MSG_CATEGORY_NOT_LEAF: Final = (
     "That category has sub-categories; choose the most specific (leaf) category."
 )
 MSG_PHOTOS_MISSING: Final = "Keep at least one photo in the listing."
+MSG_SPECIFICS_REQUIRED: Final = (
+    "eBay requires these item specifics for this category: {names}."
+)
+MSG_SPECIFICS_SELECTION: Final = "{name} must be one of: {allowed}."
+
+#: The inventory editor's code for an aspect-only rejection (the review queue uses
+#: :data:`APPROVAL_ERROR_CODE`).
+ASPECTS_INVALID_CODE: Final = "ASPECTS_INVALID"
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,10 +106,89 @@ def validate_for_approval(
     if category_error is not None:
         errors["category_id"] = category_error
 
+    specifics_error = check_item_specifics(db, product)
+    if specifics_error is not None:
+        errors["item_specifics"] = specifics_error
+
     if listing_photo_count(db, product) < 1:
         errors["photos"] = MSG_PHOTOS_MISSING
 
     return errors
+
+
+def check_item_specifics(
+    db: Session,
+    product: Product,
+    *,
+    changes: dict[str, Any] | None = None,
+) -> str | None:
+    """``None`` when the category's cached aspect rules are met, else the message to show.
+
+    The rules come from ``ebay_category_aspects`` (:mod:`app.services.ebay.taxonomy`), which the
+    review UI warms by calling ``GET /api/v1/ebay/categories/{id}/aspects`` when a leaf category
+    is picked. **No cache means no check**: before any lookup — and for a category eBay publishes
+    nothing for — the gate stays open, exactly like :func:`check_category` before the tree sync.
+    That keeps a draft approvable when eBay is unreachable, and only ever refuses an item once
+    the answer is known locally.
+
+    Two kinds of failure, both field-mapped onto ``item_specifics``:
+
+    * a required aspect with no value at all;
+    * a ``SELECTION_ONLY`` aspect whose value is not on eBay's list (compared case-insensitively,
+      because that is how :func:`taxonomy.canonical_value` repairs it at publish time).
+
+    ``Brand`` / ``MPN`` count as answered by ``products.brand`` / ``products.product_code``: the
+    mapper mirrors those columns into the aspects, so demanding the same value twice would block
+    a perfectly publishable item.
+
+    ``changes`` lets the inventory editor validate an *edit* before it is applied: a key it names
+    wins over the product's own column (an omitted key means "unchanged").
+    """
+    overridden = changes or {}
+    category_id = str(overridden.get("category_id", product.category_id) or "").strip()
+    if not category_id:
+        return None  # check_category already reports the missing category
+
+    constraints = taxonomy.constraints_for(db, category_id)
+    if not constraints:
+        return None  # never fetched (or eBay published nothing): nothing to enforce
+
+    specifics = overridden.get("item_specifics", product.item_specifics) or {}
+    if not isinstance(specifics, dict):
+        specifics = {}
+    extras = _column_aspects(
+        overridden.get("brand", product.brand),
+        overridden.get("product_code", product.product_code),
+    )
+
+    messages: list[str] = []
+    missing = taxonomy.missing_required(constraints, specifics, extra_aspects=extras)
+    if missing:
+        messages.append(
+            MSG_SPECIFICS_REQUIRED.format(names=", ".join(aspect.name for aspect in missing))
+        )
+    for aspect, values in taxonomy.invalid_selection(
+        constraints, specifics, extra_aspects=extras
+    ):
+        messages.append(
+            MSG_SPECIFICS_SELECTION.format(
+                name=aspect.name, allowed=", ".join(aspect.allowed_values)
+            )
+            + f" Got: {', '.join(values)}."
+        )
+    return " ".join(messages) or None
+
+
+def _column_aspects(brand: str | None, mpn: str | None) -> dict[str, str]:
+    """Aspect values the product's own columns already satisfy (the mapper's ``BrandMPN`` pair)."""
+    extras: dict[str, str] = {}
+    brand_text = (brand or "").strip()
+    mpn_text = (mpn or "").strip()
+    if brand_text:
+        extras.update({name: brand_text for name in mapper.BRAND_ASPECT_NAMES})
+    if mpn_text:
+        extras.update({name: mpn_text for name in mapper.MPN_ASPECT_NAMES})
+    return extras
 
 
 def check_category(
@@ -243,10 +335,12 @@ def _status_conflict(product: Product, expected: ProductStatus) -> ConflictError
 
 __all__ = [
     "APPROVAL_ERROR_CODE",
+    "ASPECTS_INVALID_CODE",
     "ApprovalOutcome",
     "approve_product",
     "archive_product",
     "check_category",
+    "check_item_specifics",
     "get_product_history",
     "listing_photo_count",
     "record_status",

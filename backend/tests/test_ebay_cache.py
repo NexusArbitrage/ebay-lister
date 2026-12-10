@@ -8,7 +8,7 @@ import pytest
 from app.api.deps import ebay_client_dependency, settings_dependency
 from app.core.exceptions import ValidationAppError
 from app.db.base import session_scope
-from app.db.enums import AspectMode, EbayPolicyType
+from app.db.enums import AspectCardinality, AspectMode, EbayPolicyType
 from app.services.ebay import account, locations, mapper, taxonomy
 from app.services.ebay.errors import EbayApiError
 from app.services.ebay.taxonomy import COMMERCE_SCOPE
@@ -26,6 +26,15 @@ from ebay_factory import (
 )
 
 TREE_FETCH_PATH = "/commerce/taxonomy/v1/category_tree/0"
+
+#: The fake category's rules: a required selection-only brand and a free-text size.
+BRAND = taxonomy.AspectConstraint(
+    name="Brand",
+    is_required=True,
+    selection_only=True,
+    allowed_values=("Nike", "Adidas"),
+)
+SIZE = taxonomy.AspectConstraint(name="Size")
 
 
 @pytest.fixture
@@ -188,6 +197,64 @@ def test_aspect_sync_refuses_more_than_ten_categories() -> None:
             )
 
     assert excinfo.value.code == "TOO_MANY_CATEGORIES"
+
+
+# --------------------------------------------------------------------------- #
+# Aspect rules (what the approval gate, the payload builder and the prompt share)
+# --------------------------------------------------------------------------- #
+def test_constraints_for_maps_the_cache_to_enforceable_rules() -> None:
+    settings = make_settings()
+    ebay_client = make_client(FakeEbay(), settings)
+
+    with session_scope() as db:
+        taxonomy.sync_category_aspects(db, ebay_client, ["15687"], settings=settings)
+        constraints = {item.name: item for item in taxonomy.constraints_for(db, "15687")}
+        # An unknown (or never-fetched) category must not invent rules.
+        assert taxonomy.constraints_for(db, "") == []
+        assert taxonomy.constraints_for(db, "99999") == []
+
+    brand = constraints["Brand"]
+    assert brand.is_required is True
+    assert brand.selection_only is True
+    assert brand.cardinality is AspectCardinality.SINGLE
+    assert brand.allowed_values == ("Nike", "Adidas")
+    assert brand.as_dict()["values"] == ["Nike", "Adidas"]
+    size = constraints["Size"]
+    assert size.is_required is False
+    assert size.selection_only is False
+
+
+def test_canonical_value_uses_ebays_own_spelling() -> None:
+    assert taxonomy.canonical_value(BRAND, " nike ") == "Nike"
+    assert taxonomy.canonical_value(BRAND, "Adidas") == "Adidas"
+    assert taxonomy.canonical_value(BRAND, "nike, adidas") == "Nike, Adidas"
+    # Never half-rewritten: one unrecognised part leaves the whole value as it was.
+    assert taxonomy.canonical_value(BRAND, "nike, puma") is None
+    assert taxonomy.canonical_value(BRAND, "Puma") is None
+    assert taxonomy.canonical_value(SIZE, "L") is None  # free text is left alone
+
+
+def test_canonicalise_specifics_rewrites_only_selection_values() -> None:
+    canonical = taxonomy.canonicalise_specifics(
+        [BRAND, SIZE], {"brand": "nike", "Size": "L", "Colour": "Black"}
+    )
+
+    assert canonical == {"brand": "Nike", "Size": "L", "Colour": "Black"}
+
+
+def test_missing_required_counts_the_product_columns_as_an_answer() -> None:
+    assert [item.name for item in taxonomy.missing_required([BRAND], {})] == ["Brand"]
+    assert taxonomy.missing_required([BRAND], {"brand": "Nike"}) == []
+    assert taxonomy.missing_required([BRAND], {}, extra_aspects={"Brand": "Nike"}) == []
+    assert taxonomy.missing_required([SIZE], {}) == []  # optional aspects never block
+
+
+def test_invalid_selection_reports_every_off_list_value() -> None:
+    problems = taxonomy.invalid_selection([BRAND], {"Brand": "Puma, nike"})
+
+    assert [(item.name, values) for item, values in problems] == [("Brand", ("Puma",))]
+    assert taxonomy.invalid_selection([BRAND], {"Brand": "adidas"}) == []
+    assert taxonomy.invalid_selection([SIZE], {"Size": "anything"}) == []
 
 
 # --------------------------------------------------------------------------- #

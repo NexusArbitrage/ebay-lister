@@ -41,7 +41,9 @@ from app.models.ebay import EbayCategory
 from app.models.photo import Photo
 from app.models.product import Product
 from app.services import image_service, prompt_service, settings_service
+from app.services.ebay import taxonomy
 from app.services.vision import (
+    AspectHint,
     ImageInput,
     ListingContext,
     RenderedPrompt,
@@ -150,10 +152,32 @@ def build_images(photos: Sequence[Photo], paths: DataPaths | None = None) -> tup
     return tuple(image_input(paths, photo) for photo in photos)
 
 
+def aspect_hints_for(db: Session, product: Product) -> tuple[AspectHint, ...]:
+    """The picked category's aspect requirements, for the prompt (0 eBay calls).
+
+    Empty when no category is chosen or its aspects were never cached: the first ingest of a
+    photo set has no category at all, so that draft is generated blind and re-generated once the
+    operator picks a leaf category (opening the review form is what warms the cache, so the
+    re-generation still costs no eBay call).
+    """
+    return tuple(
+        AspectHint(
+            name=constraint.name,
+            is_required=constraint.is_required,
+            selection_only=constraint.selection_only,
+            allowed_values=constraint.allowed_values,
+        )
+        for constraint in taxonomy.constraints_for(db, product.category_id or "")
+    )
+
+
 def build_context(
-    product: Product, photos: Sequence[Photo], seo_rules: dict[str, Any]
+    db: Session,
+    product: Product,
+    photos: Sequence[Photo],
+    seo_rules: dict[str, Any],
 ) -> ListingContext:
-    """Assemble the non-photo half of the prompt."""
+    """Assemble the non-photo half of the prompt, including the category's aspect rules."""
     return ListingContext(
         sku_code=product.sku_code,
         seo_rules=seo_rules,
@@ -161,6 +185,7 @@ def build_context(
         product_code=product.product_code,
         category_hints=(product.category_name,) if product.category_name else (),
         photo_count=len(photos),
+        aspect_hints=aspect_hints_for(db, product),
     )
 
 
@@ -171,12 +196,15 @@ def compute_input_hash(
     photo_hashes: Sequence[str],
     notes: str | None,
     product_code: str | None,
+    aspect_hints: Sequence[AspectHint] = (),
 ) -> str:
     """SHA-256 over everything that can change the requested draft.
 
-    Editing ``listing.seo_rules``, adding/reordering photos, changing the notes or the
-    product code, or bumping ``PROMPT_VERSION`` all produce a new hash — which is what makes
-    "regenerate" meaningful and the cache safe.
+    Editing ``listing.seo_rules``, adding/reordering photos, changing the notes or the product
+    code, picking a category whose aspect list differs, or bumping ``PROMPT_VERSION`` all produce
+    a new hash — which is what makes "regenerate" meaningful and the cache safe. Only the
+    aspects' *rules* are hashed (name, required, selection-only, allowed values): the values eBay
+    publishes are what change the prompt, not the moment they were fetched.
     """
     payload = {
         "prompt_version": prompt_version,
@@ -184,6 +212,7 @@ def compute_input_hash(
         "photos": list(photo_hashes),
         "notes": (notes or "").strip(),
         "product_code": (product_code or "").strip(),
+        "aspects": [hint.as_dict() for hint in aspect_hints],
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -264,7 +293,7 @@ def preview_prompt(
     settings = settings or get_settings()
     rules = settings_service.seo_rules(db) if seo_rules is None else seo_rules
     photos = usable_photos(db, product, settings)
-    context = build_context(product, photos, rules)
+    context = build_context(db, product, photos, rules)
     overrides: dict[str, Any] = {}
     if notes is not None:
         overrides["notes"] = notes
@@ -313,6 +342,15 @@ def apply_result(db: Session, product: Product, result: VisionResult) -> None:
         product.category_id = category.category_id
         product.category_path = category.full_path
         product.category_name = category.full_path or category.name
+
+    # eBay only accepts its own spelling for a selection-only aspect. Canonicalising here means a
+    # model that answers "nike" still produces an approvable draft — but an off-list value is
+    # kept as written, because ``approval_service`` is what must show the reviewer the problem.
+    constraints = taxonomy.constraints_for(db, product.category_id or "")
+    if constraints:
+        product.item_specifics = taxonomy.canonicalise_specifics(
+            constraints, product.item_specifics
+        )
 
     if not (product.condition_code or "").strip() and result.suggested_condition_code:
         product.condition_code = result.suggested_condition_code
@@ -363,15 +401,15 @@ def generate_for_product(
         )
 
     rules = settings_service.seo_rules(db)
-    rendered = render_prompt(
-        prompt_service.active_template(db), build_context(product, photos, rules)
-    )
+    context = build_context(db, product, photos, rules)
+    rendered = render_prompt(prompt_service.active_template(db), context)
     input_hash = compute_input_hash(
         prompt_version=rendered.prompt_version,
         seo_rules=rules,
         photo_hashes=[photo.sha256 for photo in photos],
         notes=product.notes,
         product_code=product.product_code,
+        aspect_hints=context.aspect_hints,
     )
 
     if not force:
@@ -490,6 +528,7 @@ __all__ = [
     "USABLE_PHOTO_STATUSES",
     "apply_generation",
     "apply_result",
+    "aspect_hints_for",
     "build_context",
     "build_images",
     "calls_today",

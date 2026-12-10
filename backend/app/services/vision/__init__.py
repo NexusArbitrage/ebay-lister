@@ -14,6 +14,7 @@ Public surface, so callers do not have to know the module layout::
 from __future__ import annotations
 
 from app.services.vision.base import (
+    AspectHint,
     ImageInput,
     ItemSpecific,
     ListingContext,
@@ -49,6 +50,7 @@ from app.services.vision.prompts import (
 
 __all__ = [
     "DEFAULT_SEO_RULES",
+    "AspectHint",
     "ImageInput",
     "ItemSpecific",
     "ListingContext",

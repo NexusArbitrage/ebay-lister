@@ -50,7 +50,7 @@ from app.core.exceptions import ValidationAppError
 from app.db.enums import EbayPolicyType, ListingFormat
 from app.models.ebay import EbayPolicy
 from app.services import settings_service
-from app.services.ebay import metadata
+from app.services.ebay import metadata, taxonomy
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard for typing only
     from app.models.photo import Photo
@@ -261,6 +261,7 @@ def build_inventory_item_payload(
     *,
     settings: Settings | None = None,
     conditions: Sequence[metadata.ConditionOption] | None = None,
+    aspect_constraints: Sequence[taxonomy.AspectConstraint] | None = None,
 ) -> dict[str, Any]:
     """The ``InventoryItem`` for stage 1 (``bulkCreateOrReplaceInventoryItem``).
 
@@ -281,6 +282,12 @@ def build_inventory_item_payload(
     part number is paired with ``Does not apply`` rather than sent alone. Both values are also
     mirrored into ``aspects`` — where Brand is usually a *required* aspect — without
     overwriting a key the reviewer already filled in under a different case.
+
+    ``aspect_constraints`` is the leaf category's cached aspect list. When one is passed, every
+    ``SELECTION_ONLY`` value is rewritten to eBay's own spelling (``nike`` → ``Nike``); an
+    off-list value is left exactly as written rather than raising, because
+    :func:`app.services.approval_service.check_item_specifics` has already refused the item and a
+    payload built here must still be inspectable in eBay's own error message.
     """
     resolved = settings or get_settings()
     aspects = normalise_aspects(product.item_specifics)
@@ -289,6 +296,8 @@ def build_inventory_item_payload(
         _mirror_aspect(aspects, "Brand", brand)
     if mpn:
         _mirror_aspect(aspects, "MPN", mpn)
+    if aspect_constraints:
+        aspects = taxonomy.canonicalise_values(aspect_constraints, aspects)
 
     body: dict[str, Any] = {
         "title": (product.title or "").strip(),

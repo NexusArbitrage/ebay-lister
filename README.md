@@ -372,6 +372,46 @@ one fully, and approves it for Step 6 to publish. Every call it makes is local.
 * `/stats` reports the live per-status counters plus `orphan_photos`, so the dashboard and
   the queue always agree.
 
+## Category-required item specifics (ROADMAP P1)
+
+eBay publishes, per leaf category, which item specifics ("aspects") a listing must carry and
+which of them accept only a fixed set of values. That list is cached in
+`ebay_category_aspects` and used in four places, all **local**: the review form, the approval
+gate, the AI prompt and the published payload.
+
+* **One cache, refreshed on demand.** `GET /api/v1/ebay/categories/{id}/aspects` answers from
+  the cache and syncs once when it is empty (`?refresh=true` always re-fetches). The review and
+  inventory forms call it as soon as a leaf category is picked, so the call budget is one per
+  category, not one per listing. Both editors show a **Refresh** link next to the section
+  heading: it is the escape hatch for a `SELECTION_ONLY` list eBay changed after it was cached.
+* **The form teaches the rules.** Required aspects carry a `req` badge and a
+  `SELECTION_ONLY` aspect becomes a dropdown of eBay's own values (a value the list no longer
+  contains is kept selectable, so an older draft still shows what it says). A hint above the
+  table names the required aspects that are still empty.
+* **Approval blocks what eBay would block.** `approval_service.check_item_specifics` adds an
+  `item_specifics` entry to the same `422 details.fields` map: a required aspect with no value,
+  or a `SELECTION_ONLY` value that is not on eBay's list. Two deliberate leniencies:
+  `Brand` / `MPN` count as answered by `products.brand` / `products.product_code` (the publisher
+  mirrors those columns into the aspects anyway), and an **empty cache skips the check** — a
+  draft stays approvable before anyone has looked the category up, exactly like the category
+  check before the taxonomy sync.
+* **Selection values are sent in eBay's spelling.** The mapper rewrites a case/padding-only
+  mismatch (`nike` → `Nike`) in every payload it builds — publish, retry and the inventory
+  editor — but never raises: an off-list value is left as written so eBay's own error stays
+  legible, while the approval gate is what refuses it.
+* **The inventory drawer inherits all of it.** `PATCH /api/v1/inventory/{id}` validates the
+  edited aspects *before* the row is touched or an eBay call is spent, returning
+  `422 ASPECTS_INVALID` with `details.fields.item_specifics`; the drawer shows that field
+  message instead of the envelope's generic sentence.
+* **The AI is told the vocabulary.** When a product has a category whose aspects are cached,
+  the prompt gains a bounded block (≤ 25 aspects, ≤ 15 values each) listing required aspects and
+  selection-only values, so a draft arrives with the right aspect names and on-list values. The
+  aspects are part of `input_hash`, so picking a category — or refreshing its list — invalidates
+  the cached draft instead of silently reusing one written blind.
+* **Known limitation:** the first ingest of a photo set has no category, so that first draft has
+  no aspect hints. Picking a leaf category in the review form warms the cache at no extra eBay
+  cost, and *Regenerate* then produces the category-aware draft.
+
 ## R2 hosting + eBay publishing (Step 6)
 
 `/publish` is the only page that can spend money, so it is built around one number:

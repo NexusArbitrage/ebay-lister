@@ -9,10 +9,18 @@ from app.core.exceptions import ValidationAppError
 from app.db.base import session_scope
 from app.db.enums import EbayPolicyType
 from app.models.ebay import EbayPolicy
-from app.services.ebay import mapper, metadata
+from app.services.ebay import mapper, metadata, taxonomy
 from app.services.ebay.metadata import ConditionOption
 
 from ebay_factory import make_settings
+
+#: A required, selection-only brand rule — the shape most clothing categories publish.
+BRAND_CONSTRAINT = taxonomy.AspectConstraint(
+    name="Brand",
+    is_required=True,
+    selection_only=True,
+    allowed_values=("Nike", "Adidas"),
+)
 
 
 def _product(**overrides: object) -> SimpleNamespace:
@@ -163,6 +171,33 @@ def test_inventory_payload_sends_the_product_code_as_the_mpn() -> None:
     assert payload["product"]["brand"] == "Screen Stars"
     assert payload["product"]["mpn"] == "774920"
     assert payload["product"]["aspects"]["MPN"] == ["774920"]
+
+
+def test_inventory_payload_canonicalises_a_selection_only_value() -> None:
+    """eBay matches its own list exactly, so a lowercase answer must be sent as ``Nike``."""
+    payload = mapper.build_inventory_item_payload(
+        _product(brand=None, product_code=None, item_specifics={"brand": "nike"}),
+        [],
+        settings=make_settings(),
+        aspect_constraints=[BRAND_CONSTRAINT],
+    )
+
+    aspects = payload["product"]["aspects"]
+    assert aspects["brand"] == ["Nike"]
+    # The mirror does not duplicate a key the reviewer already filled in.
+    assert "Brand" not in aspects
+
+
+def test_inventory_payload_leaves_an_off_list_value_as_written() -> None:
+    """The mapper never raises — ``check_item_specifics`` is what refuses the listing."""
+    payload = mapper.build_inventory_item_payload(
+        _product(brand=None, product_code=None, item_specifics={"brand": "Puma"}),
+        [],
+        settings=make_settings(),
+        aspect_constraints=[BRAND_CONSTRAINT],
+    )
+
+    assert payload["product"]["aspects"]["brand"] == ["Puma"]
 
 
 def test_inventory_payload_reads_brand_and_mpn_from_item_specifics_case_insensitively() -> None:
