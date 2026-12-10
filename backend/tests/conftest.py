@@ -233,6 +233,22 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
         prompt_service.seed_default_template(db)
 
 
+@pytest.fixture(autouse=True)
+def reset_ebay_condition_cache(migrated_db_path: Path) -> Iterator[None]:
+    """Drop the in-process Sell Metadata cache after every test.
+
+    ``app.services.ebay.metadata`` keeps each category's allowed condition grades in memory
+    (that is what lets the mapper validate with no network call). It is process-wide state, so
+    the SQLite reset above would not touch it — a test that warms category ``15687`` must not
+    change what the next test publishes.
+    """
+    yield
+
+    from app.services.ebay import metadata
+
+    metadata.reset_condition_cache()
+
+
 def _clear_photo_tree() -> None:
     """Remove ingested photos, derived images and leftovers from the test inbox.
 

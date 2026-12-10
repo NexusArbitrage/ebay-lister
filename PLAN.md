@@ -595,6 +595,7 @@ Failures return `422` with a per-field `details` map the UI renders inline. `sto
 | GET | `/api/v1/ebay/policies` | cached policies by type | 0 |
 | GET | `/api/v1/ebay/categories?q=` | cached category search for the UI picker | 0 |
 | GET | `/api/v1/ebay/categories/{category_id}/aspects` | cached aspects + allowed values | 0 (auto-syncs once if missing) |
+| GET | `/api/v1/ebay/categories/{category_id}/conditions` | Sell Metadata's `get_item_condition_policies` → allowed grades + labels | 0 (1 per leaf category, then cached) |
 
 ### 4.7b Inventory management (`/inventory`)
 The read side is local; the write side is priced per action.

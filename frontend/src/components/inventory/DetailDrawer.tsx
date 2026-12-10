@@ -23,12 +23,13 @@ import type {
 import { ItemSpecificsEditor } from "../review/ItemSpecificsEditor";
 import { MoneyInput } from "../review/MoneyInput";
 import {
-  CONDITION_OPTIONS,
   DEFAULT_CONDITION_CODE,
   TITLE_MAX_CHARS,
   cleanSpecifics,
+  conditionOptionsWithSelection,
   emptyToNull,
 } from "../review/reviewOptions";
+import { useConditionOptions } from "../review/useConditionOptions";
 import { STATE_LABELS, STATE_TONES } from "./stateStyles";
 
 interface FormState {
@@ -191,6 +192,20 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
 
   const update = <K extends keyof FormState,>(key: K, value: FormState[K]) =>
     setForm((current) => ({ ...current, [key]: value }));
+
+  // The category's real condition list (Sell Metadata). Picking a category here is what warms
+  // the backend's publish-time check; the presets stand in while the answer is unknown.
+  const conditions = useConditionOptions(form.categoryId);
+  const conditionOptions = conditionOptionsWithSelection(
+    conditions.options,
+    form.conditionCode,
+  );
+  const conditionHint = conditions.loading
+    ? "Loading this category's eBay conditions…"
+    : conditions.message ??
+      (conditions.source === "ebay"
+        ? "Only the grades this category accepts are listed."
+        : undefined);
 
   const save = async () => {
     if (!detail) return;
@@ -363,13 +378,13 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
                 </Field>
 
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <Field label="Condition">
+                  <Field label="Condition" hint={conditionHint}>
                     <select
                       value={form.conditionCode}
                       onChange={(event) => update("conditionCode", event.target.value)}
                       className={INPUT_CLASS}
                     >
-                      {CONDITION_OPTIONS.map((option) => (
+                      {conditionOptions.map((option) => (
                         <option key={option.value} value={option.value}>
                           {option.label}
                         </option>

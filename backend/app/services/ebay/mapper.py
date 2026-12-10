@@ -28,11 +28,16 @@ Deliberate details:
   accepts for a product that genuinely has neither.
 * Policy ids resolve **cache → ``app_settings`` → env**; a missing one is a local ``422``,
   raised before any eBay call is spent.
+* ``condition`` is checked against the leaf category's **allowed grades** from the Sell
+  Metadata cache (:mod:`app.services.ebay.metadata`, 0 calls here): a granular used grade the
+  category does not publish is collapsed to ``USED_EXCELLENT`` (``3000``, eBay's "Used") when
+  that *is* allowed, and anything else fails as a field-mapped ``422`` naming the permitted
+  conditions — instead of eBay rejecting the whole bulk batch with ``25002``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
@@ -45,6 +50,7 @@ from app.core.exceptions import ValidationAppError
 from app.db.enums import EbayPolicyType, ListingFormat
 from app.models.ebay import EbayPolicy
 from app.services import settings_service
+from app.services.ebay import metadata
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard for typing only
     from app.models.photo import Photo
@@ -68,6 +74,8 @@ MISSING_PRICE_CODE = "PRICE_MISSING"
 MISSING_SKU_CODE = "SKU_MISSING"
 MISSING_DESCRIPTION_CODE = "DESCRIPTION_MISSING"
 INVALID_CATEGORY_CODE = "CATEGORY_INVALID"
+#: The category does not publish the chosen grade and cannot fall back either.
+CONDITION_NOT_LISTED_CODE = "CONDITION_NOT_LISTED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,6 +260,7 @@ def build_inventory_item_payload(
     photo_urls: Iterable[str],
     *,
     settings: Settings | None = None,
+    conditions: Sequence[metadata.ConditionOption] | None = None,
 ) -> dict[str, Any]:
     """The ``InventoryItem`` for stage 1 (``bulkCreateOrReplaceInventoryItem``).
 
@@ -260,8 +269,11 @@ def build_inventory_item_payload(
     the request") when either is missing from any item, so a blank SKU becomes a local
     field-mapped ``422`` and the locale is derived from the marketplace (``en_GB``).
 
-    ``condition`` comes from the review UI (defaulting to ``EBAY_DEFAULT_CONDITION``),
-    quantity from the product (always 1 in Phase 1, D17) and the description is passed
+    ``condition`` comes from the review UI (defaulting to ``EBAY_DEFAULT_CONDITION``) and is
+    reconciled with what the leaf category publishes — see :func:`resolve_condition`. The
+    allowed grades are read from the Sell Metadata cache unless ``conditions`` is passed (an
+    empty sequence means "eBay published nothing for this category", which skips the check).
+    Quantity comes from the product (always 1 in Phase 1, D17) and the description is passed
     through untouched.
 
     ``brand`` and ``mpn`` are resolved together (see :func:`resolve_brand_and_mpn`): eBay's
@@ -290,15 +302,74 @@ def build_inventory_item_payload(
         body[MPN_KEY] = mpn
     body["aspects"] = aspects
 
+    category_id = str(product.category_id or "").strip()
+    allowed = (
+        conditions
+        if conditions is not None
+        else metadata.cached_conditions(resolved.ebay_marketplace_id, category_id)
+    )
+    condition = resolve_condition(
+        (product.condition_code or resolved.ebay_default_condition),
+        allowed,
+        category_id=category_id,
+    )
+
     return {
         "sku": require_sku(product),
         "locale": resolved.ebay_item_locale,
         "product": body,
-        "condition": (product.condition_code or resolved.ebay_default_condition).strip(),
+        "condition": condition,
         "availability": {
             "shipToLocationAvailability": {"quantity": max(1, int(product.quantity or 1))}
         },
     }
+
+
+def resolve_condition(
+    code: str | None,
+    conditions: Sequence[metadata.ConditionOption] | None = None,
+    *,
+    category_id: str = "",
+) -> str:
+    """The grade eBay will actually accept, or a ``422`` naming the permits of the category.
+
+    Two things happen here, both **locally** (the allowed list is already cached):
+
+    * a grade the category publishes is sent untouched;
+    * a granular used grade it does not publish (``USED_VERY_GOOD`` / ``USED_GOOD`` /
+      ``USED_ACCEPTABLE``) is collapsed to ``USED_EXCELLENT`` (``3000`` — eBay's plain "Used")
+      when the category allows that. Many leaf categories publish only ``1000``/``3000``, and
+      "Good" → "Used" is a *downgrade* of the claim, never an upgrade, so it cannot
+      misdescribe the item.
+    * anything else is a field-mapped ``422`` that lists the permitted conditions, because
+      eBay would otherwise reject the whole bulk batch with ``25002`` and name no SKU.
+
+    An unknown category (``conditions is None``/empty) skips all of it: publishing must keep
+    working before anyone has opened the conditions lookup for that category.
+    """
+    requested = str(code or "").strip()
+    if not conditions or not requested:
+        return requested
+
+    allowed = {option.condition_code for option in conditions}
+    if requested in allowed:
+        return requested
+    if requested in metadata.COLLAPSIBLE_USED_ENUMS and metadata.USED_EXCELLENT_ENUM in allowed:
+        return metadata.USED_EXCELLENT_ENUM
+
+    permitted = metadata.describe_conditions(list(conditions))
+    where = f"category {category_id}" if category_id else "this category"
+    raise ValidationAppError(
+        f"eBay does not accept the condition '{requested}' in {where}. "
+        f"It allows: {permitted}.",
+        code=CONDITION_NOT_LISTED_CODE,
+        details={
+            "fields": {"condition_code": f"Pick one of: {permitted}."},
+            "category_id": category_id,
+            "requested": requested,
+            "allowed": [option.as_dict() for option in conditions],
+        },
+    )
 
 
 def resolve_brand_and_mpn(
@@ -506,6 +577,7 @@ def normalise_aspects(item_specifics: dict[str, Any] | None) -> dict[str, list[s
 __all__ = [
     "BRAND_ASPECT_NAMES",
     "BRAND_KEY",
+    "CONDITION_NOT_LISTED_CODE",
     "DEFAULT_POLICIES_KEY",
     "INVALID_CATEGORY_CODE",
     "MISSING_DESCRIPTION_CODE",
@@ -529,5 +601,6 @@ __all__ = [
     "require_description",
     "require_sku",
     "resolve_brand_and_mpn",
+    "resolve_condition",
     "resolve_policies",
 ]

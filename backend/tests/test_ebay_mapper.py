@@ -9,7 +9,8 @@ from app.core.exceptions import ValidationAppError
 from app.db.base import session_scope
 from app.db.enums import EbayPolicyType
 from app.models.ebay import EbayPolicy
-from app.services.ebay import mapper
+from app.services.ebay import mapper, metadata
+from app.services.ebay.metadata import ConditionOption
 
 from ebay_factory import make_settings
 
@@ -206,6 +207,89 @@ def test_inventory_payload_falls_back_to_the_default_condition() -> None:
     )
 
     assert payload["condition"] == "USED_EXCELLENT"
+
+
+# --------------------------------------------------------------------------- #
+# Condition vs the leaf category's allowed grades (Sell Metadata)
+# --------------------------------------------------------------------------- #
+#: What a category that publishes only "New" and eBay's single "Used" bucket allows.
+NEW_AND_USED: list[ConditionOption] = [
+    ConditionOption(condition_id=1000, condition_code="NEW", label="New"),
+    ConditionOption(condition_id=3000, condition_code="USED_EXCELLENT", label="Used"),
+]
+
+
+@pytest.mark.parametrize("code", ["USED_VERY_GOOD", "USED_GOOD", "USED_ACCEPTABLE"])
+def test_inventory_payload_collapses_a_granular_used_grade_to_ebays_used(code: str) -> None:
+    """Categories with a single used grade would reject ``USED_GOOD`` with eBay's ``25002``."""
+    payload = mapper.build_inventory_item_payload(
+        _product(condition_code=code),
+        [],
+        settings=make_settings(),
+        conditions=NEW_AND_USED,
+    )
+
+    assert payload["condition"] == "USED_EXCELLENT"
+
+
+def test_inventory_payload_keeps_a_condition_the_category_publishes() -> None:
+    payload = mapper.build_inventory_item_payload(
+        _product(condition_code="USED_GOOD"),
+        [],
+        settings=make_settings(),
+        conditions=[*NEW_AND_USED, ConditionOption(5000, "USED_GOOD", "Used - good")],
+    )
+
+    assert payload["condition"] == "USED_GOOD"
+
+
+def test_inventory_payload_rejects_a_condition_the_category_does_not_publish() -> None:
+    """No silent guess: the local ``422`` names the permits instead of eBay naming nothing."""
+    with pytest.raises(ValidationAppError) as excinfo:
+        mapper.build_inventory_item_payload(
+            _product(condition_code="FOR_PARTS_OR_NOT_WORKING"),
+            [],
+            settings=make_settings(),
+            conditions=NEW_AND_USED,
+        )
+
+    error = excinfo.value
+    assert error.code == mapper.CONDITION_NOT_LISTED_CODE
+    assert "New (1000), Used (3000)" in error.message
+    assert "15687" in error.message
+    assert error.details["fields"]["condition_code"] == "Pick one of: New (1000), Used (3000)."
+    assert error.details["allowed"] == [
+        {"condition_id": 1000, "condition_code": "NEW", "label": "New"},
+        {"condition_id": 3000, "condition_code": "USED_EXCELLENT", "label": "Used"},
+    ]
+
+
+def test_condition_mapping_reads_the_cached_conditions_for_that_category() -> None:
+    """The publish path passes no ``conditions``: it uses the warmed Sell Metadata cache."""
+    settings = make_settings()
+    metadata.remember_conditions(settings.ebay_marketplace_id, "9355", NEW_AND_USED)
+
+    mapped = mapper.build_inventory_item_payload(
+        _product(category_id="9355", condition_code="USED_GOOD"), [], settings=settings
+    )
+    untouched = mapper.build_inventory_item_payload(
+        _product(category_id="15690", condition_code="USED_GOOD"), [], settings=settings
+    )
+
+    assert mapped["condition"] == "USED_EXCELLENT"
+    # An unknown category is never guessed at: publishing keeps working before the lookup ran.
+    assert untouched["condition"] == "USED_GOOD"
+
+
+def test_condition_mapping_is_skipped_when_ebay_published_nothing() -> None:
+    payload = mapper.build_inventory_item_payload(
+        _product(condition_code="USED_GOOD"),
+        [],
+        settings=make_settings(),
+        conditions=[],
+    )
+
+    assert payload["condition"] == "USED_GOOD"
 
 
 # --------------------------------------------------------------------------- #

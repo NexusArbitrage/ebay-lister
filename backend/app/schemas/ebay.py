@@ -117,6 +117,24 @@ class EbayAspectListResponse(BaseModel):
         return [aspect.aspect_name for aspect in self.items if aspect.is_required]
 
 
+class EbayConditionRead(BaseModel):
+    """One condition grade a leaf category accepts (Sell Metadata ``itemConditions``)."""
+
+    condition_id: int = Field(description="eBay's conditionId, e.g. 3000")
+    condition_code: str = Field(description="Inventory API ConditionEnum, e.g. USED_EXCELLENT")
+    label: str = Field(description="eBay's own wording for it, e.g. 'Used'")
+
+
+class EbayConditionListResponse(BaseModel):
+    """``GET /api/v1/ebay/categories/{id}/conditions`` — what the dropdown may offer."""
+
+    category_id: str
+    marketplace_id: str
+    items: list[EbayConditionRead] = Field(default_factory=list)
+    #: ``False`` when eBay published nothing (or has not been asked yet) — the UI shows presets.
+    cached: bool = False
+
+
 class CategorySyncRequest(BaseModel):
     """Body for ``POST /api/v1/ebay/sync/categories`` (omitting ``tree_id`` auto-detects)."""
 

@@ -55,6 +55,8 @@ TREE_ID_PATH = "/commerce/taxonomy/v1/get_default_category_tree_id"
 TREE_PATH = "/commerce/taxonomy/v1/category_tree/"
 ASPECTS_PATH = "/commerce/taxonomy/v1/category_tree/0/get_item_aspects_for_category"
 LOCATION_PATH = "/sell/inventory/v1/location"
+#: Sell Metadata item-condition policies (the Condition dropdown's source of truth).
+CONDITIONS_SUFFIX = "/get_item_condition_policies"
 
 #: Inventory-management paths (the Inventory tab): the item collection, the single item, the
 #: one-call price/quantity update, offer withdrawal and the orders feed.
@@ -118,6 +120,23 @@ ITEM_ASPECTS: dict[str, Any] = {
             },
             "aspectValues": [],
         },
+    ]
+}
+
+#: Sell Metadata's answer for a leaf category that publishes only New / Used / For parts —
+#: the shape that makes ``USED_GOOD`` invalid (eBay's ``25002``) and ``3000`` the only used
+#: grade. ``conditionDescription`` is eBay's own display text, which the dropdown shows.
+ITEM_CONDITIONS: dict[str, Any] = {
+    "itemConditionPolicies": [
+        {
+            "categoryId": "15687",
+            "categoryTreeId": "0",
+            "itemConditions": [
+                {"conditionId": 1000, "conditionDescription": "New"},
+                {"conditionId": 3000, "conditionDescription": "Used"},
+                {"conditionId": 7000, "conditionDescription": "For parts or not working"},
+            ],
+        }
     ]
 }
 
@@ -201,6 +220,10 @@ class FakeEbay:
     token_rejects_commerce_scope: bool = False
     #: When set, every Commerce Taxonomy path answers with this status code (default: normal).
     taxonomy_failure_status: int | None = None
+    #: When set, Sell Metadata's ``get_item_condition_policies`` answers with this status code.
+    metadata_failure_status: int | None = None
+    #: The condition policy body ``get_item_condition_policies`` serves.
+    item_conditions: dict[str, Any] = field(default_factory=lambda: dict(ITEM_CONDITIONS))
     #: When set, the *whole* ``bulk_create_offer`` call fails with this status code (no
     #: per-item results) — the shape eBay uses for a payload it rejects outright.
     offer_failure_status: int | None = None
@@ -276,6 +299,15 @@ class FakeEbay:
             if request.url.path.endswith(OFFERS_PATH)
         ]
 
+    @property
+    def condition_lookups(self) -> list[dict[str, str]]:
+        """Query parameters of every Sell Metadata condition-policy request."""
+        return [
+            dict(request.url.params)
+            for request in self.requests
+            if request.url.path.endswith(CONDITIONS_SUFFIX)
+        ]
+
     # -- transport ------------------------------------------------------- #
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -323,6 +355,8 @@ class FakeEbay:
                 self.taxonomy_failure_status,
                 json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
             )
+        if path.endswith(CONDITIONS_SUFFIX):
+            return self._item_conditions()
         if path.endswith(INVENTORY_PATH):
             return self._inventory(body)
         if path.endswith(OFFER_PATH):
@@ -360,6 +394,15 @@ class FakeEbay:
         )
 
     # -- endpoint implementations ---------------------------------------- #
+    def _item_conditions(self) -> httpx.Response:
+        """``get_item_condition_policies`` — the grades one leaf category accepts."""
+        if self.metadata_failure_status is not None:
+            return httpx.Response(
+                self.metadata_failure_status,
+                json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
+            )
+        return httpx.Response(200, json=self.item_conditions)
+
     def _inventory(self, body: dict[str, Any]) -> httpx.Response:
         responses = []
         for item in body.get("requests", []):
@@ -574,12 +617,14 @@ __all__ = [
     "BULK_PRICE_QUANTITY_PATH",
     "CATEGORY_TREE",
     "COMMERCE_SCOPE",
+    "CONDITIONS_SUFFIX",
     "FULFILLMENT_POLICIES",
     "FULFILLMENT_PATH",
     "FakeEbay",
     "INVENTORY_ITEM_PATH",
     "INVENTORY_PATH",
     "ITEM_ASPECTS",
+    "ITEM_CONDITIONS",
     "ITEM_ERROR",
     "LOCATION_PATH",
     "MISSING_SKU_ERROR",

@@ -13,7 +13,8 @@ import { CategoryPicker } from "./CategoryPicker";
 import { ItemSpecificsEditor } from "./ItemSpecificsEditor";
 import { MoneyInput } from "./MoneyInput";
 import type { ListingForm } from "./listingForm";
-import { CONDITION_OPTIONS, TITLE_MAX_CHARS } from "./reviewOptions";
+import { TITLE_MAX_CHARS, conditionOptionsWithSelection } from "./reviewOptions";
+import { useConditionOptions } from "./useConditionOptions";
 
 interface ListingEditorProps {
   product: ProductDetail;
@@ -70,6 +71,13 @@ export function ListingEditor({
       : titleLength > TITLE_MAX_CHARS - 10
         ? "text-amber-600"
         : "text-slate-400";
+  // eBay only accepts the grades the picked leaf category publishes; the list is fetched per
+  // category (0 calls once cached) and the presets stand in while it is unknown.
+  const conditions = useConditionOptions(form.categoryId);
+  const conditionOptions = conditionOptionsWithSelection(
+    conditions.options,
+    form.conditionCode,
+  );
 
   return (
     <div className="flex flex-col gap-4">
@@ -256,12 +264,23 @@ export function ListingEditor({
               ].join(" ")}
             >
               <option value="">Choose a condition…</option>
-              {CONDITION_OPTIONS.map((option) => (
+              {conditionOptions.map((option) => (
                 <option key={option.value} value={option.value}>
                   {option.label}
                 </option>
               ))}
             </select>
+            {conditions.loading ? (
+              <span className="font-normal text-slate-400">
+                Loading eBay&apos;s conditions for this category…
+              </span>
+            ) : conditions.message ? (
+              <span className="font-normal text-slate-500">{conditions.message}</span>
+            ) : conditions.source === "ebay" ? (
+              <span className="font-normal text-slate-400">
+                Only the grades this category accepts are listed.
+              </span>
+            ) : null}
             <FieldError message={fieldErrors.condition_code} />
           </label>
 

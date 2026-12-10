@@ -198,6 +198,7 @@ data/
 | GET | `/api/v1/ebay/policies` | cached policies + the ids the publisher would use | 0 |
 | GET | `/api/v1/ebay/categories?q=&leaf_only=` | cached category search for the review picker | 0 |
 | GET | `/api/v1/ebay/categories/{category_id}/aspects` | cached aspects (auto-syncs once when missing and credentials exist) | 0–1 |
+| GET | `/api/v1/ebay/categories/{category_id}/conditions` | Sell Metadata's allowed condition grades + eBay's labels (cached per marketplace/category) | 0–1 |
 
 **Inventory management (Step 7)**
 
@@ -428,6 +429,13 @@ Everything above is also a button on `/settings`: **Test R2 Storage**, **Refresh
   no part number is paired with `Does not apply` and both are mirrored into `aspects`, so a
   listing never fails on a missing or unpairable Brand/MPN. A product with neither sends neither
   key.
+* **The condition must be one the leaf category publishes.** Many categories offer only
+  `New (1000)` and a single `Used (3000)`; sending `USED_GOOD` there is eBay's `25002` ("invalid
+  condition") on the *whole* batch. `GET /api/v1/ebay/categories/{id}/conditions` reads Sell
+  Metadata's `get_item_condition_policies` once per category (and feeds the Condition dropdown in
+  both editors), and the mapper then collapses a granular used grade (`USED_VERY_GOOD`,
+  `USED_GOOD`, `USED_ACCEPTABLE`) to `USED_EXCELLENT` when `3000` is allowed. Anything else is a
+  local `422` that lists the permitted grades — before a single call is spent.
 * **Dry run** walks steps 1–5 in memory — validation, policy resolution, both payloads, the
   chunk plan — and finishes with `actual == estimated` and **zero** HTTP requests.
 * **Per-item isolation (`D12`)**: one rejected item becomes `PUBLISH_FAILED` with eBay's own
@@ -595,7 +603,8 @@ before the first label from the orphan tray on `/ingest`.
 - ≤ **25** items per eBay bulk call (chunking is automatic).
 - ≤ **12** images per listing.
 - Listings are **fixed-price, quantity 1** (unique physical items).
-- Category comes from the cached category tree; item aspects are fetched on demand.
+- Category comes from the cached category tree; item aspects and the category's allowed
+  condition grades are fetched on demand (once per category).
 - `storage_bin` is optional and **local only** — it is never sent to eBay.
 
 ## Roadmap

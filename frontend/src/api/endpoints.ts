@@ -50,6 +50,7 @@ import type {
   EbayAspectListResponse,
   EbayAuthStatus,
   EbayCategorySearchResponse,
+  EbayConditionListResponse,
   EbayPolicyListResponse,
   EbayTokenRefresh,
   PolicySyncResponse,
@@ -480,6 +481,23 @@ export const ebayApi = {
         refresh ? "?refresh=true" : ""
       }`,
       { timeoutMs: 60_000 },
+    ),
+
+  /**
+   * The grades eBay actually accepts in one leaf category (Sell Metadata).
+   *
+   * Costs at most one eBay call per category — the backend caches the answer — and the review
+   * UI calls it as soon as a leaf category is picked, so publishing then validates locally.
+   */
+  conditions: (
+    categoryId: string,
+    { refresh = false, signal }: { refresh?: boolean; signal?: AbortSignal } = {},
+  ): Promise<EbayConditionListResponse> =>
+    request<EbayConditionListResponse>(
+      `/ebay/categories/${encodeURIComponent(categoryId)}/conditions${
+        refresh ? "?refresh=true" : ""
+      }`,
+      { signal, timeoutMs: 20_000 },
     ),
 };
 

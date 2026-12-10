@@ -5,7 +5,10 @@ Split into three groups, each with a different call cost — the whole point of 
 * ``/ebay/auth/*`` — 0 calls to read status, 1 call to force a refresh;
 * ``/ebay/sync/*`` — 3 calls (policies), 1–2 calls (category tree), n calls (aspects, ≤ 10);
 * ``/ebay/policies``, ``/ebay/categories``, ``/ebay/categories/{id}/aspects`` — 0 calls,
-  served entirely from the local cache so the review UI's picker is free to type into.
+  served entirely from the local cache so the review UI's picker is free to type into;
+* ``/ebay/categories/{id}/conditions`` — 0 calls once cached, at most 1 per leaf category:
+  Sell Metadata's ``get_item_condition_policies`` is what tells the Condition dropdown which
+  grades eBay actually accepts there.
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ from app.schemas.ebay import (
     EbayAuthStatusResponse,
     EbayCategoryRead,
     EbayCategorySearchResponse,
+    EbayConditionListResponse,
+    EbayConditionRead,
     EbayPolicyListResponse,
     EbayPolicyRead,
     EbayTokenRefreshResponse,
@@ -33,7 +38,7 @@ from app.schemas.ebay import (
     PolicySyncResponse,
 )
 from app.services import settings_service
-from app.services.ebay import account, locations, mapper, taxonomy
+from app.services.ebay import account, locations, mapper, metadata, taxonomy
 
 router = APIRouter(tags=["ebay"])
 
@@ -272,6 +277,43 @@ def category_aspects(
         category_id=str(category_id),
         items=[EbayAspectRead.model_validate(aspect) for aspect in aspects],
         cached=bool(aspects),
+    )
+
+
+@router.get(
+    "/ebay/categories/{category_id}/conditions",
+    response_model=EbayConditionListResponse,
+    summary="Allowed item conditions for a leaf category (≤ 1 eBay call, then cached)",
+)
+def category_conditions(
+    category_id: str,
+    settings: SettingsDep,
+    client: EbayClientDep,
+    refresh: bool = Query(False, description="Re-fetch from eBay even when cached"),
+) -> EbayConditionListResponse:
+    """Sell Metadata's ``get_item_condition_policies`` for one leaf category.
+
+    The review UI calls this as soon as a leaf category is picked, which is also what warms
+    the mapper's pre-flight check: publishing a grade the category does not publish is a
+    ``25002`` on the whole bulk batch, so the list is fetched once per category, not per
+    listing. ``cached: false`` with no items means eBay published nothing (or this install has
+    no credentials yet) — the dropdown then keeps its preset grades.
+    """
+    options = metadata.get_item_conditions(
+        client, category_id, settings=settings, refresh=refresh
+    )
+    return EbayConditionListResponse(
+        category_id=str(category_id),
+        marketplace_id=settings.ebay_marketplace_id,
+        items=[
+            EbayConditionRead(
+                condition_id=option.condition_id,
+                condition_code=option.condition_code,
+                label=option.label,
+            )
+            for option in options
+        ],
+        cached=bool(options),
     )
 
 

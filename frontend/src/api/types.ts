@@ -757,6 +757,26 @@ export interface EbayAspectListResponse {
   cached: boolean;
 }
 
+/**
+ * One condition grade a leaf category accepts (`GET /ebay/categories/{id}/conditions`).
+ *
+ * `condition_id` is eBay's `conditionId` (3000 = "Used"), `condition_code` the Inventory API
+ * `ConditionEnum` the publisher sends, and `label` eBay's own wording for it.
+ */
+export interface EbayCondition {
+  condition_id: number;
+  condition_code: string;
+  label: string;
+}
+
+export interface EbayConditionListResponse {
+  category_id: string;
+  marketplace_id: string;
+  items: EbayCondition[];
+  /** `false` when eBay published nothing (or has no credentials): the UI keeps its presets. */
+  cached: boolean;
+}
+
 export interface PolicySyncResponse {
   marketplace_id: string;
   counts: Record<string, number>;
