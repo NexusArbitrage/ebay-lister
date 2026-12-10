@@ -106,6 +106,9 @@ class GeminiVisionProvider:
                 else request.temperature
             ),
             response_mime_type="application/json",
+            # Already sanitised by ``VisionRequest``: the Developer API refuses
+            # ``additionalProperties`` ("only supported in Gemini Enterprise Agent Platform
+            # mode"), so the aspects travel as a list of {name, value} objects.
             response_schema=request.response_schema,
         )
 

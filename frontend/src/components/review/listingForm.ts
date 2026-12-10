@@ -18,6 +18,8 @@ export interface ListingForm {
   productCode: string;
   categoryId: string;
   categoryName: string;
+  /** The full breadcrumb of `categoryId` (`products.category_path`), "" when unknown. */
+  categoryPath: string;
   conditionCode: string;
   priceCents: number | null;
   storageBin: string;
@@ -42,6 +44,7 @@ export function formFromProduct(product: ProductDetail): ListingForm {
     productCode: product.product_code ?? "",
     categoryId: product.category_id ?? "",
     categoryName: product.category_name ?? "",
+    categoryPath: product.category_path ?? "",
     conditionCode: product.condition_code ?? "",
     priceCents: product.price_cents,
     storageBin: product.storage_bin ?? "",
@@ -62,6 +65,7 @@ export function payloadFromForm(form: ListingForm): ProductUpdatePayload {
     product_code: emptyToNull(form.productCode),
     category_id: emptyToNull(form.categoryId),
     category_name: emptyToNull(form.categoryName),
+    category_path: emptyToNull(form.categoryPath),
     condition_code: emptyToNull(form.conditionCode),
     price_cents: form.priceCents,
     storage_bin: emptyToNull(form.storageBin),
@@ -79,6 +83,7 @@ export function isDirty(product: ProductDetail, form: ListingForm): boolean {
   if (saved.productCode !== form.productCode) return true;
   if (saved.categoryId !== form.categoryId) return true;
   if (saved.categoryName !== form.categoryName) return true;
+  if (saved.categoryPath !== form.categoryPath) return true;
   if (saved.conditionCode !== form.conditionCode) return true;
   if (saved.priceCents !== form.priceCents) return true;
   if (saved.storageBin !== form.storageBin) return true;

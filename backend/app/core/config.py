@@ -42,6 +42,72 @@ MARKETPLACE_CONTENT_LANGUAGES: dict[str, str] = {
 #: Default language when the marketplace is not in the table above.
 DEFAULT_CONTENT_LANGUAGE = "en-US"
 
+#: The only currency eBay accepts on an offer for each marketplace. A ``USD`` price on
+#: ``EBAY_GB`` is a guaranteed ``400`` from ``bulk_create_offer`` ("the price currency does not
+#: match the marketplace"), and Phase 1 stores one currency per product, so the marketplace wins.
+MARKETPLACE_CURRENCIES: dict[str, str] = {
+    "EBAY_US": "USD",
+    "EBAY_MOTORS_US": "USD",
+    "EBAY_CA": "CAD",
+    "EBAY_GB": "GBP",
+    "EBAY_IE": "EUR",
+    "EBAY_AU": "AUD",
+    "EBAY_DE": "EUR",
+    "EBAY_AT": "EUR",
+    "EBAY_CH": "CHF",
+    "EBAY_FR": "EUR",
+    "EBAY_IT": "EUR",
+    "EBAY_ES": "EUR",
+    "EBAY_NL": "EUR",
+    "EBAY_HK": "HKD",
+    "EBAY_SG": "SGD",
+}
+
+#: ISO 3166-1 alpha-2 country of each marketplace — used for the inventory location address.
+MARKETPLACE_COUNTRIES: dict[str, str] = {
+    "EBAY_US": "US",
+    "EBAY_MOTORS_US": "US",
+    "EBAY_CA": "CA",
+    "EBAY_GB": "GB",
+    "EBAY_IE": "IE",
+    "EBAY_AU": "AU",
+    "EBAY_DE": "DE",
+    "EBAY_AT": "AT",
+    "EBAY_CH": "CH",
+    "EBAY_FR": "FR",
+    "EBAY_IT": "IT",
+    "EBAY_ES": "ES",
+    "EBAY_NL": "NL",
+    "EBAY_HK": "HK",
+    "EBAY_SG": "SG",
+}
+
+
+def locale_for_body(content_language: str) -> str:
+    """``en-GB`` → ``en_GB``: eBay's two spellings of the same thing.
+
+    ``Content-Language`` wants the hyphenated BCP-47 form, but the Sell Inventory API's
+    ``InventoryItem.locale`` field wants an underscore (``en_GB``). Sending the hyphenated
+    value there — or omitting the field — makes every bulk inventory call fail with
+    *"Valid SKU and locale information are required for all the InventoryItems in the
+    request. (25733)"*, so the conversion lives next to the marketplace table.
+    """
+    return content_language.strip().replace("-", "_")
+
+
+def currency_for_marketplace(marketplace_id: str, fallback: str = "") -> str:
+    """Currency eBay accepts on an offer in ``marketplace_id``; ``fallback`` when unknown.
+
+    ``bulk_create_offer`` rejects the entire batch when ``pricingSummary.price.currency`` is not
+    the marketplace's currency, so the marketplace — not the product row — decides this value.
+    """
+    return MARKETPLACE_CURRENCIES.get(marketplace_id.strip().upper(), fallback.strip().upper())
+
+
+def country_for_marketplace(marketplace_id: str) -> str:
+    """ISO-3166 alpha-2 country of ``marketplace_id`` (``""`` when unknown)."""
+    return MARKETPLACE_COUNTRIES.get(marketplace_id.strip().upper(), "")
+
 
 class Settings(BaseSettings):
     """Runtime configuration for the backend."""
@@ -126,7 +192,15 @@ class Settings(BaseSettings):
     ebay_refresh_token: str = ""
     #: Only used by ``scripts/ebay_oauth_bootstrap.py`` when minting a refresh token.
     ebay_redirect_uri: str = ""
+    #: Offer ``merchantLocationKey``; must name an inventory location on the account. Blank is
+    #: allowed (eBay treats the field as optional) — ``POST /ebay/sync/location`` creates one.
     ebay_merchant_location_key: str = ""
+    ebay_merchant_location_name: str = "Default warehouse"
+    #: Address used when the sync route creates the location; the country defaults to the
+    #: marketplace's own country (``MARKETPLACE_COUNTRIES``) when left blank.
+    ebay_merchant_location_country: str = ""
+    ebay_merchant_location_city: str = ""
+    ebay_merchant_location_postal_code: str = ""
     ebay_fulfillment_policy_id: str = ""
     ebay_payment_policy_id: str = ""
     ebay_return_policy_id: str = ""
@@ -197,6 +271,35 @@ class Settings(BaseSettings):
         return MARKETPLACE_CONTENT_LANGUAGES.get(
             self.ebay_marketplace_id.strip().upper(), DEFAULT_CONTENT_LANGUAGE
         )
+
+    @property
+    def ebay_item_locale(self) -> str:
+        """``InventoryItem.locale`` for ``EBAY_MARKETPLACE_ID`` — ``en_GB``, not ``en-GB``.
+
+        ``bulkCreateOrReplaceInventoryItem`` rejects the whole batch when an item carries no
+        locale ("Valid SKU and locale information are required ... (25733)"), and the body
+        wants an underscore while the ``Content-Language`` header keeps the hyphen.
+        """
+        return locale_for_body(self.ebay_content_language)
+
+    @property
+    def ebay_marketplace_currency(self) -> str:
+        """Currency eBay accepts on an offer for ``EBAY_MARKETPLACE_ID`` (``GBP`` for GB).
+
+        Empty for a marketplace absent from :data:`MARKETPLACE_CURRENCIES`, so the mapper can
+        fall back to the product's own currency instead of guessing.
+        """
+        return currency_for_marketplace(self.ebay_marketplace_id)
+
+    @property
+    def ebay_marketplace_country(self) -> str:
+        """ISO-3166 alpha-2 country of the marketplace (``GB`` for ``EBAY_GB``)."""
+        return country_for_marketplace(self.ebay_marketplace_id)
+
+    @property
+    def ebay_location_country(self) -> str:
+        """Country for the inventory location address: configured, else the marketplace's."""
+        return self.ebay_merchant_location_country.strip().upper() or self.ebay_marketplace_country
 
     @property
     def ebay_configured(self) -> bool:

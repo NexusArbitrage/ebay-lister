@@ -9,6 +9,7 @@ or a session.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import time
@@ -33,6 +34,38 @@ DESCRIPTION_HARD_LIMIT = 8000
 #: Flat string key/value pairs, as eBay item specifics need them.
 ITEM_SPECIFICS_LIMIT = 25
 
+#: JSON Schema keywords that only exist in Gemini's Vertex/Enterprise mode. The **Developer**
+#: API rejects any request carrying one ("additionalProperties is only supported in Gemini
+#: Enterprise Agent Platform mode"), so :func:`sanitise_response_schema` strips them first.
+DEVELOPER_API_UNSUPPORTED_SCHEMA_KEYWORDS = frozenset(
+    {
+        "additionalItems",
+        "additionalProperties",
+        "patternProperties",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+
+#: One eBay aspect on the wire. Gemini's Developer API cannot describe a ``dict[str, str]``
+#: (``additionalProperties`` is Vertex-only), so the model is asked for a list of name/value
+#: objects and :class:`VisionResult` maps them back to ``{aspect: value}``.
+ITEM_SPECIFICS_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "description": (
+        "5-15 eBay aspects, one object per aspect, e.g. a name of Size with a value of L. "
+        "Never one object keyed by aspect name."
+    ),
+    "items": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "eBay aspect name, e.g. Size."},
+            "value": {"type": "string", "description": "Aspect value as text, e.g. L."},
+        },
+        "required": ["name", "value"],
+    },
+}
+
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 
@@ -54,6 +87,20 @@ class VisionProviderError(VisionError):
     code = "VISION_PROVIDER_ERROR"
 
 
+class ItemSpecific(BaseModel):
+    """One eBay aspect exactly as the response schema asks for it.
+
+    Gemini's Developer API cannot describe a ``dict[str, str]`` — a free-form property map is the
+    one thing its schema dialect lacks — so the wire shape is a list of these and
+    :class:`VisionResult` maps them back to ``{aspect: value}`` after validation.
+    """
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    name: str
+    value: str
+
+
 class VisionResult(BaseModel):
     """One listing draft as the model must return it.
 
@@ -62,6 +109,10 @@ class VisionResult(BaseModel):
     second, authoritative gate. ``title`` is clamped rather than rejected: a 90-character
     title is a style problem, not a protocol violation, and the deterministic
     post-processor trims it to ``listing.seo_rules.title_max_chars`` anyway.
+
+    ``item_specifics`` stays a plain ``{aspect: value}`` map because that is what every
+    consumer wants (the product column, the eBay aspect mapper, the review form); the list of
+    :class:`ItemSpecific` objects exists only on the wire, where the Developer API demands it.
     """
 
     model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
@@ -99,11 +150,35 @@ class VisionResult(BaseModel):
     @field_validator("item_specifics", mode="before")
     @classmethod
     def _normalise_specifics(cls, value: Any) -> dict[str, str]:
-        """Flatten whatever the model sent into ``{aspect: string}`` pairs."""
-        if not isinstance(value, dict):
+        """Flatten either wire shape into ``{aspect: string}`` pairs.
+
+        The response schema asks for ``[{"name": "Size", "value": "L"}]``; a template stored
+        before that contract changed — or a model that ignores the guidance — may answer with a
+        plain object instead. Both are accepted, because either one is a usable listing and the
+        only unacceptable outcome is throwing the whole answer away over formatting.
+        """
+        pairs: list[tuple[Any, Any]] = []
+        if isinstance(value, dict):
+            pairs = list(value.items())
+        elif isinstance(value, (list, tuple)):
+            for entry in value:
+                if not isinstance(entry, dict):
+                    continue  # not a pair at all: skip it rather than sink the draft
+                name = entry.get("name")
+                if isinstance(entry.get("value"), (list, tuple)) and str(name or "").strip():
+                    # eBay aspects are often multi-valued; the join below renders the parts.
+                    pairs.append((name, entry["value"]))
+                    continue
+                try:
+                    specific = ItemSpecific.model_validate(entry)
+                except ValidationError:
+                    continue  # a pair without a name or a value
+                pairs.append((specific.name, specific.value))
+        else:
             return {}
+
         specifics: dict[str, str] = {}
-        for raw_key, raw_value in value.items():
+        for raw_key, raw_value in pairs:
             key = " ".join(str(raw_key).split())
             if not key:
                 continue
@@ -149,6 +224,83 @@ class ListingContext:
     photo_count: int = 0
 
 
+def _sanitise_schema_node(node: Any, dropped: list[str], path: str) -> Any:
+    """Recursively rebuild ``node`` without the Developer-API-only keywords."""
+    if isinstance(node, dict):
+        cleaned: dict[str, Any] = {}
+        for key, value in node.items():
+            child = f"{path}.{key}" if path else str(key)
+            if key in DEVELOPER_API_UNSUPPORTED_SCHEMA_KEYWORDS:
+                dropped.append(child)
+                continue
+            cleaned[key] = _sanitise_schema_node(value, dropped, child)
+        return cleaned
+    if isinstance(node, list):
+        return [
+            _sanitise_schema_node(item, dropped, f"{path}[{index}]")
+            for index, item in enumerate(node)
+        ]
+    return node
+
+
+def sanitise_response_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
+    """Return ``schema`` minus the keywords the Gemini Developer API cannot accept.
+
+    ``prompt_templates.response_schema`` is editable and outlives upgrades, so a row seeded by an
+    older version can still describe ``item_specifics`` as
+    ``{"type": "object", "additionalProperties": {"type": "string"}}`` — the exact shape that
+    makes every generation fail with *"additionalProperties is only supported in Gemini
+    Enterprise Agent Platform mode"*. Dropping the key makes the request legal, but the model then
+    has no property names to fill and answers with an empty object (measured live), which is why
+    :func:`prepare_response_schema` also upgrades the aspect node to the list contract.
+
+    A fresh dict is returned; the input is never mutated.
+    """
+    dropped: list[str] = []
+    cleaned = _sanitise_schema_node(schema or {}, dropped, "")
+    if dropped:
+        logger.warning(
+            "Removed schema keyword(s) the Gemini Developer API rejects: %s. Update the stored "
+            "response schema (or re-seed the prompt template) to stop this.",
+            ", ".join(dropped),
+        )
+    return cleaned
+
+
+def _upgrade_item_specifics(schema: dict[str, Any]) -> dict[str, Any]:
+    """Give a pre-array ``item_specifics`` node the canonical list-of-pairs shape.
+
+    A ``prompt_templates`` row seeded before the list contract still describes the aspects as a
+    free-form object. Sanitising makes that request legal, but a schema with no property names
+    leaves the model nothing to fill and it answers with an empty map (measured live), silently
+    costing every listing its aspects. Replacing the node is safe because the old shape cannot be
+    sent at all, and :class:`VisionResult` still accepts an object if a model insists.
+    """
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        return schema
+    node = properties.get("item_specifics")
+    if not isinstance(node, dict) or node.get("type") == "array":
+        return schema
+
+    logger.info("Upgraded a stored item_specifics schema to the list-of-pairs contract")
+    return {
+        **schema,
+        "properties": {**properties, "item_specifics": copy.deepcopy(ITEM_SPECIFICS_SCHEMA)},
+    }
+
+
+def prepare_response_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
+    """Turn a stored/edited schema into one the Gemini Developer API accepts.
+
+    The two steps that make a legacy ``prompt_templates`` row usable: upgrade the aspect node to
+    the list-of-pairs contract, then strip the keywords the Developer API only supports in
+    Vertex/Enterprise mode. Applied by :class:`VisionRequest`, so no provider can be handed a
+    schema that fails before the call is made. The input is never mutated.
+    """
+    return sanitise_response_schema(_upgrade_item_specifics(schema or {}))
+
+
 @dataclass(frozen=True, slots=True)
 class VisionRequest:
     """A fully rendered request — what a provider actually sends."""
@@ -160,6 +312,15 @@ class VisionRequest:
     model: str | None = None
     prompt_version: str | None = None
     temperature: float | None = None
+
+    def __post_init__(self) -> None:
+        """Guarantee the schema is one the Developer API accepts, whoever built the request.
+
+        Preparation happens here rather than in the Gemini adapter so that *every* provider (and
+        every test) sees the same schema, and a stored ``prompt_templates`` row can never cause a
+        request that fails before it is sent.
+        """
+        object.__setattr__(self, "response_schema", prepare_response_schema(self.response_schema))
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,8 +418,11 @@ def summarise_images(images: Sequence[ImageInput]) -> list[int]:
 
 __all__ = [
     "DESCRIPTION_HARD_LIMIT",
+    "DEVELOPER_API_UNSUPPORTED_SCHEMA_KEYWORDS",
     "ITEM_SPECIFICS_LIMIT",
+    "ITEM_SPECIFICS_SCHEMA",
     "ImageInput",
+    "ItemSpecific",
     "ListingContext",
     "TITLE_HARD_LIMIT",
     "VisionError",
@@ -269,7 +433,9 @@ __all__ = [
     "VisionResult",
     "VisionSchemaError",
     "parse_vision_result",
+    "prepare_response_schema",
     "run_with_retries",
+    "sanitise_response_schema",
     "strip_code_fence",
     "summarise_images",
 ]

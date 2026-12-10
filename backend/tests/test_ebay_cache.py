@@ -9,11 +9,14 @@ from app.api.deps import ebay_client_dependency, settings_dependency
 from app.core.exceptions import ValidationAppError
 from app.db.base import session_scope
 from app.db.enums import AspectMode, EbayPolicyType
-from app.services.ebay import account, mapper, taxonomy
+from app.services.ebay import account, locations, mapper, taxonomy
+from app.services.ebay.errors import EbayApiError
+from app.services.ebay.taxonomy import COMMERCE_SCOPE
 
 from ebay_factory import (
     ASPECTS_PATH,
     FULFILLMENT_PATH,
+    LOCATION_PATH,
     PAYMENT_PATH,
     RETURN_PATH,
     TREE_ID_PATH,
@@ -128,6 +131,24 @@ def test_category_sync_flattens_the_tree_in_two_calls() -> None:
         assert by_id["15687"].is_leaf is True
         assert by_id["11450"].is_leaf is False
         assert by_id["9355"].parent_category_id == "0"
+
+
+def test_category_sync_without_the_commerce_scope_says_how_to_fix_it() -> None:
+    settings = make_settings()
+    fake = FakeEbay(taxonomy_failure_status=403)
+    ebay_client = make_client(fake, settings)
+
+    # eBay answers 403 when the token has no ``api_scope`` grant: the message must name the
+    # scope and the one command that fixes it, not just "HTTP 403".
+    with pytest.raises(EbayApiError) as excinfo:
+        with session_scope() as db:
+            taxonomy.sync_categories(db, ebay_client, settings=settings)
+
+    message = str(excinfo.value)
+    assert "403" in message
+    assert COMMERCE_SCOPE in message
+    assert "scripts/ebay_oauth_bootstrap.py" in message
+    assert excinfo.value.details["http_status"] == 403
 
 
 # --------------------------------------------------------------------------- #
@@ -264,3 +285,82 @@ def test_sync_aspects_requires_category_ids(client, ebay) -> None:
 
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "NO_CATEGORIES_SELECTED"
+
+
+# --------------------------------------------------------------------------- #
+# Inventory location (the offer's merchantLocationKey)
+# --------------------------------------------------------------------------- #
+def test_location_sync_creates_the_missing_location_and_stores_its_key(client, ebay) -> None:
+    """A fresh sandbox account has no locations: the key an offer points at must be created."""
+    fake, _ebay_client = ebay
+    fake.existing_locations.clear()
+
+    response = client.post("/api/v1/ebay/sync/location")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["key"] == "default-location"
+    assert body["created"] is True
+    assert body["existing"] == []
+    assert body["address"] == {"country": "US", "city": "New York", "postalCode": "10001"}
+    assert body["stored"] is True
+    # One GET to list, one POST to create — and nothing else.
+    assert fake.count(LOCATION_PATH) == 1
+    assert len(fake.created_locations) == 1
+    created = fake.created_locations[0]
+    assert created["merchantLocationStatus"] == "ENABLED"
+    assert created["locationTypes"] == ["WAREHOUSE"]
+    assert created["name"] == "Test warehouse"
+
+    with session_scope() as db:
+        # The publisher now resolves the location for every offer without an env value.
+        resolved = mapper.resolve_policies(db, make_settings(ebay_merchant_location_key=""))
+    assert resolved.merchant_location_key == "default-location"
+
+    # Second call: it exists, so only the listing call is spent.
+    again = client.post("/api/v1/ebay/sync/location")
+    assert again.status_code == 200, again.text
+    assert again.json()["created"] is False
+    assert again.json()["stored"] is False  # the operator's stored key is never overwritten
+    assert len(fake.created_locations) == 1
+    assert fake.count(LOCATION_PATH) == 2
+
+
+def test_location_sync_reuses_an_existing_location(client, ebay) -> None:
+    fake, _ebay_client = ebay  # ``default-location`` already exists in the fake
+
+    body = client.post("/api/v1/ebay/sync/location").json()
+
+    assert body["created"] is False
+    assert body["existing"] == ["default-location"]
+    assert fake.created_locations == []
+
+
+def test_location_sync_sends_the_marketplace_country_and_explains_a_missing_address() -> None:
+    settings = make_settings(
+        ebay_marketplace_id="EBAY_GB",
+        ebay_merchant_location_key="",
+        ebay_merchant_location_city="",
+        ebay_merchant_location_postal_code="",
+    )
+    fake = FakeEbay()
+    fake.existing_locations.clear()
+    ebay_client = make_client(fake, settings)
+
+    with session_scope() as db:
+        with pytest.raises(ValidationAppError) as excinfo:
+            locations.ensure_merchant_location(db, ebay_client, settings=settings)
+
+    assert excinfo.value.code == locations.MERCHANT_LOCATION_INCOMPLETE_CODE
+    # The country came from the marketplace, so only the two fields to fill in are named.
+    assert set(excinfo.value.details["fields"]) == {"city", "postal_code"}
+    assert fake.created_locations == []  # nothing half-created
+
+    gb = locations.build_location_details(
+        make_settings(
+            ebay_marketplace_id="EBAY_GB",
+            ebay_merchant_location_city="London",
+            ebay_merchant_location_postal_code="SW1A 1AA",
+        )
+    )
+    assert gb["location"]["address"]["country"] == "GB"

@@ -48,17 +48,64 @@ def _photo(
 # --------------------------------------------------------------------------- #
 # Inventory item
 # --------------------------------------------------------------------------- #
-def test_inventory_payload_carries_sku_condition_quantity_and_images() -> None:
+def test_inventory_payload_carries_sku_locale_condition_quantity_and_images() -> None:
     settings = make_settings()
     payload = mapper.build_inventory_item_payload(
         _product(), ["https://cdn.example.com/a.jpg"], settings=settings
     )
 
     assert payload["sku"] == "SKU-0001"
+    # eBay fails the whole bulk call with 25733 when an item has no locale.
+    assert payload["locale"] == "en_US"
     assert payload["condition"] == "USED_GOOD"
     assert payload["availability"]["shipToLocationAvailability"]["quantity"] == 1
     assert payload["product"]["title"] == "Vintage 1994 Band Tee"
     assert payload["product"]["imageUrls"] == ["https://cdn.example.com/a.jpg"]
+
+
+def test_inventory_payload_locale_uses_an_underscore_while_the_header_keeps_its_hyphen() -> None:
+    settings = make_settings(ebay_marketplace_id="EBAY_GB")
+
+    payload = mapper.build_inventory_item_payload(_product(), [], settings=settings)
+
+    assert payload["locale"] == "en_GB"
+    # The JSON body and the header disagree on purpose: eBay wants the underscore only here.
+    assert settings.ebay_content_language == "en-GB"
+
+
+@pytest.mark.parametrize(
+    ("marketplace_id", "locale"),
+    [
+        ("EBAY_US", "en_US"),
+        ("EBAY_GB", "en_GB"),
+        ("EBAY_DE", "de_DE"),
+        ("EBAY_IE", "en_IE"),
+        ("EBAY_UNKNOWN", "en_US"),  # falls back to DEFAULT_CONTENT_LANGUAGE
+    ],
+)
+def test_inventory_payload_locale_follows_the_marketplace(marketplace_id: str, locale: str) -> None:
+    settings = make_settings(ebay_marketplace_id=marketplace_id)
+
+    payload = mapper.build_inventory_item_payload(_product(), [], settings=settings)
+
+    assert payload["locale"] == locale
+
+
+def test_inventory_payload_trims_the_sku() -> None:
+    payload = mapper.build_inventory_item_payload(
+        _product(sku_code="  SKU-0007  "), [], settings=make_settings()
+    )
+
+    assert payload["sku"] == "SKU-0007"
+
+
+@pytest.mark.parametrize("blank", ["", "   ", None])
+def test_inventory_payload_rejects_a_blank_sku(blank: str | None) -> None:
+    with pytest.raises(ValidationAppError) as excinfo:
+        mapper.build_inventory_item_payload(_product(sku_code=blank), [], settings=make_settings())
+
+    assert excinfo.value.code == mapper.MISSING_SKU_CODE
+    assert "sku_code" in excinfo.value.details["fields"]
 
 
 def test_inventory_payload_passes_the_description_through_verbatim() -> None:
@@ -88,6 +135,68 @@ def test_inventory_payload_keeps_an_explicit_brand_aspect() -> None:
 
     assert payload["product"]["aspects"]["brand"] == ["Levi's"]
     assert "Brand" not in payload["product"]["aspects"]
+
+
+def test_inventory_payload_pairs_a_brand_with_a_placeholder_mpn() -> None:
+    """eBay's ``BrandMPN`` rule: a brand without an MPN is rejected, so eBay's wording is used."""
+    payload = mapper.build_inventory_item_payload(
+        _product(brand="Screen Stars", product_code=None, item_specifics={"Type": "T-Shirt"}),
+        [],
+        settings=make_settings(),
+    )
+
+    assert payload["product"]["brand"] == "Screen Stars"
+    assert payload["product"]["mpn"] == "Does not apply"
+    # The pair is mirrored into aspects too, where MPN is a real aspect on many categories.
+    assert payload["product"]["aspects"]["Brand"] == ["Screen Stars"]
+    assert payload["product"]["aspects"]["MPN"] == ["Does not apply"]
+
+
+def test_inventory_payload_sends_the_product_code_as_the_mpn() -> None:
+    payload = mapper.build_inventory_item_payload(
+        _product(brand="  Screen Stars  ", product_code="  774920  "),
+        [],
+        settings=make_settings(),
+    )
+
+    assert payload["product"]["brand"] == "Screen Stars"
+    assert payload["product"]["mpn"] == "774920"
+    assert payload["product"]["aspects"]["MPN"] == ["774920"]
+
+
+def test_inventory_payload_reads_brand_and_mpn_from_item_specifics_case_insensitively() -> None:
+    """An AI draft may fill Brand/MPN in the aspects only — with any casing or padding."""
+    payload = mapper.build_inventory_item_payload(
+        _product(
+            brand=None,
+            product_code=None,
+            item_specifics={"  brand ": "  Nike ", "MpN": ["  ABC-1  "], "Type": "T-Shirt"},
+        ),
+        [],
+        settings=make_settings(),
+    )
+
+    assert payload["product"]["brand"] == "Nike"
+    assert payload["product"]["mpn"] == "ABC-1"
+    # The reviewer's own aspect keys are kept as they were stored (no second "Brand").
+    assert payload["product"]["aspects"]["brand"] == ["Nike"]
+    assert payload["product"]["aspects"]["MpN"] == ["ABC-1"]
+    assert "Brand" not in payload["product"]["aspects"]
+    assert "MPN" not in payload["product"]["aspects"]
+
+
+def test_inventory_payload_omits_brand_and_mpn_when_both_are_blank() -> None:
+    payload = mapper.build_inventory_item_payload(
+        _product(brand=None, product_code=None, item_specifics={"Type": "T-Shirt"}),
+        [],
+        settings=make_settings(),
+    )
+
+    # Both keys are absent, not sent as "": that is the pair eBay accepts for neither.
+    assert "brand" not in payload["product"]
+    assert "mpn" not in payload["product"]
+    assert "Brand" not in payload["product"]["aspects"]
+    assert "MPN" not in payload["product"]["aspects"]
 
 
 def test_inventory_payload_falls_back_to_the_default_condition() -> None:
@@ -135,6 +244,79 @@ def test_offer_payload_rejects_a_missing_price() -> None:
         mapper.build_offer_payload(_product(price_cents=None), policies, settings=make_settings())
 
     assert excinfo.value.code == mapper.MISSING_PRICE_CODE
+
+
+@pytest.mark.parametrize(
+    ("marketplace_id", "currency"),
+    [
+        ("EBAY_US", "USD"),
+        ("EBAY_GB", "GBP"),  # the product row says USD; eBay only accepts GBP here
+        ("EBAY_DE", "EUR"),
+        ("EBAY_IE", "EUR"),
+        ("EBAY_UNKNOWN", "USD"),  # no marketplace currency: the product's own value wins
+    ],
+)
+def test_offer_price_uses_the_currency_the_marketplace_requires(
+    marketplace_id: str, currency: str
+) -> None:
+    policies = mapper.ResolvedPolicies("F", "P", "R", "loc")
+
+    payload = mapper.build_offer_payload(
+        _product(currency="USD"),
+        policies,
+        settings=make_settings(ebay_marketplace_id=marketplace_id),
+    )
+
+    assert payload["pricingSummary"]["price"] == {"value": "24.50", "currency": currency}
+
+
+def test_offer_payload_omits_an_unconfigured_merchant_location() -> None:
+    """eBay rejects ``merchantLocationKey: ""`` for the whole batch; the field is optional."""
+    policies = mapper.ResolvedPolicies("F", "P", "R", "")
+
+    payload = mapper.build_offer_payload(_product(), policies, settings=make_settings())
+
+    assert "merchantLocationKey" not in payload
+
+
+def test_offer_payload_trims_the_merchant_location_and_the_category() -> None:
+    policies = mapper.ResolvedPolicies("F", "P", "R", "  loc-9  ")
+
+    payload = mapper.build_offer_payload(
+        _product(category_id=" 15687 "), policies, settings=make_settings()
+    )
+
+    assert payload["merchantLocationKey"] == "loc-9"
+    assert payload["categoryId"] == "15687"
+
+
+@pytest.mark.parametrize("category_id", ["", "   ", None, "mens-tshirts"])
+def test_offer_payload_rejects_an_invalid_category(category_id: str | None) -> None:
+    policies = mapper.ResolvedPolicies("F", "P", "R", "loc")
+
+    with pytest.raises(ValidationAppError) as excinfo:
+        mapper.build_offer_payload(
+            _product(category_id=category_id), policies, settings=make_settings()
+        )
+
+    assert excinfo.value.code == mapper.INVALID_CATEGORY_CODE
+    assert "category_id" in excinfo.value.details["fields"]
+
+
+@pytest.mark.parametrize("blank", ["", "   ", None])
+def test_a_blank_description_is_a_local_failure_on_both_payloads(blank: str | None) -> None:
+    """``listingDescription`` is required by eBay, so it must never be sent empty."""
+    policies = mapper.ResolvedPolicies("F", "P", "R", "loc")
+    product = _product(description=blank)
+
+    with pytest.raises(ValidationAppError) as offer_error:
+        mapper.build_offer_payload(product, policies, settings=make_settings())
+    assert offer_error.value.code == mapper.MISSING_DESCRIPTION_CODE
+    assert "description" in offer_error.value.details["fields"]
+
+    with pytest.raises(ValidationAppError) as inventory_error:
+        mapper.build_inventory_item_payload(product, [], settings=make_settings())
+    assert inventory_error.value.code == mapper.MISSING_DESCRIPTION_CODE
 
 
 def test_money_value_formats_cents_without_floats() -> None:
@@ -241,4 +423,15 @@ def test_unresolved_policies_are_a_field_mapped_422() -> None:
 
     assert excinfo.value.code == mapper.POLICIES_UNRESOLVED_CODE
     fields = excinfo.value.details["fields"]
-    assert set(fields) == {"fulfillment", "payment", "return", "merchant_location_key"}
+    # The merchant location is *not* in the list: eBay treats merchantLocationKey as optional,
+    # so a blank one must not block a run (the offer simply omits the field).
+    assert set(fields) == {"fulfillment", "payment", "return"}
+
+
+def test_a_blank_merchant_location_resolves_to_an_empty_key() -> None:
+    settings = make_settings(ebay_merchant_location_key="   ")
+    with session_scope() as db:
+        resolved = mapper.resolve_policies(db, settings)
+
+    assert resolved.merchant_location_key == ""
+    assert resolved.fulfillment_policy_id == "ENV-FULFILLMENT"

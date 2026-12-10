@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -22,6 +23,7 @@ from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.services.ebay.errors import EbayAuthError, EbayNotConfiguredError
 from app.services.ebay.metering import CallTracker
+from app.services.ebay.transport import build_http_client
 
 logger = get_logger("ebay.auth")
 
@@ -30,6 +32,20 @@ EXPIRY_SAFETY_MARGIN_SECONDS = 60
 
 #: Fallback when eBay omits ``expires_in`` (its documented lifetime is 7200s).
 DEFAULT_TOKEN_LIFETIME_SECONDS = 7200
+
+#: Scopes sent with the refresh exchange (and requested by ``scripts/ebay_oauth_bootstrap.py``).
+#: The bare ``api_scope`` grants the Commerce APIs — without it the category tree and item-aspect
+#: lookups come back ``403 insufficient permissions``; the ``sell.*`` scopes cover the publisher.
+OAUTH_SCOPES = (
+    "https://api.ebay.com/oauth/api_scope",
+    "https://api.ebay.com/oauth/api_scope/sell.inventory",
+    "https://api.ebay.com/oauth/api_scope/sell.account",
+    "https://api.ebay.com/oauth/api_scope/sell.fulfillment",
+)
+
+#: The publisher-only subset, used as a fallback for a refresh token that predates ``api_scope``
+#: (eBay never widens an existing grant, so the token has to be re-minted to include it).
+SELL_SCOPES = OAUTH_SCOPES[1:]
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,8 +76,8 @@ class EbayAuthManager:
         tracker: CallTracker | None = None,
     ) -> None:
         self._settings = settings or get_settings()
-        self._http = http_client or httpx.Client(
-            timeout=self._settings.ebay_request_timeout_seconds
+        self._http = http_client or build_http_client(
+            timeout_seconds=self._settings.ebay_request_timeout_seconds
         )
         self._owns_http = http_client is None
         self.tracker = tracker or CallTracker()
@@ -98,7 +114,31 @@ class EbayAuthManager:
             return fresh.value
 
     def _exchange(self) -> AccessToken:
-        """POST the refresh token and cache the result."""
+        """POST the refresh token and cache the result.
+
+        The full scope list is requested first. When eBay answers ``invalid_scope`` the refresh
+        token predates the Commerce scope (eBay never widens an existing grant), so the narrower
+        ``sell.*`` set is requested once instead: publishing keeps working and the warning points
+        at the one manual step that unlocks the Taxonomy calls.
+        """
+        try:
+            return self._post_token_request(OAUTH_SCOPES)
+        except EbayAuthError as exc:
+            if not exc.details.get("invalid_scope"):
+                raise
+            logger.warning(
+                "The eBay refresh token has no Commerce scope (%s): falling back to %s. "
+                "Re-run scripts/ebay_oauth_bootstrap.py to enable category/aspect sync.",
+                OAUTH_SCOPES[0],
+                " ".join(SELL_SCOPES),
+            )
+            try:
+                return self._post_token_request(SELL_SCOPES)
+            except EbayAuthError:
+                raise exc from None
+
+    def _post_token_request(self, scopes: Sequence[str]) -> AccessToken:
+        """One refresh-token exchange for exactly ``scopes`` (1 metered auth call)."""
         credentials = (
             f"{self._settings.ebay_client_id}:{self._settings.ebay_client_secret}".encode()
         )
@@ -111,11 +151,7 @@ class EbayAuthManager:
             "grant_type": "refresh_token",
             "refresh_token": self._settings.ebay_refresh_token,
             # eBay rejects the exchange unless the scope matches the refresh token's grant.
-            "scope": (
-                "https://api.ebay.com/oauth/api_scope/sell.inventory "
-                "https://api.ebay.com/oauth/api_scope/sell.account "
-                "https://api.ebay.com/oauth/api_scope/sell.fulfillment"
-            ),
+            "scope": " ".join(scopes),
         }
 
         url = self._settings.ebay_oauth_token_url
@@ -128,14 +164,26 @@ class EbayAuthManager:
             ) from exc
 
         if response.status_code >= 400:
+            invalid_scope = "invalid_scope" in response.text
+            hint = ""
+            if invalid_scope:
+                # eBay only grants a subset of the scopes the refresh token was minted with, so a
+                # token created before the Commerce scope was added cannot be "upgraded" in place.
+                hint = (
+                    f" The refresh token was minted without {OAUTH_SCOPES[0]}, and eBay only "
+                    "grants what the token was created with: re-run "
+                    "scripts/ebay_oauth_bootstrap.py and replace EBAY_REFRESH_TOKEN."
+                )
             raise EbayAuthError(
                 "eBay rejected the OAuth refresh token "
-                f"(HTTP {response.status_code}). Re-run scripts/ebay_oauth_bootstrap.py.",
+                f"(HTTP {response.status_code}). Re-run scripts/ebay_oauth_bootstrap.py." + hint,
                 details={
                     "url": url,
                     "http_status": response.status_code,
                     "body": response.text[:500],
                     "environment": self._settings.ebay_env,
+                    "invalid_scope": invalid_scope,
+                    "scopes": list(scopes),
                 },
             )
 
@@ -154,8 +202,9 @@ class EbayAuthManager:
 
         lifetime = int(payload.get("expires_in") or DEFAULT_TOKEN_LIFETIME_SECONDS)
         logger.info(
-            "Exchanged eBay refresh token for an access token (%ss, env=%s)",
+            "Exchanged eBay refresh token for an access token (%ss, %s scope(s), env=%s)",
             lifetime,
+            len(scopes),
             self._settings.ebay_env,
         )
         return AccessToken(
@@ -168,6 +217,8 @@ class EbayAuthManager:
 __all__ = [
     "DEFAULT_TOKEN_LIFETIME_SECONDS",
     "EXPIRY_SAFETY_MARGIN_SECONDS",
+    "OAUTH_SCOPES",
+    "SELL_SCOPES",
     "AccessToken",
     "EbayAuthManager",
 ]

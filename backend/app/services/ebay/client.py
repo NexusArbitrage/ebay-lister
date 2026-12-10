@@ -11,13 +11,22 @@ Design points the plan depends on:
 * **Retries only on 429/5xx**, with exponential backoff and ``Retry-After`` honoured: a 400
   from a bulk endpoint is a payload problem and must surface immediately so the per-item
   error can be recorded.
+* **eBay's own reason is carried up**, never just the status code: a non-2xx answer is turned
+  into an :class:`~app.services.ebay.errors.EbayApiError` whose message names the ``errorId``,
+  ``message``, ``longMessage`` and the offending ``parameters`` (or quotes the body when eBay
+  sent no ``errors[]`` at all) — that is what makes a "HTTP 400" from ``bulk_create_offer``
+  actionable instead of a guessing game.
 * **Headers are centralised**: bearer token from the auth manager plus the marketplace and
   ``Content-Language`` headers eBay rejects a mismatch on.
+* **The transport is IPv4-pinned** (see :mod:`app.services.ebay.transport`): macOS otherwise
+  stalls for the full socket timeout on eBay's IPv6 records. Tests bypass it by injecting their
+  own ``httpx.Client``.
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import httpx
@@ -27,6 +36,7 @@ from app.core.logging import get_logger
 from app.services.ebay.auth import EbayAuthManager
 from app.services.ebay.errors import EbayApiError
 from app.services.ebay.metering import CallTracker
+from app.services.ebay.transport import build_http_client
 
 logger = get_logger("ebay.client")
 
@@ -35,6 +45,12 @@ RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 #: Never sleep longer than this, even if eBay asks for it (a hung job is worse than a failure).
 MAX_BACKOFF_SECONDS = 30.0
+
+#: eBay can return a dozen ``errors[]`` entries; the message shows this many and counts the rest.
+MAX_ERRORS_IN_MESSAGE = 3
+
+#: How much of an undescribed error body is quoted back in the message.
+MAX_BODY_EXCERPT_CHARS = 400
 
 
 class EbayClient:
@@ -49,8 +65,9 @@ class EbayClient:
         tracker: CallTracker | None = None,
     ) -> None:
         self._settings = settings or get_settings()
-        self._http = http_client or httpx.Client(
-            timeout=self._settings.ebay_request_timeout_seconds, follow_redirects=True
+        self._http = http_client or build_http_client(
+            timeout_seconds=self._settings.ebay_request_timeout_seconds,
+            follow_redirects=True,
         )
         self._owns_http = http_client is None
 
@@ -150,11 +167,15 @@ class EbayClient:
             if response.status_code == 401:
                 # The token was rejected mid-run: drop it so the next call re-exchanges.
                 self._auth.invalidate()
+            payload = decode_json(response)
+            errors = errors_from_payload(payload)
             raise EbayApiError(
-                f"eBay {method} {endpoint} failed with HTTP {response.status_code}.",
+                describe_api_failure(method, endpoint, response, errors),
                 endpoint=endpoint,
                 http_status=response.status_code,
-                errors=_error_list(response),
+                errors=errors,
+                details=None if errors else _body_details(response),
+                payload=payload,
             )
 
         raise EbayApiError(
@@ -172,6 +193,10 @@ class EbayClient:
         """``POST`` a JSON body (bulk endpoints, aspect lookups)."""
         return self.request("POST", path, json_body=body)
 
+    def put(self, path: str, body: Any | None = None) -> httpx.Response:
+        """``PUT`` a JSON body (replacing an offer a previous run already created)."""
+        return self.request("PUT", path, json_body=body)
+
     def get_json(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """``GET`` and decode JSON (``{}`` for an empty body)."""
         return decode_json(self.get(path, params=params))
@@ -179,6 +204,10 @@ class EbayClient:
     def post_json(self, path: str, body: Any | None = None) -> dict[str, Any]:
         """``POST`` and decode JSON (``{}`` for an empty body)."""
         return decode_json(self.post(path, body))
+
+    def put_json(self, path: str, body: Any | None = None) -> dict[str, Any]:
+        """``PUT`` and decode JSON (``{}`` for the ``204`` eBay answers an update with)."""
+        return decode_json(self.put(path, body))
 
     # -- internals ------------------------------------------------------- #
     def _backoff(self, attempt: int, endpoint: str, *, retry_after: float | None) -> None:
@@ -224,17 +253,121 @@ def decode_json(response: httpx.Response) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _error_list(response: httpx.Response) -> list[dict[str, Any]]:
-    """Pull eBay's ``errors[]`` array out of an error body for verbatim storage."""
-    errors = decode_json(response).get("errors")
-    if isinstance(errors, list):
-        return [error for error in errors if isinstance(error, dict)]
-    return []
+def errors_from_payload(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Every ``errors[]`` entry in an error body — top level **or** inside ``responses[]``.
+
+    The bulk endpoints answer a rejected batch with ``400`` and the *per-item* envelope
+    (``{"responses": [{"statusCode": 400, "sku": …, "errors": [...]}]}``) rather than a
+    top-level ``errors[]``. Reading only the top level is what turned a precise
+    "errorId 25016 — invalid currency (paramPath=USD)" into a useless "failed with HTTP 400".
+    """
+    errors: list[dict[str, Any]] = []
+    top_level = payload.get("errors")
+    if isinstance(top_level, dict):
+        # Some gateways answer with a single error object instead of a one-element array.
+        errors.append(top_level)
+    elif isinstance(top_level, list):
+        errors.extend(error for error in top_level if isinstance(error, dict))
+
+    entries = payload.get("responses")
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            nested = entry.get("errors")
+            if isinstance(nested, list):
+                errors.extend(error for error in nested if isinstance(error, dict))
+    return errors
+
+
+def describe_api_failure(
+    method: str,
+    endpoint: str,
+    response: httpx.Response,
+    errors: Sequence[Mapping[str, Any]],
+) -> str:
+    """The error message: HTTP status **plus eBay's own reason**, never just the status.
+
+    ``bulk_create_offer`` failing with a bare "HTTP 400" is unusable — eBay tells you exactly
+    which field it rejected in ``errors[]`` (``errorId``, ``message``, ``longMessage`` and the
+    offending ``parameters``), so every one of those is folded into the message. When the body
+    carries no ``errors[]`` at all (a gateway page, a truncated body), its text is quoted
+    instead of being thrown away.
+    """
+    base = f"eBay {method} {endpoint} failed with HTTP {response.status_code}"
+    summary = format_ebay_errors(errors) or body_excerpt(response)
+    return f"{base}: {summary}" if summary else f"{base}."
+
+
+def format_ebay_errors(errors: Sequence[Mapping[str, Any]]) -> str:
+    """``errors[]`` → ``"25002: Invalid condition — The item condition … [categoryId=15687]"``."""
+    described = [text for text in (_describe_error(error) for error in errors) if text]
+    if not described:
+        return ""
+    shown = described[:MAX_ERRORS_IN_MESSAGE]
+    remaining = len(described) - len(shown)
+    suffix = f" (+{remaining} more)" if remaining > 0 else ""
+    return "; ".join(shown) + suffix
+
+
+def _describe_error(error: Mapping[str, Any]) -> str:
+    """One ``errorId``/``message``/``longMessage``/``parameters`` quad as a single line."""
+    label = str(error.get("errorId") or error.get("code") or "").strip()
+    message = str(error.get("message") or "").strip()
+    long_message = str(error.get("longMessage") or "").strip()
+    if long_message and long_message != message:
+        text = f"{message} — {long_message}" if message else long_message
+    else:
+        text = message or long_message
+    summary = f"{label}: {text}" if label and text else (label or text)
+    parameters = _describe_parameters(error.get("parameters"))
+    return f"{summary} [{parameters}]" if summary and parameters else summary
+
+
+def _describe_parameters(raw: Any) -> str:
+    """``[{"name": "categoryId", "value": "15687"}]`` → ``"categoryId=15687"``."""
+    if not isinstance(raw, list | tuple):
+        return ""
+    pairs: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        value = str(entry.get("value") or "").strip()
+        if name and value:
+            pairs.append(f"{name}={value}")
+        elif name:
+            pairs.append(name)
+    return ", ".join(pairs)
+
+
+def body_excerpt(response: httpx.Response) -> str:
+    """The first :data:`MAX_BODY_EXCERPT_CHARS` of a body, whitespace collapsed."""
+    try:
+        text = response.text
+    except Exception:  # noqa: BLE001 - a body that cannot be decoded must not mask the error
+        return ""
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= MAX_BODY_EXCERPT_CHARS:
+        return collapsed
+    return f"{collapsed[:MAX_BODY_EXCERPT_CHARS]}…"
+
+
+def _body_details(response: httpx.Response) -> dict[str, Any] | None:
+    """``{"body": …}`` for an error body eBay did not describe with ``errors[]``."""
+    excerpt = body_excerpt(response)
+    return {"body": excerpt} if excerpt else None
 
 
 __all__ = [
     "MAX_BACKOFF_SECONDS",
+    "MAX_BODY_EXCERPT_CHARS",
+    "MAX_ERRORS_IN_MESSAGE",
     "RETRYABLE_STATUS_CODES",
     "EbayClient",
+    "body_excerpt",
     "decode_json",
+    "describe_api_failure",
+    "errors_from_payload",
+    "format_ebay_errors",
 ]

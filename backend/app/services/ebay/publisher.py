@@ -50,6 +50,7 @@ from app.services import approval_service, image_service, listing_service
 from app.services.ebay import chunking, inventory, mapper, offers
 from app.services.ebay.bulk import BulkItemResult
 from app.services.ebay.client import EbayClient
+from app.services.ebay.errors import EbayError
 from app.services.storage import ObjectStorage, build_key, get_object_storage, guess_content_type
 from app.services.storage.base import StorageError
 
@@ -65,6 +66,14 @@ PUBLISHABLE_STATUSES: tuple[ProductStatus, ...] = (
 SKIP_ALREADY_PUBLISHED = "Already published."
 SKIP_STATUS_TEMPLATE = "{status} products cannot be published."
 
+#: Statuses a run can never leave: executing one again would overwrite its ledger.
+TERMINAL_RUN_STATUSES: tuple[PublishRunStatus, ...] = (
+    PublishRunStatus.COMPLETED,
+    PublishRunStatus.COMPLETED_WITH_ERRORS,
+    PublishRunStatus.FAILED,
+    PublishRunStatus.CANCELLED,
+)
+
 #: Local (non-eBay) failure codes stored in ``publish_items.ebay_errors``.
 ERROR_APPROVAL_FAILED = "APPROVAL_VALIDATION_FAILED"
 ERROR_IMAGE_UPLOAD = "IMAGE_UPLOAD_FAILED"
@@ -73,6 +82,8 @@ ERROR_POLICIES = mapper.POLICIES_UNRESOLVED_CODE
 ERROR_MAPPING = "PAYLOAD_MAPPING_FAILED"
 ERROR_MISSING_OFFER_ID = "OFFER_ID_MISSING"
 ERROR_MISSING_LISTING_ID = "LISTING_ID_MISSING"
+#: A stored offer could not be updated, so the retry had nothing to publish.
+ERROR_OFFER_UPDATE = "OFFER_UPDATE_FAILED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,8 +334,22 @@ def execute_run_in_session(
     storage: ObjectStorage | None = None,
     client: EbayClient | None = None,
 ) -> PublishRun:
-    """Validate, upload, publish and finish one run (dry runs never leave the process)."""
+    """Validate, upload, publish and finish one run (dry runs never leave the process).
+
+    A run executes **once**. Re-executing a finished run would re-read the meter and overwrite
+    ``actual_ebay_calls`` with the calls this second attempt spent — zero, because there is no
+    pending item left — which is exactly how a ledger ends up claiming "estimated 3, actual 0"
+    after a successful run, so a terminal run is returned untouched instead.
+    """
     resolved = settings or get_settings()
+    if run.status in TERMINAL_RUN_STATUSES:
+        logger.warning(
+            "Publish run %s is already %s; not executing it a second time",
+            run.id,
+            run.status.value,
+        )
+        return run
+
     run.status = PublishRunStatus.RUNNING
     run.started_at = run.started_at or utcnow()
     db.flush()
@@ -636,20 +661,44 @@ def _stage_inventory(
     settings: Settings,
     client: EbayClient,
 ) -> list[tuple[Product, list[str]]]:
-    """Stage ``INVENTORY_ITEM``: one ``bulkCreateOrReplaceInventoryItem`` per ≤25 items."""
-    payloads = [
-        mapper.build_inventory_item_payload(product, urls, settings=settings)
-        for product, urls in ready
-    ]
+    """Stage ``INVENTORY_ITEM``: one ``bulkCreateOrReplaceInventoryItem`` per ≤25 items.
+
+    Payloads are built per product (not in one comprehension) so a product whose payload
+    cannot be built — no SKU, for example — fails on its own row instead of aborting the
+    whole run: eBay rejects an entire bulk batch for one bad item anyway, and error
+    ``25733`` names no SKU at all.
+    """
+    mappable: list[tuple[Product, list[str], dict[str, Any]]] = []
+    for product, urls in ready:
+        try:
+            payload = mapper.build_inventory_item_payload(product, urls, settings=settings)
+        except AppError as exc:
+            item = items[product.id]
+            _mark_publish_failed(db, product)
+            _fail_item(
+                item,
+                PublishStage.INVENTORY_ITEM,
+                http_status=None,
+                code=exc.code,
+                message=exc.message,
+                extra=exc.details,
+            )
+            continue
+        mappable.append((product, urls, payload))
+
+    if not mappable:
+        return []
+
     responses = inventory.bulk_create_or_replace_inventory_item(
-        client, payloads, chunk_size=run.chunk_size
+        client, [payload for _product, _urls, payload in mappable], chunk_size=run.chunk_size
     )
     results = index_results(responses)
 
     surviving: list[tuple[Product, list[str]]] = []
-    for product, urls in ready:
+    for product, urls, payload in mappable:
         item = items[product.id]
-        result = results.get(product.sku_code)
+        # Matched on the SKU that was *sent* (trimmed by the mapper), not the stored value.
+        result = results.get(str(payload["sku"]))
         _record_result(item, result, PublishStage.INVENTORY_ITEM)
         if result is None or not result.ok:
             _mark_publish_failed(db, product)
@@ -668,7 +717,21 @@ def _stage_offers(
     settings: Settings,
     client: EbayClient,
 ) -> list[tuple[Product, str]]:
-    """Stage ``OFFER``: create offers, then keep ``(product, offerId)`` for publishing."""
+    """Stage ``OFFER``: create — or refresh — offers, then keep ``(product, offerId)``.
+
+    A retry almost never starts from nothing: eBay creates an offer as soon as
+    ``bulkCreateOffer`` succeeds, so a run that failed at the *publish* stage leaves an offer
+    behind, and asking for a second one answers ``25002`` ("Offer entity already exists").
+    Two guards cover that:
+
+    * a product that still remembers its ``ebay_offer_id`` is refreshed with a ``PUT``
+      **instead** of spending a create call (and is only created again if eBay answers 404);
+    * a create that still answers 25002 falls back to :func:`_recover_existing_offer`, which
+      looks the offer up by SKU and updates it.
+
+    Either way the id lands on the product *before* :func:`_stage_publish` runs, so a failed
+    publish can never lose it.
+    """
     mappable: list[tuple[Product, dict[str, Any]]] = []
     for product, _urls in surviving:
         try:
@@ -690,44 +753,188 @@ def _stage_offers(
     if not mappable:
         return []
 
+    offered: list[tuple[Product, str]] = []
+    pending: list[tuple[Product, dict[str, Any]]] = []
+    for product, payload in mappable:
+        stored = (product.ebay_offer_id or "").strip()
+        if not stored:
+            pending.append((product, payload))
+            continue
+        outcome = _refresh_stored_offer(
+            db,
+            product,
+            payload,
+            offer_id=stored,
+            item=items[product.id],
+            settings=settings,
+            client=client,
+        )
+        if outcome.failed:
+            continue
+        if outcome.offer_id:
+            offered.append((product, outcome.offer_id))
+        else:
+            # eBay no longer has that offer: fall through and create a fresh one.
+            pending.append((product, payload))
+
+    if not pending:
+        return offered
+
     responses = offers.bulk_create_offer(
-        client, [payload for _product, payload in mappable], chunk_size=run.chunk_size
+        client, [payload for _product, payload in pending], chunk_size=run.chunk_size
     )
     results = index_results(responses)
 
-    offered: list[tuple[Product, str]] = []
-    for product, _payload in mappable:
+    for product, payload in pending:
         item = items[product.id]
-        result = results.get(product.sku_code)
+        # Matched on the SKU that was *sent* (trimmed by the mapper), not the stored value.
+        result = results.get(str(payload.get("sku") or ""))
         _record_result(item, result, PublishStage.OFFER)
-        offer_id = (result.offer_id or "").strip() if result is not None else ""
-        if result is None or not result.ok:
-            _mark_publish_failed(db, product)
-            continue
+        offer_id = (result.offer_id or "").strip() if result is not None and result.ok else ""
+        if not offer_id and result is not None:
+            offer_id = _recover_existing_offer(client, payload, result=result, settings=settings)
         if not offer_id:
             _mark_publish_failed(db, product)
-            _fail_item(
-                item,
-                PublishStage.OFFER,
-                http_status=result.status_code,
-                code=ERROR_MISSING_OFFER_ID,
-                message="eBay accepted the offer but returned no offerId.",
-            )
+            if result is not None and result.ok:
+                _fail_item(
+                    item,
+                    PublishStage.OFFER,
+                    http_status=result.status_code,
+                    code=ERROR_MISSING_OFFER_ID,
+                    message="eBay accepted the offer but returned no offerId.",
+                )
             continue
 
-        item.offer_id = offer_id
-        product.ebay_offer_id = offer_id
-        product.ebay_marketplace_id = settings.ebay_marketplace_id
-        _upsert_listing(
+        _store_offer(
             db,
             product,
-            offer_id=offer_id,
-            marketplace=settings.ebay_marketplace_id,
-            offer_status=OfferStatus.CREATED,
-            raw=dict(result.raw),
+            offer_id,
+            item=item,
+            settings=settings,
+            raw=dict(result.raw) if result is not None else None,
         )
         offered.append((product, offer_id))
     return offered
+
+
+@dataclass(frozen=True, slots=True)
+class _OfferRefresh:
+    """What happened when an offer a previous attempt created was refreshed before publishing."""
+
+    #: The offer id that is now ready to publish (empty when there is nothing to publish).
+    offer_id: str = ""
+    #: ``True`` when the refresh failed and the reason is already on the ledger row.
+    failed: bool = False
+
+
+def _refresh_stored_offer(
+    db: Session,
+    product: Product,
+    payload: dict[str, Any],
+    *,
+    offer_id: str,
+    item: PublishItem,
+    settings: Settings,
+    client: EbayClient,
+) -> _OfferRefresh:
+    """``PUT`` the latest payload over the offer the product still remembers.
+
+    No ``bulkCreateOffer`` call is spent for this product: eBay would reject the SKU with
+    ``25002`` because it already has an offer. A ``404`` means the offer is gone from eBay's
+    side, so the caller creates a fresh one instead of failing the item; anything else is a
+    real failure and is recorded as such.
+    """
+    try:
+        offers.update_offer(client, offer_id, payload)
+    except EbayError as exc:
+        http_status = getattr(exc, "http_status", None)
+        logger.warning("Could not update offer %s for %s: %s", offer_id, product.sku_code, exc)
+        if http_status == 404:
+            return _OfferRefresh()
+        _mark_publish_failed(db, product)
+        _fail_item(
+            item,
+            PublishStage.OFFER,
+            http_status=http_status,
+            code=ERROR_OFFER_UPDATE,
+            message=exc.message,
+            extra=exc.details,
+        )
+        return _OfferRefresh(failed=True)
+
+    logger.info("Refreshed the existing eBay offer %s for %s", offer_id, product.sku_code)
+    _store_offer(db, product, offer_id, item=item, settings=settings)
+    return _OfferRefresh(offer_id=offer_id)
+
+
+def _recover_existing_offer(
+    client: EbayClient,
+    payload: dict[str, Any],
+    *,
+    result: BulkItemResult,
+    settings: Settings,
+) -> str:
+    """Find and refresh the offer eBay says already exists, or return ``""``.
+
+    This is the one create failure that is *not* a failure: a previous attempt created the
+    offer and the run died before the id was stored anywhere. ``GET /sell/inventory/v1/offer``
+    names it, a ``PUT`` brings it up to date with the payload this run just built, and the
+    publish stage can carry on — so the product publishes instead of waiting for a manual
+    offer.
+
+    Every step is allowed to fail quietly: the item keeps eBay's original ``25002`` on its
+    ledger row, so a genuinely broken payload is never disguised as "recovered".
+    """
+    if not offers.is_existing_offer_error(result.errors):
+        return ""
+    sku = str(payload.get("sku") or "")
+    marketplace_id = str(payload.get("marketplaceId") or settings.ebay_marketplace_id)
+    try:
+        offer_id = offers.find_offer_id(client, sku, marketplace_id=marketplace_id)
+        if not offer_id:
+            logger.warning(
+                "eBay reported an existing offer for %s but the lookup returned none", sku
+            )
+            return ""
+        offers.update_offer(client, offer_id, payload)
+    except EbayError as exc:
+        logger.warning("Could not reuse the existing offer for %s: %s", sku, exc)
+        return ""
+    logger.info("Reused the existing eBay offer %s for %s after a 25002", offer_id, sku)
+    return offer_id
+
+
+def _store_offer(
+    db: Session,
+    product: Product,
+    offer_id: str,
+    *,
+    item: PublishItem,
+    settings: Settings,
+    raw: dict[str, Any] | None = None,
+) -> None:
+    """Write the offerId to the item, the product and ``product_listings`` — then flush.
+
+    The flush is the point of this helper: eBay keeps the offer even when ``bulkPublishOffer``
+    fails, so the id has to be persisted *before* the publish stage runs. Without it a retry
+    asks eBay to create a second offer for the same SKU and gets error ``25002`` back.
+    """
+    item.offer_id = offer_id
+    item.stage = PublishStage.OFFER
+    item.status = PublishItemStatus.SUCCESS
+    item.ebay_http_status = 200
+    item.ebay_errors = None
+    product.ebay_offer_id = offer_id
+    product.ebay_marketplace_id = settings.ebay_marketplace_id
+    _upsert_listing(
+        db,
+        product,
+        offer_id=offer_id,
+        marketplace=settings.ebay_marketplace_id,
+        offer_status=OfferStatus.CREATED,
+        raw=raw,
+    )
+    db.flush()
 
 
 def _stage_publish(
@@ -977,16 +1184,20 @@ def list_items(db: Session, run_id: int) -> list[PublishItem]:
     )
 
 
-def retry_failed_run(
+def plan_retry_run(
     db: Session,
     run_id: int,
     *,
     dry_run: bool = False,
     settings: Settings | None = None,
-    storage: ObjectStorage | None = None,
-    client: EbayClient | None = None,
 ) -> PublishRun:
-    """Start a new run covering only the products that failed in ``run_id``."""
+    """Plan a new run covering only the products that failed in ``run_id`` (no eBay calls).
+
+    Split from :func:`retry_failed_run` so the API can answer ``202`` + a run id and execute in
+    the background: planning *and* executing here would run the retry twice (once inline, once
+    in the background task the route queues), and the second pass — with nothing left pending —
+    would overwrite the ledger of the first.
+    """
     previous = get_run(db, run_id)
     failed_ids = [
         item.product_id
@@ -1000,15 +1211,27 @@ def retry_failed_run(
             details={"run_id": previous.id},
         )
     logger.info("Retrying %s failed item(s) from run %s", len(failed_ids), previous.id)
-    return run_publish(
+    return plan_run(
         db,
         product_ids=failed_ids,
         dry_run=dry_run,
         trigger="RETRY",
         settings=settings,
-        storage=storage,
-        client=client,
     )
+
+
+def retry_failed_run(
+    db: Session,
+    run_id: int,
+    *,
+    dry_run: bool = False,
+    settings: Settings | None = None,
+    storage: ObjectStorage | None = None,
+    client: EbayClient | None = None,
+) -> PublishRun:
+    """Plan **and** execute a retry run in the caller's session (tests, scripts)."""
+    run = plan_retry_run(db, run_id, dry_run=dry_run, settings=settings)
+    return execute_run_in_session(db, run, settings=settings, storage=storage, client=client)
 
 
 def publish_product(
@@ -1054,8 +1277,10 @@ __all__ = [
     "ERROR_MISSING_LISTING_ID",
     "ERROR_MISSING_OFFER_ID",
     "ERROR_NO_IMAGES",
+    "ERROR_OFFER_UPDATE",
     "ERROR_POLICIES",
     "PUBLISHABLE_STATUSES",
+    "TERMINAL_RUN_STATUSES",
     "PublishEstimate",
     "PublishSelection",
     "estimate_publish",
@@ -1068,6 +1293,7 @@ __all__ = [
     "listing_photos",
     "pending_image_count",
     "plan_product_run",
+    "plan_retry_run",
     "plan_run",
     "publish_product",
     "retry_failed_run",

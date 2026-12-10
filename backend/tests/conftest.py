@@ -43,6 +43,40 @@ os.environ.update(
         "R2_ACCESS_KEY_ID": "",
         "R2_SECRET_ACCESS_KEY": "",
         "R2_PUBLIC_BASE_URL": "",
+        # --- Hermetic configuration -------------------------------------
+        # A developer's real ``backend/.env`` (sandbox credentials, another marketplace, an R2
+        # bucket, a different vision model) must never reach the suite: pydantic-settings gives
+        # ``os.environ`` priority over the ``.env`` file, so pinning every knob the tests assert
+        # on is what makes the results identical on a blank machine and on a configured one.
+        "CORS_ORIGINS": "http://127.0.0.1:5173,http://localhost:5173",
+        "EBAY_ENV": "sandbox",
+        "EBAY_REDIRECT_URI": "",
+        "EBAY_MARKETPLACE_ID": "EBAY_US",
+        "EBAY_CATEGORY_TREE_ID": "0",
+        "EBAY_LISTING_FORMAT": "fixed_price",
+        "EBAY_DEFAULT_CONDITION": "USED_GOOD",
+        "EBAY_DEFAULT_CURRENCY": "USD",
+        "EBAY_BULK_CHUNK_SIZE": "25",
+        "EBAY_MAX_IMAGES_PER_LISTING": "12",
+        # No sleeps and no long hangs: the fake transports answer immediately.
+        "EBAY_MAX_RETRIES": "0",
+        "EBAY_RETRY_BACKOFF_SECONDS": "0",
+        "EBAY_REQUEST_TIMEOUT_SECONDS": "5",
+        "EBAY_MERCHANT_LOCATION_KEY": "",
+        "EBAY_FULFILLMENT_POLICY_ID": "",
+        "EBAY_PAYMENT_POLICY_ID": "",
+        "EBAY_RETURN_POLICY_ID": "",
+        "GEMINI_MODEL": "gemini-3.5-flash-lite",
+        "LABEL_LAYOUT": "avery_5160",
+        "SKU_DEFAULT_PREFIX": "SKU",
+        "SKU_DEFAULT_PADDING": "4",
+        "SKU_SEPARATOR": "-",
+        # Runtime directories stay under the throwaway root, whatever ``.env`` overrides say.
+        "INBOX_DIR": str(_TEST_DATA_DIR / "inbox"),
+        "PROCESSED_DIR": str(_TEST_DATA_DIR / "processed"),
+        "DERIVED_DIR": str(_TEST_DATA_DIR / "derived"),
+        "LABELS_DIR": str(_TEST_DATA_DIR / "labels"),
+        "LOG_DIR": str(_TEST_DATA_DIR / "logs"),
     }
 )
 

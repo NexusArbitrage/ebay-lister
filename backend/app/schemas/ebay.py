@@ -144,6 +144,20 @@ class PolicySyncResponse(BaseModel):
     fetched_at: UtcDatetime
 
 
+class LocationSyncResponse(BaseModel):
+    """Result of a 1–2 call inventory-location sync (the offer's ``merchantLocationKey``)."""
+
+    marketplace_id: str
+    key: str
+    created: bool = False
+    #: Keys that already existed on the account (diagnostics for a misconfigured key).
+    existing: list[str] = Field(default_factory=list)
+    #: Address sent when the location had to be created.
+    address: dict[str, str] = Field(default_factory=dict)
+    #: ``True`` when the key became the publisher's stored default.
+    stored: bool = False
+
+
 class CategorySyncResponse(BaseModel):
     """Result of a 1-call category tree sync."""
 

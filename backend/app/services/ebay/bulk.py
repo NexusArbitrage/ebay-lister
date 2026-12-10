@@ -8,6 +8,8 @@ carry their own ``statusCode`` and ``errors[]`` inside ``responses[]``. Two thin
    zip ``zip(requests, response.results)`` without index bookkeeping.
 2. **Verbatim errors.** eBay's ``errors[]`` entries are stored as-is on
    ``publish_items.ebay_errors`` so the UI can show eBay's own wording (never a paraphrase).
+   A 4xx that still carries ``responses[]`` (``bulk_create_offer`` rejecting a whole batch, say)
+   keeps those per-item verdicts — only a body with no envelope falls back to one message.
 """
 
 from __future__ import annotations
@@ -83,7 +85,7 @@ def post_bulk(
         except EbayError as exc:
             # Any eBay-side failure (HTTP error, exhausted retries, missing credentials) becomes
             # per-item failures: the run continues and every affected item keeps the reason.
-            responses.append(_failure_response(endpoint, keys, exc))
+            responses.append(_failure_from_error(endpoint, keys, exc))
             continue
         responses.append(parse_bulk_response(endpoint, http_response, keys=keys))
     return responses
@@ -95,8 +97,20 @@ def parse_bulk_response(
     *,
     keys: Sequence[str] = (),
 ) -> BulkResponse:
-    """Decode ``responses[]`` into per-item results, aligned with ``keys``."""
-    payload = decode_json(response)
+    """Decode a 2xx ``responses[]`` body into per-item results, aligned with ``keys``."""
+    return parse_bulk_payload(
+        endpoint, decode_json(response), http_status=response.status_code, keys=keys
+    )
+
+
+def parse_bulk_payload(
+    endpoint: str,
+    payload: dict[str, Any],
+    *,
+    http_status: int,
+    keys: Sequence[str] = (),
+) -> BulkResponse:
+    """Decode a bulk body (``responses[]``) into per-item results, aligned with ``keys``."""
     entries = payload.get("responses")
     if not isinstance(entries, list) or not entries:
         # Whole-request response (a plain 200 with no body, or a top-level error).
@@ -109,7 +123,7 @@ def parse_bulk_response(
         parsed.append(
             BulkItemResult(
                 index=index,
-                status_code=_as_int(entry.get("statusCode"), default=response.status_code),
+                status_code=_as_int(entry.get("statusCode"), default=http_status),
                 sku=entry.get("sku"),
                 offer_id=entry.get("offerId"),
                 listing_id=entry.get("listingId"),
@@ -125,7 +139,7 @@ def parse_bulk_response(
         parsed = [
             BulkItemResult(
                 index=index,
-                status_code=response.status_code,
+                status_code=http_status,
                 sku=keys[index] if index < expected else None,
                 errors=top_errors,
                 raw=payload,
@@ -133,10 +147,10 @@ def parse_bulk_response(
             for index in range(expected)
         ]
 
-    results = _align(parsed, keys, http_status=response.status_code, payload=payload)
+    results = _align(parsed, keys, http_status=http_status, payload=payload)
     return BulkResponse(
         endpoint=endpoint,
-        http_status=response.status_code,
+        http_status=http_status,
         results=results,
         keys=tuple(keys),
         raw=payload,
@@ -179,6 +193,22 @@ def _align(
             )
         )
     return tuple(aligned)
+
+
+def _failure_from_error(endpoint: str, keys: Sequence[str], exc: EbayError) -> BulkResponse:
+    """A rejected *call* keeps its per-item detail when eBay sent a bulk envelope.
+
+    ``bulk_create_offer`` answers ``400`` with the per-item shape (``responses[].errors[]``) —
+    an invalid price currency, for example — so those verdicts are aligned exactly like a
+    ``200``'s instead of collapsing the batch into one message that names nothing.
+    """
+    payload = getattr(exc, "payload", None) or {}
+    entries = payload.get("responses")
+    if isinstance(entries, list) and entries:
+        return parse_bulk_payload(
+            endpoint, payload, http_status=getattr(exc, "http_status", None) or 0, keys=keys
+        )
+    return _failure_response(endpoint, keys, exc)
 
 
 def _failure_response(endpoint: str, keys: Sequence[str], exc: EbayError) -> BulkResponse:
@@ -224,6 +254,7 @@ def _as_int(value: Any, *, default: int) -> int:
 __all__ = [
     "BulkItemResult",
     "BulkResponse",
+    "parse_bulk_payload",
     "parse_bulk_response",
     "post_bulk",
 ]

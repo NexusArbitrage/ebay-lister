@@ -14,6 +14,7 @@ import type {
   IngestionRun,
   IngestionRunPage,
   LayoutsResponse,
+  LocationSyncResponse,
   OrphanAssignRequest,
   OrphanAssignResponse,
   OrphanListResponse,
@@ -361,6 +362,10 @@ export const ebayApi = {
 
   syncPolicies: (): Promise<PolicySyncResponse> =>
     request<PolicySyncResponse>("/ebay/sync/policies", { method: "POST", timeoutMs: 60_000 }),
+
+  /** Create/find the inventory location an offer points at (1–2 calls). */
+  syncLocation: (): Promise<LocationSyncResponse> =>
+    request<LocationSyncResponse>("/ebay/sync/location", { method: "POST", timeoutMs: 60_000 }),
 
   syncCategories: (treeId?: string): Promise<CategorySyncResponse> =>
     request<CategorySyncResponse>("/ebay/sync/categories", {

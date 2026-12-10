@@ -172,6 +172,30 @@ def test_categories_are_only_verified_once_the_cache_has_rows(
     assert "category_id" not in approval_service.validate_for_approval(db_session, product)
 
 
+def test_a_parent_category_is_rejected_once_the_cache_knows_it(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """eBay creates an offer in a parent category but refuses to publish it — catch it early."""
+    listed = make_product(client, inbox, category_id="182064")
+    db_session.add(
+        EbayCategory(
+            category_tree_id="3",
+            category_id="182064",
+            name="Smart Watch Accessories",
+            marketplace_id="EBAY_US",
+            is_leaf=False,
+        )
+    )
+    db_session.commit()
+
+    errors = approval_service.validate_for_approval(
+        db_session, listing_service.get_product(db_session, listed.product_id)
+    )
+
+    assert errors["category_id"].startswith(approval_service.MSG_CATEGORY_NOT_LEAF)
+    assert "182064" in errors["category_id"]
+
+
 # --------------------------------------------------------------------------- #
 # Status gates
 # --------------------------------------------------------------------------- #

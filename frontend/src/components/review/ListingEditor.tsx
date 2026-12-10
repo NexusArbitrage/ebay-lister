@@ -268,10 +268,11 @@ export function ListingEditor({
           <CategoryPicker
             categoryId={form.categoryId}
             categoryName={form.categoryName}
+            categoryPath={form.categoryPath}
             disabled={busy}
             error={fieldErrors.category_id}
-            onSelect={({ categoryId, categoryName }) =>
-              onFormChange({ categoryId, categoryName })
+            onSelect={({ categoryId, categoryName, categoryPath }) =>
+              onFormChange({ categoryId, categoryName, categoryPath })
             }
           />
 
@@ -282,7 +283,11 @@ export function ListingEditor({
               value={form.categoryId}
               disabled={busy}
               placeholder="15687"
-              onChange={(event) => onFormChange({ categoryId: event.target.value })}
+              // A typed id has no cached breadcrumb, so the stored path is dropped rather than
+              // left behind describing the previous category.
+              onChange={(event) =>
+                onFormChange({ categoryId: event.target.value, categoryPath: "" })
+              }
               className={[
                 "rounded-lg border px-3 py-2 text-sm text-slate-900 outline-none focus:ring-2",
                 fieldErrors.category_id

@@ -22,7 +22,7 @@ from app.db.enums import (
 from app.models.ebay import ProductListing
 from app.models.photo import Photo
 from app.models.product import Product, ProductStatusHistory
-from app.services.ebay import publisher
+from app.services.ebay import mapper, publisher
 from app.services.storage.base import StorageError
 from sqlalchemy import select
 
@@ -216,6 +216,208 @@ def test_live_run_sends_r2_urls_policies_and_a_fixed_price(client, inbox, runtim
     assert offer_request["merchantLocationKey"] == "default-location"
 
 
+def test_every_bulk_inventory_item_carries_a_sku_and_an_underscored_locale(client, inbox) -> None:
+    """The eBay error 25733 guard: no item in ``requests`` may lack a SKU or a locale.
+
+    ``bulkCreateOrReplaceInventoryItem`` fails the *whole* batch ("Valid SKU and locale
+    information are required for all the InventoryItems in the request") when a single item
+    is missing either one, so this asserts the full payload the fake eBay received — across
+    both chunks — and the header that must stay hyphenated.
+    """
+    settings = make_settings(ebay_marketplace_id="EBAY_GB", ebay_bulk_chunk_size=2)
+    fake = FakeEbay()
+    ebay_client = make_client(fake, settings)
+    storage = make_storage()
+    approved = _products(3, client, inbox)
+
+    with session_scope() as db:
+        run = publisher.run_publish(
+            db,
+            product_ids=[product.product_id for product in approved],
+            settings=settings,
+            storage=storage,
+            client=ebay_client,
+        )
+        assert run.status is PublishRunStatus.COMPLETED
+
+    bodies = fake.bodies_for(INVENTORY_PATH)
+    assert len(bodies) == 2  # 3 items at 2 per call: the locale must survive chunking too.
+
+    sent = [item for body in bodies for item in body["requests"]]
+    assert [item["sku"] for item in sent] == [product.sku_code for product in approved]
+    assert all(str(item["sku"]).strip() for item in sent)
+    assert {item["locale"] for item in sent} == {"en_GB"}
+
+    headers = {
+        request.headers["content-language"]
+        for request in fake.requests
+        if request.url.path.endswith(INVENTORY_PATH)
+    }
+    assert headers == {"en-GB"}
+
+
+def test_a_product_without_a_sku_fails_on_its_own_row_not_with_ebay(client, inbox, runtime) -> None:
+    """A blank SKU is a local field-mapped failure; the other items still publish."""
+    settings, fake, ebay_client, storage = runtime
+    approved = _products(3, client, inbox)
+    victim = approved[1]
+
+    with session_scope() as db:
+        product = db.get(Product, victim.product_id)
+        assert product is not None
+        product.sku_code = "   "  # blank-but-not-empty: must never reach eBay as 25733
+        db.flush()
+
+        run = publisher.run_publish(
+            db,
+            product_ids=[entry.product_id for entry in approved],
+            settings=settings,
+            storage=storage,
+            client=ebay_client,
+        )
+        items = {item.product_id: item for item in publisher.list_items(db, run.id)}
+
+    failed = items[victim.product_id]
+    assert failed.status is PublishItemStatus.FAILED
+    assert failed.stage is PublishStage.INVENTORY_ITEM
+    assert (failed.ebay_errors or [{}])[0]["code"] == mapper.MISSING_SKU_CODE
+    assert items[approved[0].product_id].status is PublishItemStatus.SUCCESS
+    assert items[approved[2].product_id].status is PublishItemStatus.SUCCESS
+
+    sent = [item for body in fake.bodies_for(INVENTORY_PATH) for item in body["requests"]]
+    assert [item["sku"] for item in sent] == [approved[0].sku_code, approved[2].sku_code]
+    assert all(item["locale"] for item in sent)
+
+
+def test_a_padded_sku_is_trimmed_and_its_result_still_lands_on_the_right_item(
+    client, inbox, runtime
+) -> None:
+    """The SKU is sent trimmed, so the per-item verdict must be matched on that same value."""
+    settings, fake, ebay_client, storage = runtime
+    approved = _products(1, client, inbox)
+
+    with session_scope() as db:
+        product = db.get(Product, approved[0].product_id)
+        assert product is not None
+        product.sku_code = f"  {approved[0].sku_code}  "
+        db.flush()
+
+        run = publisher.run_publish(
+            db,
+            product_ids=[approved[0].product_id],
+            settings=settings,
+            storage=storage,
+            client=ebay_client,
+        )
+        items = publisher.list_items(db, run.id)
+
+    assert [item.status for item in items] == [PublishItemStatus.SUCCESS]
+    assert items[0].offer_id == f"OFFER-{approved[0].sku_code}"
+    assert fake.bodies_for(INVENTORY_PATH)[0]["requests"][0]["sku"] == approved[0].sku_code
+    assert fake.bodies_for(OFFER_PATH)[0]["requests"][0]["sku"] == approved[0].sku_code
+
+
+def test_a_gb_marketplace_run_sends_gbp_prices_and_no_empty_location_key(client, inbox) -> None:
+    """Every field eBay validates at ``bulk_create_offer`` time, as the GB marketplace wants it."""
+    settings = make_settings(ebay_marketplace_id="EBAY_GB", ebay_merchant_location_key="")
+    fake = FakeEbay()
+    ebay_client = make_client(fake, settings)
+    approved = _products(1, client, inbox)
+
+    with session_scope() as db:
+        run = publisher.run_publish(
+            db,
+            product_ids=[approved[0].product_id],
+            settings=settings,
+            storage=make_storage(),
+            client=ebay_client,
+        )
+        assert run.status is PublishRunStatus.COMPLETED
+
+    offer = fake.bodies_for(OFFER_PATH)[0]["requests"][0]
+    assert offer["sku"] == approved[0].sku_code
+    assert offer["marketplaceId"] == "EBAY_GB"
+    assert offer["format"] == "FIXED_PRICE"
+    assert offer["availableQuantity"] >= 1
+    assert offer["categoryId"] == "15687"
+    assert offer["listingDescription"].strip()
+    # The product row stores USD; a GB offer sent in USD is a guaranteed HTTP 400.
+    assert offer["pricingSummary"]["price"] == {"value": "24.50", "currency": "GBP"}
+    assert offer["listingPolicies"] == {
+        "fulfillmentPolicyId": "ENV-FULFILLMENT",
+        "paymentPolicyId": "ENV-PAYMENT",
+        "returnPolicyId": "ENV-RETURN",
+    }
+    # Nothing is configured, so the key is omitted rather than sent as "".
+    assert "merchantLocationKey" not in offer
+
+
+def test_a_rejected_offer_batch_stores_ebays_reason_and_keeps_the_ledger_honest(
+    client, inbox, runtime
+) -> None:
+    """eBay rejected the whole ``bulk_create_offer`` call: the reason must reach the ledger."""
+    settings, fake, ebay_client, storage = runtime
+    fake.offer_failure_status = 400
+    approved = _products(3, client, inbox)
+
+    with session_scope() as db:
+        run = publisher.run_publish(
+            db,
+            product_ids=[product.product_id for product in approved],
+            settings=settings,
+            storage=storage,
+            client=ebay_client,
+        )
+        items = publisher.list_items(db, run.id)
+
+        assert run.status is PublishRunStatus.COMPLETED_WITH_ERRORS
+        assert run.estimated_ebay_calls == 3
+        # Inventory and offer were both spent; the publish stage was never reached.
+        assert run.actual_ebay_calls == 2
+        assert "estimated 3, actual 2" in (run.error_summary or "")
+
+        assert [item.stage for item in items] == [PublishStage.OFFER] * 3
+        assert [item.status for item in items] == [PublishItemStatus.FAILED] * 3
+        # eBay's own error object is kept verbatim — errorId, message and parameters included.
+        for item in items:
+            error = (item.ebay_errors or [{}])[0]
+            assert error["errorId"] == 25016
+            assert error["inputRefIds"] == ["currency"]
+            assert error["parameters"] == [{"name": "paramPath", "value": "USD"}]
+            assert item.ebay_http_status == 400
+
+    assert fake.count(INVENTORY_PATH) == 1
+    assert fake.count(OFFER_PATH) == 1
+    assert fake.count(PUBLISH_PATH) == 0
+
+
+def test_a_finished_run_is_never_executed_twice(client, inbox, runtime) -> None:
+    """A second pass has nothing pending, so it would overwrite ``actual`` with 0."""
+    settings, fake, ebay_client, storage = runtime
+    approved = _products(2, client, inbox)
+    product_ids = [product.product_id for product in approved]
+
+    with session_scope() as db:
+        run = publisher.run_publish(
+            db, product_ids=product_ids, settings=settings, storage=storage, client=ebay_client
+        )
+        assert run.actual_ebay_calls == 3
+        calls_after_first_pass = fake.bulk_call_count()
+
+        again = publisher.execute_run_in_session(
+            db, run, settings=settings, storage=storage, client=ebay_client
+        )
+
+        assert again.status is PublishRunStatus.COMPLETED
+        assert again.actual_ebay_calls == 3  # not clobbered with the second pass's 0
+        assert "Call ledger mismatch" not in (again.error_summary or "")
+        assert [item.status for item in publisher.list_items(db, again.id)] == [
+            PublishItemStatus.SUCCESS
+        ] * 2
+
+    assert fake.bulk_call_count() == calls_after_first_pass
+
+
 def test_rerun_skips_published_products_and_uploads_nothing(client, inbox, runtime) -> None:
     settings, fake, ebay_client, storage = runtime
     approved = _products(3, client, inbox)
@@ -376,3 +578,144 @@ def test_plan_run_refuses_when_nothing_is_approved(client) -> None:
             publisher.plan_run(db, all_approved=True)
 
     assert excinfo.value.code == "NO_APPROVED_PRODUCTS"
+
+
+# --------------------------------------------------------------------------- #
+# Retrying a product whose offer eBay already has (error 25002)
+# --------------------------------------------------------------------------- #
+def test_a_retry_refreshes_the_offer_a_failed_publish_already_created(
+    client, inbox, runtime
+) -> None:
+    """eBay keeps the offer when publishing fails, so the retry must reuse that offerId.
+
+    ``bulkCreateOffer`` for the same SKU would answer ``25002`` ("Offer entity already
+    exists"); updating the stored offer with the latest payload avoids the second create
+    entirely — and the retry's ledger stays the same three calls.
+    """
+    settings, fake, ebay_client, storage = runtime
+    approved = _products(1, client, inbox)
+    product_id = approved[0].product_id
+    offer_id = f"OFFER-{approved[0].sku_code}"
+    fake.rejected_publish_offer_ids = {offer_id}
+
+    with session_scope() as db:
+        first = publisher.run_publish(
+            db, product_ids=[product_id], settings=settings, storage=storage, client=ebay_client
+        )
+        run_id = first.id
+        item = publisher.list_items(db, run_id)[0]
+        assert item.stage is PublishStage.PUBLISH
+        assert item.status is PublishItemStatus.FAILED
+        # Saved before the publish stage ran, so the retry can find it again.
+        assert item.offer_id == offer_id
+
+    assert {product.id: product for product in _run_products([product_id])}[
+        product_id
+    ].ebay_offer_id == offer_id
+
+    fake.rejected_publish_offer_ids.clear()
+    with session_scope() as db:
+        retry = publisher.retry_failed_run(
+            db, run_id, settings=settings, storage=storage, client=ebay_client
+        )
+        retried = publisher.list_items(db, retry.id)[0]
+        assert retry.status is PublishRunStatus.COMPLETED
+        assert retry.actual_ebay_calls == retry.estimated_ebay_calls == 3
+        assert retried.status is PublishItemStatus.SUCCESS
+        assert retried.offer_id == offer_id
+        assert retried.listing_id == f"LISTING-{offer_id}"
+
+    # Exactly one create for that SKU (the first run); the retry updated it in place.
+    assert fake.count(OFFER_PATH) == 1
+    assert [row["offerId"] for row in fake.updated_offers] == [offer_id]
+    assert fake.updated_offers[0]["categoryId"] == "15687"
+    assert fake.count(PUBLISH_PATH) == 2
+    assert {product.id: product for product in _run_products([product_id])}[
+        product_id
+    ].status is ProductStatus.PUBLISHED
+
+
+def test_an_offer_ebay_already_has_is_found_by_sku_and_updated(client, inbox, runtime) -> None:
+    """eBay created the offer but the id never reached us: the lookup is what recovers it."""
+    settings, fake, ebay_client, storage = runtime
+    approved = _products(1, client, inbox)
+    product_id = approved[0].product_id
+    offer_id = f"OFFER-{approved[0].sku_code}"
+    fake.duplicate_offer_skus = {approved[0].sku_code}
+    fake.existing_offers = {approved[0].sku_code: offer_id}
+    # eBay reports another marketplace's offer for the same SKU: it must be ignored.
+    fake.extra_offer_rows = [
+        {"offerId": "OFFER-GB", "sku": approved[0].sku_code, "marketplaceId": "EBAY_GB"}
+    ]
+
+    with session_scope() as db:
+        run = publisher.run_publish(
+            db, product_ids=[product_id], settings=settings, storage=storage, client=ebay_client
+        )
+        item = publisher.list_items(db, run.id)[0]
+        # The item published instead of failing on 25002.
+        assert run.status is PublishRunStatus.COMPLETED
+        assert item.status is PublishItemStatus.SUCCESS
+        assert item.offer_id == offer_id
+        assert item.listing_id == f"LISTING-{offer_id}"
+
+    # The lookup asked for this SKU on this marketplace, and the offer was updated, not replaced.
+    assert fake.offer_lookups[0]["sku"] == approved[0].sku_code
+    assert fake.offer_lookups[0]["marketplace_id"] == "EBAY_US"
+    assert [row["offerId"] for row in fake.updated_offers] == [offer_id]
+    assert fake.updated_offers[0]["sku"] == approved[0].sku_code
+    assert {product.id: product for product in _run_products([product_id])}[
+        product_id
+    ].status is ProductStatus.PUBLISHED
+
+
+def test_an_existing_offer_error_without_a_lookup_hit_stays_a_failure(
+    client, inbox, runtime
+) -> None:
+    """A 25002 the lookup cannot resolve keeps eBay's own error — it is never "recovered"."""
+    settings, fake, ebay_client, storage = runtime
+    approved = _products(1, client, inbox)
+    product_id = approved[0].product_id
+    fake.duplicate_offer_skus = {approved[0].sku_code}  # 25002, but eBay returns no offer
+
+    with session_scope() as db:
+        run = publisher.run_publish(
+            db, product_ids=[product_id], settings=settings, storage=storage, client=ebay_client
+        )
+        item = publisher.list_items(db, run.id)[0]
+        assert run.status is PublishRunStatus.COMPLETED_WITH_ERRORS
+        assert item.stage is PublishStage.OFFER
+        assert item.status is PublishItemStatus.FAILED
+        assert (item.ebay_errors or [{}])[0]["errorId"] == 25002
+        assert "already exists" in (item.ebay_errors or [{}])[0]["message"]
+        assert item.offer_id is None
+
+    assert fake.updated_offers == []
+    assert fake.count(PUBLISH_PATH) == 0
+    assert {product.id: product for product in _run_products([product_id])}[
+        product_id
+    ].status is ProductStatus.PUBLISH_FAILED
+
+
+def test_a_25002_that_is_not_an_existing_offer_does_not_cost_a_lookup(
+    client, inbox, runtime
+) -> None:
+    """``25002`` is also eBay's generic id, so only the "already exists" wording recovers."""
+    settings, fake, ebay_client, storage = runtime
+    approved = _products(1, client, inbox)
+    fake.rejected_offer_skus = {approved[0].sku_code}  # 25002 "The item condition…"
+
+    with session_scope() as db:
+        run = publisher.run_publish(
+            db,
+            product_ids=[approved[0].product_id],
+            settings=settings,
+            storage=storage,
+            client=ebay_client,
+        )
+        item = publisher.list_items(db, run.id)[0]
+        assert item.status is PublishItemStatus.FAILED
+        assert (item.ebay_errors or [{}])[0]["longMessage"].startswith("The item condition")
+
+    assert fake.offer_lookups == []
+    assert fake.updated_offers == []

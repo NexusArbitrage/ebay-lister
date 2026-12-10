@@ -12,7 +12,9 @@ PLAN.md §4.4 defines the contract, and two details are load-bearing:
 The category check is deliberately soft: it verifies ``category_id`` against
 ``ebay_categories`` *only when that cache has rows for the configured marketplace*. Before
 Step 6's taxonomy sync the table is empty, and Step 5 has to work standalone — so a non-empty
-id is accepted then and re-verified (against a real tree) once the cache exists.
+id is accepted then and re-verified (against a real tree) once the cache exists. When the cache
+*does* know the id, it must be a **leaf**: eBay creates an offer for a parent category but
+refuses to *publish* it, and that failure lands on the last stage after the offer exists.
 """
 
 from __future__ import annotations
@@ -46,6 +48,9 @@ MSG_PRICE_NOT_POSITIVE: Final = "The price must be greater than zero."
 MSG_CONDITION_MISSING: Final = "Choose a condition."
 MSG_CATEGORY_MISSING: Final = "Choose an eBay category."
 MSG_CATEGORY_UNKNOWN: Final = "That category id is not in the cached eBay category tree."
+MSG_CATEGORY_NOT_LEAF: Final = (
+    "That category has sub-categories; choose the most specific (leaf) category."
+)
 MSG_PHOTOS_MISSING: Final = "Keep at least one photo in the listing."
 
 
@@ -115,18 +120,19 @@ def check_category(
         # Step 6 has not synced the taxonomy yet: accept any non-empty id.
         return None
 
-    known = int(
-        db.scalar(
-            select(func.count())
-            .select_from(EbayCategory)
-            .where(
-                EbayCategory.marketplace_id == marketplace,
-                EbayCategory.category_id == category_id,
-            )
+    known = db.scalar(
+        select(EbayCategory).where(
+            EbayCategory.marketplace_id == marketplace,
+            EbayCategory.category_id == category_id,
         )
-        or 0
     )
-    return None if known else f"{MSG_CATEGORY_UNKNOWN} ({category_id})"
+    if known is None:
+        return f"{MSG_CATEGORY_UNKNOWN} ({category_id})"
+    if not known.is_leaf:
+        # eBay happily creates an offer in a parent category but refuses to publish it, so
+        # catch it here — one local check instead of a failure on the very last stage.
+        return f"{MSG_CATEGORY_NOT_LEAF} ({category_id})"
+    return None
 
 
 def listing_photo_count(db: Session, product: Product) -> int:

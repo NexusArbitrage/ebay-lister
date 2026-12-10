@@ -32,7 +32,7 @@ def result(**overrides: Any) -> VisionResult:
         "description": "Black cotton t-shirt with a printed band graphic.\n\nSingle stitch hems.",
         "brand": "Screen Stars",
         "category_suggestion": "Men's T-Shirts",
-        "item_specifics": {"Type": "T-Shirt", "Size": "L"},
+        "item_specifics": [{"name": "Type", "value": "T-Shirt"}, {"name": "Size", "value": "L"}],
         "suggested_condition_code": "USED_GOOD",
         "confidence": 0.8,
     }
@@ -137,6 +137,8 @@ def test_render_prompt_falls_back_to_the_builtin_template() -> None:
         "item_specifics",
         "confidence",
     ]
+    # Gemini's Developer API cannot express a string map, so aspects are a list of pairs.
+    assert rendered.response_schema["properties"]["item_specifics"]["type"] == "array"
 
 
 def test_render_prompt_omits_empty_blocks() -> None:
@@ -193,9 +195,14 @@ def test_build_response_schema_returns_an_independent_copy() -> None:
     first = build_response_schema()
     first["required"].append("brand")
     first["properties"]["title"]["type"] = "integer"
+    first["properties"]["item_specifics"]["items"]["required"].append("unit")
 
     assert "brand" not in build_response_schema()["required"]
     assert build_response_schema()["properties"]["title"]["type"] == "string"
+    assert build_response_schema()["properties"]["item_specifics"]["items"]["required"] == [
+        "name",
+        "value",
+    ]
 
 
 # --------------------------------------------------------------------------- #

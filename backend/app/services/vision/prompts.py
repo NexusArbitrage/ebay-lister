@@ -16,11 +16,18 @@ Nothing here touches the database, the network or FastAPI.
 
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from app.services.vision.base import TITLE_HARD_LIMIT, ListingContext, VisionResult
+from app.services.vision.base import (
+    ITEM_SPECIFICS_SCHEMA,
+    TITLE_HARD_LIMIT,
+    ListingContext,
+    VisionResult,
+    prepare_response_schema,
+)
 
 #: ``app_settings`` key holding the structured SEO rules.
 SEO_RULES_KEY = "listing.seo_rules"
@@ -98,9 +105,9 @@ How to write it:
 3. description: plain text with short paragraphs or single-line dashes. Say what it is,
    what makes it useful, what is included, and any flaw you can see. Do not re-state the
    condition label.
-4. item_specifics: 5-15 flat string pairs using eBay aspect names (Brand, Type, Size,
-   Colour, Material, Style, Model, MPN, Features, Theme...). Use "Does not apply" only when
-   an aspect truly cannot be known.
+4. item_specifics: 5-15 aspects, each one object with a "name" and a "value" (Brand, Type,
+   Size, Colour, Material, Style, Model, MPN, Features, Theme...). Use "Does not apply" only
+   when an aspect truly cannot be known.
 5. suggested_condition_code: one of NEW, NEW_OTHER, NEW_WITH_DEFECTS, USED_EXCELLENT,
    USED_GOOD, USED_ACCEPTABLE, FOR_PARTS.
 6. confidence: 0.0-1.0, honestly reflecting how clearly the photos identify the item.
@@ -108,7 +115,9 @@ How to write it:
 Return the JSON object now.
 """
 
-#: JSON Schema handed to the provider (mirrors :class:`VisionResult`).
+#: JSON Schema handed to the provider (mirrors :class:`VisionResult`). ``item_specifics`` is
+#: :data:`~app.services.vision.base.ITEM_SPECIFICS_SCHEMA` — a list of name/value objects, because
+#: the Gemini Developer API cannot describe a string map.
 RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "required": ["title", "description", "item_specifics", "confidence"],
@@ -136,11 +145,7 @@ RESPONSE_SCHEMA: dict[str, Any] = {
             "nullable": True,
             "description": "eBay category id, only when you are confident it is correct.",
         },
-        "item_specifics": {
-            "type": "object",
-            "description": "Flat eBay aspect names mapped to string values.",
-            "additionalProperties": {"type": "string"},
-        },
+        "item_specifics": ITEM_SPECIFICS_SCHEMA,
         "suggested_condition_code": {
             "type": "string",
             "nullable": True,
@@ -196,11 +201,7 @@ class RenderedPrompt:
 
 def build_response_schema() -> dict[str, Any]:
     """A fresh copy of :data:`RESPONSE_SCHEMA`, so callers cannot mutate the constant."""
-    return {
-        **RESPONSE_SCHEMA,
-        "required": list(RESPONSE_SCHEMA["required"]),
-        "properties": {key: dict(value) for key, value in RESPONSE_SCHEMA["properties"].items()},
-    }
+    return copy.deepcopy(RESPONSE_SCHEMA)
 
 
 # --------------------------------------------------------------------------- #
@@ -368,11 +369,15 @@ def render_prompt(template: PromptTemplateLike | None, context: ListingContext) 
         },
     ).strip()
 
-    schema = getattr(template, "response_schema", None) or build_response_schema()
+    schema = prepare_response_schema(
+        getattr(template, "response_schema", None) or build_response_schema()
+    )
 
     return RenderedPrompt(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
+        # A stored row may predate the list-of-pairs contract (or be hand-edited): the preview
+        # therefore shows exactly the schema that will be sent.
         response_schema=schema,
         prompt_version=getattr(template, "version", None) or PROMPT_VERSION,
         rule_instructions=instructions,
@@ -480,6 +485,7 @@ __all__ = [
     "CONDITION_WORDS",
     "DEFAULT_SEO_RULES",
     "DEFAULT_TITLE_MAX_CHARS",
+    "ITEM_SPECIFICS_SCHEMA",
     "PROMPT_VERSION",
     "RESPONSE_SCHEMA",
     "RenderedPrompt",

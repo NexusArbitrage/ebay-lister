@@ -42,7 +42,7 @@ type LoadState =
       defaults: Record<string, unknown>;
     };
 
-type Action = "r2" | "token" | "policies" | "categories" | "rules" | "defaults" | null;
+type Action = "r2" | "token" | "policies" | "categories" | "location" | "rules" | "defaults" | null;
 
 function message(error: unknown): string {
   if (error instanceof ApiError) return error.message;
@@ -314,6 +314,19 @@ export function SettingsPage() {
                       void runAction("categories", async () => {
                         const result = await ebayApi.syncCategories();
                         return `Category tree ${result.tree_id} cached: ${result.categories} categories — 1–2 calls.`;
+                      })
+                    }
+                  />
+                  <Button
+                    label={action === "location" ? "Checking…" : "Sync Location"}
+                    busy={action === "location"}
+                    disabled={!state.auth.configured}
+                    onClick={() =>
+                      void runAction("location", async () => {
+                        const result = await ebayApi.syncLocation();
+                        return result.created
+                          ? `Inventory location "${result.key}" created and stored — 2 calls.`
+                          : `Inventory location "${result.key}" already exists — 1 call.`;
                       })
                     }
                   />

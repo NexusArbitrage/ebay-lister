@@ -192,6 +192,7 @@ data/
 | GET | `/api/v1/ebay/auth/status` | environment, marketplace, token lifetime, cache freshness (**never** refreshes) | 0 |
 | POST | `/api/v1/ebay/auth/refresh` | force a new access token (the token itself is never returned) | 1 |
 | POST | `/api/v1/ebay/sync/policies` | fulfillment/payment/return policies → `ebay_policies` | 3 |
+| POST | `/api/v1/ebay/sync/location` | find/create the inventory location an offer points at (`merchantLocationKey`) and store its key | 1–2 |
 | POST | `/api/v1/ebay/sync/categories` | full category tree → `ebay_categories` (`{tree_id?}`) | 1–2 |
 | POST | `/api/v1/ebay/sync/aspects` | `{category_ids}` (≤ 10) → `ebay_category_aspects` | n |
 | GET | `/api/v1/ebay/policies` | cached policies + the ids the publisher would use | 0 |
@@ -335,8 +336,18 @@ one fully, and approves it for Step 6 to publish. Every call it makes is local.
   writers of `sort_index` / `is_primary`. Excluding the primary promotes the next photo, and
   the QR label shot can never be restored into a listing.
 * **Categories are verified twice.** When `ebay_categories` has rows for
-  `EBAY_MARKETPLACE_ID` (after Step 6 syncs the taxonomy) the id must exist there; while the
-  cache is empty — Step 5 standalone — any non-empty id is accepted.
+  `EBAY_MARKETPLACE_ID` (after Step 6 syncs the taxonomy) the id must exist there *and* be a
+  leaf — eBay creates an offer in a parent category but refuses to publish it, and that failure
+  lands after the offer exists; while the cache is empty — Step 5 standalone — any non-empty id
+  is accepted. Set `EBAY_CATEGORY_TREE_ID` to the tree of that marketplace (`3` for `EBAY_GB`,
+  `0` for `EBAY_US`): the review picker only searches the cached tree.
+* **The picker never ellipsises a path.** Long breadcrumbs wrap over two lines — the leaf name
+  in bold, the full `full_path` underneath in small grey text, with the whole path in a `title`.
+  Parent rows are rendered muted and inert, so only `is_leaf === true` categories can be clicked
+  (eBay creates the offer and only then refuses to publish it). The chosen leaf's breadcrumb is
+  echoed under the input and saved to `products.category_path` via `PATCH /products/{id}`, so it
+  survives a reload; typing an id in the manual field clears it, because a typed id has no
+  cached path to show.
 * **History is append-only.** Approve, unapprove and archive each write one
   `product_status_history` row with `actor=USER`, which `/products/{id}/history` returns in
   chronological order.
@@ -368,6 +379,13 @@ python scripts/seed_ebay_cache.py --all    # policies (3 calls) + category tree 
 python scripts/seed_ebay_cache.py --aspects --category-ids 15687   # aspects, on demand
 ```
 
+The consent URL asks for `https://api.ebay.com/oauth/api_scope` (Commerce Taxonomy: category
+tree + item aspects) plus `sell.inventory`, `sell.account` and `sell.fulfillment`. **eBay cannot
+widen a refresh token's grant**, so a token minted before the Commerce scope was added must be
+re-minted with the script above. Until it is, the API falls back to the three `sell.*` scopes —
+publishing keeps working, while category/aspect sync reports the missing `api_scope` and the
+command that fixes it.
+
 Everything above is also a button on `/settings`: **Test R2 Storage**, **Refresh Token**,
 **Sync Policies**, **Sync Categories**. Policy ids resolve `app_settings['ebay.default_policies']`
 → `ebay_policies` cache → `EBAY_*_POLICY_ID`, so a run never touches the account API (`D10`).
@@ -377,18 +395,36 @@ Everything above is also a button on `/settings`: **Test R2 Storage**, **Refresh
 1. **Validate** every `APPROVED` product again (cheap, local, no network).
 2. **Upload** each active photo whose `r2_url` is still empty → `photos.r2_url` + status `UPLOADED`.
 3. **Inventory items** in chunks of 25 → per-item `statusCode`/`errors[]` recorded.
-4. **Offers** in chunks of 25 → `offerId` saved on the product + `product_listings`.
+4. **Offers** in chunks of 25 → `offerId` saved on the product + `product_listings` **and
+   flushed immediately**, because eBay keeps the offer even when the next stage fails. A
+   product that already carries an `ebay_offer_id` is refreshed with `PUT /offer/{offerId}`
+   instead of being created twice.
 5. **Publish** in chunks of 25 → `listingId`, `published_at`, `status = PUBLISHED`, history row.
 6. **Reconcile** the meter: `publish_runs.actual_ebay_calls` vs `estimated_ebay_calls`; a
    mismatch is logged and written to `error_summary` rather than hidden.
 
+* **A retry never trips over `25002` ("Offer entity already exists")**. eBay creates the offer
+  in stage 4, so any failure in stage 5 leaves an offer behind that our ledger may not know the
+  id of. Two guards fix that: the stored `ebay_offer_id` is refreshed with a `PUT` *before* any
+  create call is spent, and a `bulkCreateOffer` that still answers `25002` with that message
+  falls back to `GET /sell/inventory/v1/offer?sku=…` (matching `marketplaceId`), updates the
+  offer it finds, saves the id and publishes it. Any other `25002` (eBay also uses that id for
+  "invalid data") stays a per-item failure with eBay's own wording — a recovery never hides a
+  genuinely broken payload. A recovered retry spends two extra calls (`GET` + `PUT`) instead of
+  one `bulkCreateOffer`, and step 6 says so.
+* **`brand` and `mpn` travel together** (eBay's `BrandMPN` rule). Both are resolved from the
+  product's own columns *and* from `item_specifics` (case-insensitively, trimmed); a brand with
+  no part number is paired with `Does not apply` and both are mirrored into `aspects`, so a
+  listing never fails on a missing or unpairable Brand/MPN. A product with neither sends neither
+  key.
 * **Dry run** walks steps 1–5 in memory — validation, policy resolution, both payloads, the
   chunk plan — and finishes with `actual == estimated` and **zero** HTTP requests.
 * **Per-item isolation (`D12`)**: one rejected item becomes `PUBLISH_FAILED` with eBay's own
   `errors[]` on its `publish_items` row; the rest of the batch publishes, and *Retry failed*
   re-runs just those items.
 * **Re-runs are safe**: `createOrReplace` is idempotent, cached `r2_url`s mean 0 new uploads,
-  and already-`PUBLISHED` products are recorded as `SKIPPED`.
+  and already-`PUBLISHED` products are recorded as `SKIPPED`. A retry of a `PUBLISH_FAILED`
+  product reuses the offer its first attempt created instead of asking eBay for a second one.
 * `storage_bin` is never sent to eBay and never required to publish.
 
 ### Smoke checklist
@@ -401,6 +437,7 @@ Everything above is also a button on `/settings`: **Test R2 Storage**, **Refresh
 | Same run again | items `SKIPPED`, 0 eBay calls, 0 R2 uploads |
 | One invalid item | only that product `PUBLISH_FAILED`, error JSON preserved, others `PUBLISHED` |
 | `POST /publish/runs/{id}/retry-failed` | new run with exactly the failed items; a clean run returns `409` |
+| Retry after a `bulkPublishOffer` failure | the stored offer is `PUT`, no second offer / no `25002`, `PUBLISHED` |
 
 ## Database
 

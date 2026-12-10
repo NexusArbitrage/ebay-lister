@@ -66,17 +66,20 @@ class EbayApiError(EbayError):
         errors: list[dict[str, Any]] | None = None,
         code: str | None = None,
         details: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
     ) -> None:
         self.endpoint = endpoint
         self.http_status = http_status
         self.errors = errors or []
-        payload = dict(details or {})
-        payload.setdefault("endpoint", endpoint)
+        #: The decoded (error) body, so a bulk caller can still align eBay's per-item results.
+        self.payload = payload or {}
+        payload_details = dict(details or {})
+        payload_details.setdefault("endpoint", endpoint)
         if http_status is not None:
-            payload.setdefault("http_status", http_status)
+            payload_details.setdefault("http_status", http_status)
         if self.errors:
-            payload.setdefault("errors", self.errors)
-        super().__init__(message, code=code, details=payload)
+            payload_details.setdefault("errors", self.errors)
+        super().__init__(message, code=code, details=payload_details)
 
 
 __all__ = [

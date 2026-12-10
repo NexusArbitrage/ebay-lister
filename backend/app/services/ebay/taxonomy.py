@@ -26,9 +26,14 @@ from app.core.logging import get_logger
 from app.db.base import utcnow
 from app.db.enums import AspectCardinality, AspectMode
 from app.models.ebay import EbayCategory, EbayCategoryAspect
+from app.services.ebay.auth import OAUTH_SCOPES
 from app.services.ebay.client import EbayClient
+from app.services.ebay.errors import EbayApiError
 
 logger = get_logger("ebay.taxonomy")
+
+#: The Commerce scope every Taxonomy call needs (see :mod:`app.services.ebay.auth`).
+COMMERCE_SCOPE = OAUTH_SCOPES[0]
 
 DEFAULT_TREE_PATH = "/commerce/taxonomy/v1/get_default_category_tree_id"
 CATEGORY_TREE_PATH = "/commerce/taxonomy/v1/category_tree/{tree_id}"
@@ -64,6 +69,35 @@ class AspectSyncResult:
     per_category: dict[str, int] = field(default_factory=dict)
 
 
+def _taxonomy_json(
+    client: EbayClient,
+    path: str,
+    *,
+    params: dict[str, Any] | None = None,
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One Taxonomy call; a 403 becomes the instruction the owner can actually act on.
+
+    Taxonomy is the only part of the app that needs eBay's bare ``api_scope`` grant, so a refresh
+    token minted before that scope was added fails here while the publisher keeps working — which
+    is exactly the moment a vague "HTTP 403" costs an hour.
+    """
+    try:
+        if body is None:
+            return client.get_json(path, params=params)
+        return client.post_json(path, body)
+    except EbayApiError as exc:
+        if exc.http_status != 403:
+            raise
+        raise EbayApiError(
+            f"{exc} The refresh token has no {COMMERCE_SCOPE} grant: re-run "
+            "scripts/ebay_oauth_bootstrap.py and replace EBAY_REFRESH_TOKEN.",
+            endpoint=exc.endpoint,
+            http_status=exc.http_status,
+            errors=exc.errors,
+        ) from exc
+
+
 def resolve_tree_id(db: Session, client: EbayClient, *, settings: Settings | None = None) -> str:
     """The category tree id for this marketplace: explicit setting first, else 1 lookup."""
     resolved = settings or get_settings()
@@ -71,8 +105,8 @@ def resolve_tree_id(db: Session, client: EbayClient, *, settings: Settings | Non
     if configured and configured != "0":
         return configured
 
-    payload = client.get_json(
-        DEFAULT_TREE_PATH, params={"marketplace_id": resolved.ebay_marketplace_id}
+    payload = _taxonomy_json(
+        client, DEFAULT_TREE_PATH, params={"marketplace_id": resolved.ebay_marketplace_id}
     )
     tree_id = str(payload.get("categoryTreeId") or configured or "0").strip()
     logger.info("Default category tree for %s is %s", resolved.ebay_marketplace_id, tree_id)
@@ -95,7 +129,8 @@ def sync_categories(
     if effective_tree is None or effective_tree == "0":
         effective_tree = resolve_tree_id(db, client, settings=resolved)
 
-    payload = client.get_json(
+    payload = _taxonomy_json(
+        client,
         CATEGORY_TREE_PATH.format(tree_id=effective_tree),
         params={"marketplace_id": marketplace},
     )
@@ -215,9 +250,10 @@ def sync_category_aspects(
     fetched_at = utcnow()
     result = AspectSyncResult(tree_id=effective_tree, fetched_at=fetched_at)
     for category_id in requested:
-        payload = client.post_json(
+        payload = _taxonomy_json(
+            client,
             ITEM_ASPECTS_PATH.format(tree_id=effective_tree),
-            {"category_id": category_id},
+            body={"category_id": category_id},
         )
         aspects = payload.get("aspects")
         entries = (

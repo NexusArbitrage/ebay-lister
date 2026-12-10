@@ -182,10 +182,15 @@ def retry_failed(
     background: BackgroundTasks,
     payload: PublishRunRequest | None = None,
 ) -> PublishRunDetail:
-    """A brand-new run covering just the ``FAILED`` items of ``run_id``."""
+    """A brand-new run covering just the ``FAILED`` items of ``run_id``.
+
+    Only *planned* here: the route hands the new run id to the background task (or blocks when
+    ``wait`` is set). Planning and executing in one call would publish the retry twice and let
+    the second, empty pass overwrite the ledger of the first.
+    """
     dry_run = bool(payload and payload.dry_run)
     wait = bool(payload and payload.wait)
-    new_run = publisher.retry_failed_run(db, run_id, dry_run=dry_run, settings=settings)
+    new_run = publisher.plan_retry_run(db, run_id, dry_run=dry_run, settings=settings)
     db.commit()
     new_run_id = new_run.id
 

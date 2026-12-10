@@ -17,7 +17,15 @@ from app.api.deps import (
     settings_dependency,
 )
 
-from ebay_factory import FakeEbay, make_client, make_settings, make_storage
+from ebay_factory import (
+    INVENTORY_PATH,
+    OFFER_PATH,
+    PUBLISH_PATH,
+    FakeEbay,
+    make_client,
+    make_settings,
+    make_storage,
+)
 from publish_factory import ApprovedProduct, make_approved_products
 
 PUBLISH = "/api/v1/publish"
@@ -162,6 +170,41 @@ def test_retry_failed_refuses_a_clean_run(client, inbox, ebay) -> None:
 
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "NO_FAILED_ITEMS"
+
+
+def test_retry_failed_executes_the_retry_run_exactly_once(client, inbox, ebay) -> None:
+    """The route plans, the background task executes — never both (the ledger would lie)."""
+    fake, _storage = ebay
+    approved = _approved(client, inbox, 3)
+    product_ids = [product.product_id for product in approved]
+    fake.rejected_inventory_skus = {approved[1].sku_code}
+
+    first = client.post(f"{PUBLISH}/run", json={"product_ids": product_ids, "wait": True})
+    assert first.status_code == 202, first.text
+    first_run = first.json()
+    assert first_run["counts"]["failed"] == 1
+    assert fake.count(INVENTORY_PATH) == 1
+
+    fake.rejected_inventory_skus.clear()
+    retried = client.post(f"{PUBLISH}/runs/{first_run['id']}/retry-failed", json={"wait": True})
+
+    assert retried.status_code == 202, retried.text
+    body = retried.json()
+    assert body["id"] != first_run["id"]
+    assert body["status"] == "COMPLETED"
+    assert body["counts"] == {
+        "total": 1,
+        "succeeded": 1,
+        "failed": 0,
+        "skipped": 0,
+        "pending": 0,
+    }
+    # The ledger is the retry's own three calls — not 0 from a second, empty execution.
+    assert body["actual_ebay_calls"] == body["estimated_ebay_calls"] == 3
+    # One more call per stage: the retry was executed once.
+    assert fake.count(INVENTORY_PATH) == 2
+    assert fake.count(OFFER_PATH) == 2
+    assert fake.count(PUBLISH_PATH) == 2
 
 
 def test_run_not_found_is_a_404(client, ebay) -> None:

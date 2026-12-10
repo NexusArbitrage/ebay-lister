@@ -765,6 +765,16 @@ export interface PolicySyncResponse {
   fetched_at: string;
 }
 
+/** Result of `POST /ebay/sync/location`: the offer's `merchantLocationKey`, created if needed. */
+export interface LocationSyncResponse {
+  marketplace_id: string;
+  key: string;
+  created: boolean;
+  existing: string[];
+  address: Record<string, string>;
+  stored: boolean;
+}
+
 export interface CategorySyncResponse {
   tree_id: string;
   marketplace_id: string;

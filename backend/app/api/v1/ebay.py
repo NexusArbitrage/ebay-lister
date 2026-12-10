@@ -29,10 +29,11 @@ from app.schemas.ebay import (
     EbayPolicyListResponse,
     EbayPolicyRead,
     EbayTokenRefreshResponse,
+    LocationSyncResponse,
     PolicySyncResponse,
 )
 from app.services import settings_service
-from app.services.ebay import account, mapper, taxonomy
+from app.services.ebay import account, locations, mapper, taxonomy
 
 router = APIRouter(tags=["ebay"])
 
@@ -109,6 +110,32 @@ def sync_policies(
         total=result.total,
         defaults_applied=result.defaults_applied,
         fetched_at=result.fetched_at,
+    )
+
+
+@router.post(
+    "/ebay/sync/location",
+    response_model=LocationSyncResponse,
+    summary="Create/find the inventory location an offer points at (1–2 eBay calls)",
+)
+def sync_location(
+    db: DbSession, settings: SettingsDep, client: EbayClientDep
+) -> LocationSyncResponse:
+    """Make ``merchantLocationKey`` usable: list locations, create one if needed, remember it.
+
+    ``bulkCreateOffer`` fails the whole batch when the key does not exist on the account, so a
+    fresh sandbox account needs this once. The key is stored in
+    ``app_settings['ebay.default_policies']`` and used by every later run.
+    """
+    result = locations.ensure_merchant_location(db, client, settings=settings)
+    db.commit()
+    return LocationSyncResponse(
+        marketplace_id=settings.ebay_marketplace_id,
+        key=result.key,
+        created=result.created,
+        existing=list(result.existing),
+        address=result.address,
+        stored=result.stored,
     )
 
 

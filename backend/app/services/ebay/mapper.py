@@ -11,6 +11,21 @@ Deliberate details:
   the owner's SEO rules; re-writing the copy here would double-append product codes and
   re-introduce the condition prose the rules forbid.
 * ``imageUrls`` are the *R2 public URLs* (D8). eBay never receives a local file.
+* ``bulkCreateOrReplaceInventoryItem`` requires a **SKU and a locale on every item** (error
+  ``25733`` otherwise), so both are set here rather than left to the caller: the SKU is
+  validated and the locale is the marketplace's language spelled with an underscore
+  (``en_GB``) — the ``Content-Language`` header keeps the hyphenated form.
+* ``bulkCreateOffer`` is equally unforgiving about a *batch*: it carries the marketplace's **own
+  currency** (``GBP`` on ``EBAY_GB`` — a USD price fails the whole call with error ``25016``), a
+  non-empty ``listingDescription`` and a numeric ``categoryId`` (eBay only publishes under a
+  leaf category, which the approval check enforces). ``merchantLocationKey`` is only sent when
+  one is configured: eBay treats it as optional and rejects an empty string, so a blank key is
+  omitted instead of sent (and ``POST /api/v1/ebay/sync/location`` can create one).
+* **``brand`` and ``mpn`` travel together** (eBay's ``BrandMPN`` rule). Both are resolved from
+  the product's own columns *and* from ``item_specifics`` (case-insensitively, trimmed), and a
+  product with a brand but no part number gets eBay's own placeholder — ``Does not apply`` —
+  instead of a rejection. When both are blank both keys are omitted, which is the pair eBay
+  accepts for a product that genuinely has neither.
 * Policy ids resolve **cache → ``app_settings`` → env**; a missing one is a local ``422``,
   raised before any eBay call is spent.
 """
@@ -37,19 +52,36 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle guard for typing only
 #: ``app_settings`` keys this module reads (PLAN.md §3.3).
 DEFAULT_POLICIES_KEY = "ebay.default_policies"
 
+#: eBay's ``BrandMPN`` pair: the two ``InventoryItem.product`` keys that must be sent together.
+BRAND_KEY = "brand"
+MPN_KEY = "mpn"
+#: Aspect names the pair is also read from — compared case-insensitively, trimmed.
+BRAND_ASPECT_NAMES: tuple[str, ...] = ("brand",)
+MPN_ASPECT_NAMES: tuple[str, ...] = ("mpn", "manufacturer part number")
+#: What eBay documents for a product with no manufacturer part number at all.
+NO_MPN = "Does not apply"
+
 #: The single error code the UI keys on when publishing cannot start.
 POLICIES_UNRESOLVED_CODE = "POLICIES_UNRESOLVED"
 MISSING_PRICE_CODE = "PRICE_MISSING"
+MISSING_SKU_CODE = "SKU_MISSING"
+MISSING_DESCRIPTION_CODE = "DESCRIPTION_MISSING"
+INVALID_CATEGORY_CODE = "CATEGORY_INVALID"
 
 
 @dataclass(frozen=True, slots=True)
 class ResolvedPolicies:
-    """The four identifiers every offer needs, however they were found."""
+    """The identifiers every offer needs, however they were found.
+
+    ``merchant_location_key`` is optional: eBay's ``Offer`` treats ``merchantLocationKey`` as an
+    optional field, so an account with no inventory location still gets a valid offer — the
+    field is simply omitted rather than sent empty (eBay rejects ``""``).
+    """
 
     fulfillment_policy_id: str
     payment_policy_id: str
     return_policy_id: str
-    merchant_location_key: str
+    merchant_location_key: str = ""
     #: ``cache`` | ``settings`` | ``env`` — which layer supplied the ids (diagnostics only).
     source: str = "settings"
 
@@ -74,11 +106,12 @@ _POLICY_FIELDS: tuple[tuple[EbayPolicyType, str, str], ...] = (
 
 
 def resolve_policies(db: Session, settings: Settings | None = None) -> ResolvedPolicies:
-    """Resolve the four identifiers, or raise a field-mapped ``422``.
+    """Resolve the identifiers, or raise a field-mapped ``422``.
 
     Order per policy: ``app_settings['ebay.default_policies']`` → cached default for this
     marketplace (``ebay_policies.is_default``, else the newest row) → ``.env``. Never touches
-    eBay: publishing must not depend on an account call (D10).
+    eBay: publishing must not depend on an account call (D10). The merchant location key is
+    resolved the same way but never blocks a run — see :class:`ResolvedPolicies`.
     """
     resolved = settings or get_settings()
     stored = settings_service.get_value(db, DEFAULT_POLICIES_KEY, {}) or {}
@@ -108,8 +141,8 @@ def resolve_policies(db: Session, settings: Settings | None = None) -> ResolvedP
         found["merchant_location_key"] = merchant_location
         if not stored.get("merchant_location_key"):
             sources.add("env")
-    else:
-        missing.append("merchant_location_key")
+    # A blank key is *not* a blocker: merchantLocationKey is optional on an Offer. Sending an
+    # empty string would fail the whole bulk call, so the payload omits the field instead.
 
     if missing:
         raise ValidationAppError(
@@ -128,7 +161,7 @@ def resolve_policies(db: Session, settings: Settings | None = None) -> ResolvedP
         fulfillment_policy_id=found["fulfillment"],
         payment_policy_id=found["payment"],
         return_policy_id=found["return"],
-        merchant_location_key=found["merchant_location_key"],
+        merchant_location_key=found.get("merchant_location_key", ""),
         source=source,
     )
 
@@ -168,7 +201,6 @@ def _policy_hint(field: str) -> str:
         "fulfillment": "Sync business policies or set EBAY_FULFILLMENT_POLICY_ID.",
         "payment": "Sync business policies or set EBAY_PAYMENT_POLICY_ID.",
         "return": "Sync business policies or set EBAY_RETURN_POLICY_ID.",
-        "merchant_location_key": "Set EBAY_MERCHANT_LOCATION_KEY to an eBay inventory location.",
     }.get(field, "Resolve this eBay identifier before publishing.")
 
 
@@ -222,29 +254,44 @@ def build_inventory_item_payload(
 ) -> dict[str, Any]:
     """The ``InventoryItem`` for stage 1 (``bulkCreateOrReplaceInventoryItem``).
 
+    ``sku`` and ``locale`` are always present: eBay rejects the *entire* batch with error
+    ``25733`` ("Valid SKU and locale information are required for all the InventoryItems in
+    the request") when either is missing from any item, so a blank SKU becomes a local
+    field-mapped ``422`` and the locale is derived from the marketplace (``en_GB``).
+
     ``condition`` comes from the review UI (defaulting to ``EBAY_DEFAULT_CONDITION``),
     quantity from the product (always 1 in Phase 1, D17) and the description is passed
     through untouched.
+
+    ``brand`` and ``mpn`` are resolved together (see :func:`resolve_brand_and_mpn`): eBay's
+    ``BrandMPN`` rule rejects an item that carries one without the other, so a brand with no
+    part number is paired with ``Does not apply`` rather than sent alone. Both values are also
+    mirrored into ``aspects`` — where Brand is usually a *required* aspect — without
+    overwriting a key the reviewer already filled in under a different case.
     """
     resolved = settings or get_settings()
-    brand = (product.brand or "").strip()
     aspects = normalise_aspects(product.item_specifics)
-    if brand and not any(name.lower() == "brand" for name in aspects):
-        # eBay's item specifics usually require Brand; the dedicated field is mirrored into
-        # aspects so a listing never fails on a missing required aspect.
-        aspects["Brand"] = [brand]
+    brand, mpn = resolve_brand_and_mpn(product, aspects)
+    if brand:
+        _mirror_aspect(aspects, "Brand", brand)
+    if mpn:
+        _mirror_aspect(aspects, "MPN", mpn)
 
     body: dict[str, Any] = {
         "title": (product.title or "").strip(),
-        "description": product.description or "",
+        # Verbatim, but never blank: eBay requires a description on the item as well.
+        "description": require_description(product),
         "imageUrls": list(photo_urls),
     }
     if brand:
-        body["brand"] = brand
+        body[BRAND_KEY] = brand
+    if mpn:
+        body[MPN_KEY] = mpn
     body["aspects"] = aspects
 
     return {
-        "sku": product.sku_code,
+        "sku": require_sku(product),
+        "locale": resolved.ebay_item_locale,
         "product": body,
         "condition": (product.condition_code or resolved.ebay_default_condition).strip(),
         "availability": {
@@ -253,31 +300,155 @@ def build_inventory_item_payload(
     }
 
 
+def resolve_brand_and_mpn(
+    product: Product, aspects: dict[str, list[str]]
+) -> tuple[str, str]:
+    """``(brand, mpn)`` for eBay's ``BrandMPN`` rule, from the row **and** the aspects.
+
+    The two keys are all-or-nothing on eBay: a ``brand`` without an ``mpn`` is rejected just
+    as an ``mpn`` without a ``brand`` is. So a brand with no part number is completed with
+    :data:`NO_MPN` (eBay's own wording for "this product has no part number"), while a product
+    with neither leaves both keys out entirely — the aspects stay exactly as stored.
+
+    The product's dedicated columns win over ``item_specifics`` because the review form edits
+    them directly; the aspects are the fallback for AI drafts that put Brand/MPN there only.
+    """
+    brand = _first_value(getattr(product, "brand", None), aspects, BRAND_ASPECT_NAMES)
+    mpn = _first_value(getattr(product, "product_code", None), aspects, MPN_ASPECT_NAMES)
+    if brand and not mpn:
+        mpn = NO_MPN
+    return brand, mpn
+
+
+def _first_value(
+    column: Any, aspects: dict[str, list[str]], names: tuple[str, ...]
+) -> str:
+    """The column when it holds something, else the first matching aspect value."""
+    value = str(column or "").strip()
+    if value:
+        return value
+    for wanted in names:
+        for aspect_name, values in aspects.items():
+            if aspect_name.strip().lower() != wanted:
+                continue
+            for candidate in values:
+                cleaned = str(candidate).strip()
+                if cleaned:
+                    return cleaned
+    return ""
+
+
+def _mirror_aspect(aspects: dict[str, list[str]], name: str, value: str) -> None:
+    """Add ``name: [value]`` unless the reviewer already filled that aspect in.
+
+    The comparison is case-insensitive so an AI draft's ``brand`` is never duplicated by a
+    second ``Brand`` key — eBay treats the names as the same aspect and rejects the duplicate.
+    """
+    if any(existing.strip().lower() == name.lower() for existing in aspects):
+        return
+    aspects[name] = [value]
+
+
+def require_sku(product: Product) -> str:
+    """The item's SKU, trimmed — a blank one is a local ``422``, not an eBay ``25733``.
+
+    Every Sell Inventory call keys on the SKU, so an empty value can never be made to work;
+    failing here keeps the reason ("this product has no SKU") out of eBay's generic batch
+    error and inside the review form's field map.
+    """
+    sku = str(product.sku_code or "").strip()
+    if not sku:
+        raise ValidationAppError(
+            "This product has no SKU, so eBay cannot create an inventory item for it.",
+            code=MISSING_SKU_CODE,
+            details={"fields": {"sku_code": "Assign a SKU before publishing."}},
+        )
+    return sku
+
+
 def build_offer_payload(
     product: Product,
     policies: ResolvedPolicies,
     *,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """The ``Offer`` for stage 2 (``bulkCreateOffer``): fixed price, qty 1, cached policies."""
+    """The ``Offer`` for stage 2 (``bulkCreateOffer``): fixed price, qty 1, cached policies.
+
+    Only field values eBay accepts in the configured marketplace are sent: the price is in the
+    marketplace's own currency, the category is a leaf id, the description is non-empty and
+    ``merchantLocationKey`` appears only when a location is configured (an empty string makes
+    eBay reject the *whole* bulk call, and the field is optional).
+    """
     resolved = settings or get_settings()
     price = money_value(product.price_cents)
-    return {
-        "sku": product.sku_code,
+    payload: dict[str, Any] = {
+        "sku": require_sku(product),
         "marketplaceId": resolved.ebay_marketplace_id,
         "format": ListingFormat.FIXED_PRICE.value,
         "availableQuantity": max(1, int(product.quantity or 1)),
-        "categoryId": (product.category_id or "").strip(),
-        "listingDescription": product.description or "",
+        "categoryId": require_category_id(product),
+        "listingDescription": require_description(product),
         "listingPolicies": policies.listing_policies(),
         "pricingSummary": {
             "price": {
                 "value": price,
-                "currency": product.currency or resolved.ebay_default_currency,
+                "currency": offer_currency(product, resolved),
             }
         },
-        "merchantLocationKey": policies.merchant_location_key,
     }
+    merchant_location = policies.merchant_location_key.strip()
+    if merchant_location:
+        payload["merchantLocationKey"] = merchant_location
+    return payload
+
+
+def offer_currency(product: Product, settings: Settings | None = None) -> str:
+    """``GBP`` on ``EBAY_GB`` — eBay rejects a price in any other currency for a marketplace.
+
+    ``bulk_create_offer`` answers ``400`` when ``pricingSummary.price.currency`` is not the
+    marketplace's currency (``USD`` on ``EBAY_GB``, say), and Phase 1 stores a single currency
+    per product, so the marketplace wins; a marketplace eBay exposed no currency for falls back
+    to the product's own value and then to ``EBAY_DEFAULT_CURRENCY``.
+    """
+    resolved = settings or get_settings()
+    marketplace_currency = resolved.ebay_marketplace_currency
+    if marketplace_currency:
+        return marketplace_currency
+    return str(product.currency or resolved.ebay_default_currency).strip().upper()
+
+
+def require_description(product: Product) -> str:
+    """The listing description, copied verbatim — a blank one can never be published.
+
+    eBay requires a description on the ``InventoryItem`` *and* on the ``Offer``; a blank field
+    fails the whole bulk call, so it is caught here as a field-mapped ``422`` instead.
+    """
+    description = product.description or ""
+    if not description.strip():
+        raise ValidationAppError(
+            "This product has no description, and eBay requires one on every listing.",
+            code=MISSING_DESCRIPTION_CODE,
+            details={"fields": {"description": "Write a description before publishing."}},
+        )
+    return description
+
+
+def require_category_id(product: Product) -> str:
+    """The leaf category id, trimmed: eBay rejects a blank or non-numeric ``categoryId``."""
+    category_id = str(product.category_id or "").strip()
+    if not category_id:
+        raise ValidationAppError(
+            "This product has no eBay category, and an offer needs a leaf category.",
+            code=INVALID_CATEGORY_CODE,
+            details={"fields": {"category_id": "Pick a leaf eBay category."}},
+        )
+    if not category_id.isdigit():
+        raise ValidationAppError(
+            f"'{category_id}' is not an eBay category id (eBay ids are numeric).",
+            code=INVALID_CATEGORY_CODE,
+            details={"fields": {"category_id": "Pick a leaf eBay category from the picker."}},
+        )
+    return category_id
 
 
 def money_value(price_cents: int | None) -> str:
@@ -311,8 +482,16 @@ def normalise_aspects(item_specifics: dict[str, Any] | None) -> dict[str, list[s
 
 
 __all__ = [
+    "BRAND_ASPECT_NAMES",
+    "BRAND_KEY",
     "DEFAULT_POLICIES_KEY",
+    "INVALID_CATEGORY_CODE",
+    "MISSING_DESCRIPTION_CODE",
     "MISSING_PRICE_CODE",
+    "MISSING_SKU_CODE",
+    "MPN_ASPECT_NAMES",
+    "MPN_KEY",
+    "NO_MPN",
     "POLICIES_UNRESOLVED_CODE",
     "ResolvedPolicies",
     "build_inventory_item_payload",
@@ -321,6 +500,11 @@ __all__ = [
     "image_urls",
     "money_value",
     "normalise_aspects",
+    "offer_currency",
     "order_photos_for_listing",
+    "require_category_id",
+    "require_description",
+    "require_sku",
+    "resolve_brand_and_mpn",
     "resolve_policies",
 ]

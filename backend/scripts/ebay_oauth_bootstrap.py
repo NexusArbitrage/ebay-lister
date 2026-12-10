@@ -20,20 +20,18 @@ import sys
 from pathlib import Path
 from urllib.parse import urlencode
 
-import httpx
-
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from app.core.config import Settings, get_settings  # noqa: E402
+from app.services.ebay.auth import OAUTH_SCOPES  # noqa: E402
+from app.services.ebay.transport import build_http_client  # noqa: E402
 
-#: Scopes the publisher actually needs (inventory + account + fulfillment).
-SCOPES = (
-    "https://api.ebay.com/oauth/api_scope/sell.inventory",
-    "https://api.ebay.com/oauth/api_scope/sell.account",
-    "https://api.ebay.com/oauth/api_scope/sell.fulfillment",
-)
+#: Scopes the publisher actually needs: the bare ``api_scope`` (Commerce Taxonomy: category tree +
+#: item aspects) plus inventory, account and fulfillment. Single source of truth lives in
+#: ``app/services/ebay/auth.py`` so the consent screen and the refresh exchange never diverge.
+SCOPES = OAUTH_SCOPES
 
 #: Consent host per environment (the token exchange itself always uses the API host).
 CONSENT_HOSTS = {
@@ -69,12 +67,13 @@ def exchange_code(settings: Settings, code: str) -> dict[str, object]:
         "code": code,
         "redirect_uri": settings.ebay_redirect_uri,
     }
-    response = httpx.post(
-        settings.ebay_oauth_token_url,
-        data=body,
-        headers=headers,
-        timeout=settings.ebay_request_timeout_seconds,
-    )
+    # Same IPv4-pinned transport as the API client: this script hits the same eBay hosts.
+    with build_http_client(timeout_seconds=settings.ebay_request_timeout_seconds) as http:
+        response = http.post(
+            settings.ebay_oauth_token_url,
+            data=body,
+            headers=headers,
+        )
     if response.status_code >= 400:
         raise SystemExit(
             f"eBay rejected the authorization code (HTTP {response.status_code}):\n"

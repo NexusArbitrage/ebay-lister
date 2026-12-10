@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from app.services.vision.base import (
     ImageInput,
+    ItemSpecific,
     ListingContext,
     VisionError,
     VisionProvider,
@@ -24,7 +25,9 @@ from app.services.vision.base import (
     VisionResult,
     VisionSchemaError,
     parse_vision_result,
+    prepare_response_schema,
     run_with_retries,
+    sanitise_response_schema,
     summarise_images,
 )
 from app.services.vision.factory import (
@@ -47,6 +50,7 @@ from app.services.vision.prompts import (
 __all__ = [
     "DEFAULT_SEO_RULES",
     "ImageInput",
+    "ItemSpecific",
     "ListingContext",
     "PROMPT_VERSION",
     "RenderedPrompt",
@@ -64,9 +68,11 @@ __all__ = [
     "get_vision_provider",
     "normalise_seo_rules",
     "parse_vision_result",
+    "prepare_response_schema",
     "render_prompt",
     "render_rule_instructions",
     "reset_vision_provider",
     "run_with_retries",
+    "sanitise_response_schema",
     "summarise_images",
 ]

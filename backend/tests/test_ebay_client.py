@@ -2,13 +2,33 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import httpx
 import pytest
+from app.core.config import locale_for_body
 from app.services.ebay import EbayApiError, EbayAuthError, EbayClient, EbayNotConfiguredError
+from app.services.ebay.auth import SELL_SCOPES, EbayAuthManager
+from app.services.ebay.client import (
+    describe_api_failure,
+    errors_from_payload,
+    format_ebay_errors,
+)
 from app.services.ebay.metering import CallTracker
+from app.services.ebay.transport import (
+    DEFAULT_TIMEOUT_SECONDS,
+    LOCAL_ADDRESS,
+    build_http_client,
+)
 
 from ebay_factory import (
     ACCESS_TOKEN,
+    COMMERCE_SCOPE,
     INVENTORY_PATH,
+    OFFER_CURRENCY_ERROR,
+    OFFER_PATH,
     TOKEN_PATH,
     FakeEbay,
     make_client,
@@ -66,6 +86,34 @@ def test_rejected_refresh_token_is_reported_with_the_reason() -> None:
     assert excinfo.value.details["environment"] == "sandbox"
 
 
+def test_a_token_minted_without_the_commerce_scope_falls_back_to_sell_scopes() -> None:
+    fake = FakeEbay(token_rejects_commerce_scope=True)
+    client = make_client(fake, make_settings())
+
+    # The older token cannot be widened, but publishing must keep working.
+    assert client.auth.token() == ACCESS_TOKEN
+
+    first, second = fake.token_request_scopes
+    assert COMMERCE_SCOPE in first
+    assert COMMERCE_SCOPE not in second
+    assert second == list(SELL_SCOPES)
+    assert client.tracker.auth_calls == 2
+
+
+def test_a_token_minted_without_the_commerce_scope_explains_the_fix() -> None:
+    fake = FakeEbay(token_failure_status=400, token_failure_error="invalid_scope")
+    client = make_client(fake, make_settings())
+
+    with pytest.raises(EbayAuthError) as excinfo:
+        client.auth.token()
+
+    # Both exchanges are refused, so the hint must send the owner back to the bootstrap script
+    # instead of leaving them with a bare "HTTP 400".
+    message = str(excinfo.value)
+    assert f"minted without {COMMERCE_SCOPE}" in message
+    assert "ebay_oauth_bootstrap.py" in message
+
+
 def test_token_expiry_is_margin_adjusted() -> None:
     fake = FakeEbay()
     client = make_client(fake, make_settings())
@@ -103,7 +151,15 @@ def test_content_language_follows_the_marketplace() -> None:
     assert fake.requests[-1].headers["content-language"] == "en-GB"
 
 
-def test_sandbox_and_production_use_different_hosts() -> None:
+def test_item_locale_is_the_body_spelling_of_the_content_language() -> None:
+    """One value, two spellings: the header keeps the hyphen, the JSON body uses ``_``."""
+    settings = make_settings(ebay_marketplace_id="EBAY_GB")
+
+    assert settings.ebay_content_language == "en-GB"
+    assert settings.ebay_item_locale == "en_GB"
+    assert locale_for_body(" en-GB ") == "en_GB"
+    assert locale_for_body("en") == "en"  # a bare language tag is already valid
+
     sandbox = make_client(FakeEbay(), make_settings(ebay_env="sandbox"))
     production = make_client(FakeEbay(), make_settings(ebay_env="production"))
 
@@ -151,9 +207,179 @@ def test_retries_are_bounded_then_the_error_surfaces() -> None:
     assert fake.count(INVENTORY_PATH) == 1
 
 
+# --------------------------------------------------------------------------- #
+# Error bodies: eBay's own reason, never a bare status code
+# --------------------------------------------------------------------------- #
+def test_a_rejected_bulk_call_reports_the_error_id_messages_and_parameters() -> None:
+    """A 400 from ``bulk_create_offer`` must say *what* eBay rejected, not just "HTTP 400".
+
+    eBay nestles those details inside ``responses[].errors[]`` on a 400, so the client has to
+    look there — this is the exact body sandbox returned for a GB offer priced in USD.
+    """
+    fake = FakeEbay(offer_failure_status=400)
+    client = make_client(fake, make_settings())
+
+    with pytest.raises(EbayApiError) as excinfo:
+        client.post(OFFER_PATH, {"requests": [{"sku": "SKU-0001"}]})
+
+    message = str(excinfo.value)
+    assert message.startswith(f"eBay POST {OFFER_PATH.lstrip('/')} failed with HTTP 400: ")
+    assert "25016" in message  # errorId
+    assert "The Invalid currency for channel value is invalid." in message  # message
+    assert "paramPath=USD" in message  # parameters
+    # eBay's error objects are kept verbatim for the ledger, and there is no body fallback.
+    assert excinfo.value.errors == [OFFER_CURRENCY_ERROR]
+    assert "body" not in excinfo.value.details
+    assert excinfo.value.details["http_status"] == 400
+    assert excinfo.value.details["endpoint"] == OFFER_PATH.lstrip("/")
+    # The decoded body rides along so the bulk layer can keep its per-item verdicts.
+    assert excinfo.value.payload["responses"][0]["sku"] == "SKU-0001"
+
+
+def test_a_failed_call_without_an_errors_array_quotes_the_body() -> None:
+    """eBay (or its gateway) sometimes answers with something that is not ``errors[]``."""
+    fake = FakeEbay(
+        offer_failure_status=400,
+        offer_failure_text="Invalid request: merchantLocationKey 'primary' does not exist",
+    )
+    client = make_client(fake, make_settings())
+
+    with pytest.raises(EbayApiError) as excinfo:
+        client.post(OFFER_PATH, {"requests": []})
+
+    message = str(excinfo.value)
+    assert "failed with HTTP 400" in message
+    assert "merchantLocationKey 'primary' does not exist" in message
+    assert excinfo.value.errors == []
+    assert excinfo.value.details["body"].startswith("Invalid request")
+
+
+def test_errors_are_found_inside_the_bulk_responses_envelope() -> None:
+    """A 400 from a bulk endpoint carries ``responses[].errors[]``, not a top-level array."""
+    payload = {
+        "responses": [
+            {"statusCode": 400, "sku": "SKU-0001", "errors": [{"errorId": 25016}]},
+            {"statusCode": 400, "sku": "SKU-0002"},
+        ]
+    }
+
+    assert errors_from_payload(payload) == [{"errorId": 25016}]
+
+
+def test_many_errors_are_summarised_after_the_first_three() -> None:
+    errors = [{"errorId": index, "message": f"bad item {index}"} for index in range(1, 6)]
+
+    text = format_ebay_errors(errors)
+
+    assert text.count("bad item") == 3
+    assert text.endswith("(+2 more)")
+
+
+def test_a_single_error_object_is_accepted_instead_of_an_array() -> None:
+    payload = {"errors": {"errorId": 25709, "message": "Bad key."}}
+
+    assert errors_from_payload(payload) == [{"errorId": 25709, "message": "Bad key."}]
+
+    # With no array to format, the body itself is quoted — the reason still survives.
+    response = httpx.Response(400, json=payload)
+    cited = describe_api_failure("POST", "sell/inventory/v1/bulk_create_offer", response, [])
+    assert "failed with HTTP 400" in cited
+    assert "25709" in cited
+    assert "Bad key." in cited
+
+
 def test_client_accepts_a_shared_tracker() -> None:
     tracker = CallTracker()
     client = EbayClient(make_settings(), http_client=None, tracker=tracker)
 
     assert client.tracker is tracker
     client.close()
+
+
+# --------------------------------------------------------------------------- #
+# Transport (macOS IPv6 stalls) & OAuth scopes
+# --------------------------------------------------------------------------- #
+def _pool_local_address(client: httpx.Client) -> str | None:
+    """The local address the client's connection pool binds to (``None`` = unset)."""
+    pool = getattr(client._transport, "_pool", None)
+    return getattr(pool, "_local_address", None)
+
+
+def test_factory_pins_ipv4_and_defaults_to_a_thirty_second_timeout() -> None:
+    with build_http_client() as http:
+        # 0.0.0.0 forces IPv4, so a macOS box without a working IPv6 route cannot stall.
+        assert _pool_local_address(http) == "0.0.0.0" == LOCAL_ADDRESS
+        assert http.timeout == httpx.Timeout(30.0) == httpx.Timeout(DEFAULT_TIMEOUT_SECONDS)
+
+
+def test_client_and_auth_manager_both_use_the_pinned_transport() -> None:
+    settings = make_settings(ebay_request_timeout_seconds=30)
+    client = EbayClient(settings)
+    manager = EbayAuthManager(settings)
+
+    try:
+        assert _pool_local_address(client._http) == LOCAL_ADDRESS
+        assert client._http.timeout == httpx.Timeout(30.0)
+        # An auth manager built standalone must not fall back to plain httpx either.
+        assert _pool_local_address(manager._http) == LOCAL_ADDRESS
+        assert manager._http is not client._http
+    finally:
+        client.close()
+        manager._http.close()
+
+
+def test_timeout_setting_overrides_the_default() -> None:
+    client = EbayClient(make_settings(ebay_request_timeout_seconds=7))
+
+    try:
+        assert client._http.timeout == httpx.Timeout(7.0)
+    finally:
+        client.close()
+
+
+def test_injected_client_is_used_verbatim_so_tests_stay_offline() -> None:
+    fake = FakeEbay()
+    injected = httpx.Client(transport=httpx.MockTransport(fake.handler))
+    client = EbayClient(make_settings(), http_client=injected)
+
+    # No second client is built and the injected transport is left exactly as it was.
+    assert client._http is injected
+    assert _pool_local_address(injected) is None
+    client.get(INVENTORY_PATH)
+    assert fake.count(INVENTORY_PATH) == 1
+    assert client._owns_http is False
+
+
+def test_refresh_exchange_asks_for_the_commerce_scope() -> None:
+    fake = FakeEbay()
+    client = make_client(fake, make_settings())
+
+    client.auth.token()
+
+    token_request = next(r for r in fake.requests if r.url.path.endswith(TOKEN_PATH))
+    scope = parse_qs(token_request.content.decode())["scope"][0]
+    granted = scope.split()
+
+    # The bare api_scope is what the Taxonomy endpoints (tree + aspects) require.
+    assert "https://api.ebay.com/oauth/api_scope" in granted
+    assert "https://api.ebay.com/oauth/api_scope/sell.inventory" in granted
+    assert "https://api.ebay.com/oauth/api_scope/sell.account" in granted
+    assert "https://api.ebay.com/oauth/api_scope/sell.fulfillment" in granted
+
+
+def test_bootstrap_consent_url_requests_the_same_scopes() -> None:
+    backend_root = str(Path(__file__).resolve().parents[1])
+    if backend_root not in sys.path:
+        sys.path.insert(0, backend_root)
+
+    from app.services.ebay.auth import OAUTH_SCOPES
+    from scripts.ebay_oauth_bootstrap import SCOPES, build_consent_url
+
+    # One source of truth: the consent screen and the refresh exchange cannot diverge.
+    assert SCOPES == OAUTH_SCOPES
+    assert SCOPES[0] == "https://api.ebay.com/oauth/api_scope"
+
+    url = build_consent_url(make_settings(ebay_env="sandbox"))
+    parsed = urlparse(url)
+    assert parsed.netloc == "auth.sandbox.ebay.com"
+    assert parse_qs(parsed.query)["scope"][0].split() == list(SCOPES)
