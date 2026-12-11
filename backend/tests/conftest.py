@@ -62,6 +62,8 @@ os.environ.update(
         "EBAY_SYNC_PAGE_SIZE": "100",
         "EBAY_SYNC_MAX_PAGES": "20",
         "EBAY_SALES_LOOKBACK_DAYS": "60",
+        # The poller is opt-in; a developer's `.env` that enables it must not start a thread here.
+        "EBAY_BACKGROUND_SYNC_MINUTES": "0",
         # No sleeps and no long hangs: the fake transports answer immediately.
         "EBAY_MAX_RETRIES": "0",
         "EBAY_RETRY_BACKOFF_SECONDS": "0",
@@ -160,6 +162,7 @@ _MUTABLE_TABLES = (
     "publish_items",
     "product_status_history",
     "product_listings",
+    "dispatch_units",
     "ebay_notifications",
     "ebay_category_aspects",
     "ebay_categories",

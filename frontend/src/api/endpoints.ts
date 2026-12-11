@@ -9,6 +9,8 @@ import { API_BASE_URL, request } from "./client";
 import type {
   AiGeneration,
   AiJob,
+  DispatchPickList,
+  DispatchPickResponse,
   GenerateResponse,
   IngestStatusResponse,
   IngestionRun,
@@ -381,6 +383,19 @@ export const inventoryApi = {
       method: "POST",
       timeoutMs: 60_000,
     }),
+
+  /**
+   * The open dispatch pick list — a local read, no eBay calls.
+   *
+   * Rows are written by `sync()` from the same order feed that feeds units sold, so the list is
+   * empty until a sync has seen an order for a tracked SKU.
+   */
+  dispatch: (signal?: AbortSignal): Promise<DispatchPickList> =>
+    request<DispatchPickList>("/inventory/dispatch", { signal }),
+
+  /** Stamp one pick as done (idempotent, local); the row stays for the audit trail. */
+  markPicked: (unitId: number): Promise<DispatchPickResponse> =>
+    request<DispatchPickResponse>(`/inventory/dispatch/${unitId}/pick`, { method: "POST" }),
 };
 
 /** Publishing (Module 5). Estimates and run reads are local; a run is what spends calls. */

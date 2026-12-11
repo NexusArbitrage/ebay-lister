@@ -1,4 +1,4 @@
-"""Schema-level guarantees: 17 tables, WAL, foreign keys and the seeded defaults."""
+"""Schema-level guarantees: 18 tables, WAL, foreign keys and the seeded defaults."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 EXPECTED_TABLES = {
     "ai_generations",
     "app_settings",
+    "dispatch_units",
     "ebay_categories",
     "ebay_category_aspects",
     "ebay_notifications",
@@ -39,8 +40,8 @@ EXPECTED_SETTING_KEYS = {
 }
 
 
-def test_model_registry_declares_seventeen_tables() -> None:
-    assert len(MODEL_TABLES) == 17
+def test_model_registry_declares_eighteen_tables() -> None:
+    assert len(MODEL_TABLES) == 18
     assert set(MODEL_TABLES) == EXPECTED_TABLES
 
 

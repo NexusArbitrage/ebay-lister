@@ -10,8 +10,10 @@
  * 2. **Writes are priced.** An inline price/quantity edit costs one call, the drawer's full save
  *    costs two, "End listing" costs one, and every response reports the number it spent — the
  *    banner shows it so the cost is never invisible.
- * 3. **Sync is explicit.** Nothing polls in the background: one button reconciles every listing
- *    (bounded by the page cap) and reports what came back, including a degraded order feed.
+ * 3. **Sync is explicit.** Nothing polls unless `EBAY_BACKGROUND_SYNC_MINUTES` is set: one button
+ *    reconciles every listing (bounded by the page cap) and reports what came back, including a
+ *    degraded order feed. The same sync writes the dispatch pick list under the table, which is
+ *    what turns those sales into shelf work.
  */
 
 import { useCallback, useEffect, useState } from "react";
@@ -29,6 +31,7 @@ import type {
 import { EmptyState } from "../components/EmptyState";
 import { PageHeader } from "../components/PageHeader";
 import { DetailDrawer } from "../components/inventory/DetailDrawer";
+import { DispatchPickList } from "../components/inventory/DispatchPickList";
 import { EndListingDialog } from "../components/inventory/EndListingDialog";
 import { InventoryKpiBar } from "../components/inventory/InventoryKpiBar";
 import { InventoryTable } from "../components/inventory/InventoryTable";
@@ -152,7 +155,7 @@ export function InventoryPage() {
         text:
           `Synced ${outcome.products_scanned} item(s) in ${outcome.ebay_calls} eBay call(s) — ` +
           `${outcome.products_updated} updated, ${outcome.listings_updated} listing row(s), ` +
-          `${outcome.sold_skus} with sales.` +
+          `${outcome.sold_skus} with sales, ${outcome.dispatch_units} pick row(s).` +
           (outcome.orders_error ? ` ${outcome.orders_error}` : "") +
           (outcome.errors.length > 0 ? ` ${outcome.errors.join(" ")}` : ""),
       });
@@ -344,6 +347,9 @@ export function InventoryPage() {
           </div>
         </div>
       ) : null}
+
+      {/* Same `reloadToken`: a sync writes pick rows, so the list refreshes with the table. */}
+      <DispatchPickList reloadToken={reloadToken} />
 
       <DetailDrawer
         productId={selectedId}

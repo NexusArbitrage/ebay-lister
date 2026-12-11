@@ -1,7 +1,8 @@
 # Pre-Live Roadmap — What Ships Before Real Inventory
 
-> **Status:** P1 is implemented; P2–P5 are still planning only. The *Completed Baseline* plus P1
-> describe what the code does today, and this file records the remaining priorities in order.
+> **Status:** P1 and P2 are implemented; P3–P5 are still planning only. The *Completed Baseline*
+> plus P1 and P2 describe what the code does today, and this file records the remaining priorities
+> in order.
 > **Companion docs:** `PLAN.md` is the Phase 1 build plan (source of truth for what was built),
 > `README.md` documents the shipped behaviour, endpoint by endpoint.
 
@@ -21,6 +22,11 @@ A box means: **done** when the feature is in `main`, `make lint && make typechec
       and dropdowns in `/review` and `/inventory`, `approval_service.check_item_specifics`
       (empty cache skips), aspect hints in the vision prompt, and canonicalised values on every
       payload the mapper builds
+- [x] Warehouse pick list (P2): `dispatch_units` (one row per `(eBay order, SKU)`, written by the
+      same `sync_inventory()` pass that counts `quantity_sold` — 0 extra calls),
+      `GET /inventory/dispatch` + `POST /inventory/dispatch/{unit_id}/pick` (idempotent stamp),
+      the dispatch table under `/inventory` with `Available` joined from the product's current
+      quantity, and the opt-in `EBAY_BACKGROUND_SYNC_MINUTES` poller (0 = off, the default)
 
 ## Prioritized Pre-Live Roadmap
 
@@ -31,9 +37,12 @@ are additive. Each priority is independently shippable and independently testabl
       category aspects via eBay Taxonomy API (`getItemAspectsForCategory`, tree `3`), pass
       required and `SELECTION_ONLY` aspects into AI ingestion, and surface/validate them in
       `/review` and `/inventory`.
-- [ ] **P2 — Background Order Polling & Warehouse Pick-List Filter:** Add periodic background
+- [x] **P2 — Background Order Polling & Warehouse Pick-List Filter:** Add periodic background
       `sync_inventory()` polling with an overlap lock, plus a Sold / Needs Dispatch view on
-      `/inventory` highlighting `SKU`, `storage_bin`, and sold quantity.
+      `/inventory` highlighting `SKU`, `storage_bin`, and sold quantity. — shipped as the
+      `dispatch_units` pick list (`/inventory/dispatch`, `.../{id}/pick`) written by the existing
+      sync, rendered as the **Dispatch pick list** table with the pull, the bin and `Available`,
+      plus `app/workers/ebay_sync.py` (`EBAY_BACKGROUND_SYNC_MINUTES`, off by default).
 - [ ] **P3 — Postage Policy Presets & Default Assignment:** Configure a default UK fulfillment
       policy (confirm default policy name before building) and quick parcel presets
       (`Large Letter`, `Small Parcel`, `Medium Parcel`, `Tracked`) mapped to synced UK policy

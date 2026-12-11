@@ -216,6 +216,10 @@ class Settings(BaseSettings):
     ebay_sync_max_pages: int = 20
     #: How far back the sync looks for sold units when it counts ``quantity_sold``.
     ebay_sales_lookback_days: int = 60
+    #: Minutes between *background* inventory syncs. ``0`` — the default — keeps the app
+    #: pull-only: eBay is read when the operator presses Sync, never on a timer, so an idle app
+    #: spends no metered calls. Any positive value starts :mod:`app.workers.ebay_sync`.
+    ebay_background_sync_minutes: int = 0
 
     # --- Cloudflare R2 ---------------------------------------------------
     r2_account_id: str = ""
@@ -313,6 +317,15 @@ class Settings(BaseSettings):
             value.strip()
             for value in (self.ebay_client_id, self.ebay_client_secret, self.ebay_refresh_token)
         )
+
+    @property
+    def ebay_background_sync_enabled(self) -> bool:
+        """``True`` when polling is switched on *and* there are credentials to poll with.
+
+        Both halves are needed: a positive interval with blank credentials would only make one
+        failing thread wake up every N minutes, which is worse than not polling at all.
+        """
+        return int(self.ebay_background_sync_minutes) > 0 and self.ebay_configured
 
     @property
     def r2_configured(self) -> bool:

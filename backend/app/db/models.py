@@ -1,11 +1,12 @@
 """Model registry.
 
-Importing this module guarantees that ``Base.metadata`` contains all 17 tables.
+Importing this module guarantees that ``Base.metadata`` contains all 18 tables.
 Alembic's ``env.py`` imports it before reading ``target_metadata``.
 """
 
 from app.db.base import Base
 from app.models.ai import AiGeneration, PromptTemplate
+from app.models.dispatch import DispatchUnit
 from app.models.ebay import (
     EbayCategory,
     EbayCategoryAspect,
@@ -39,12 +40,14 @@ MODEL_TABLES: tuple[str, ...] = (
     ProductListing.__tablename__,
     EbayNotification.__tablename__,
     AppSetting.__tablename__,
+    DispatchUnit.__tablename__,
 )
 
 __all__ = [
     "AiGeneration",
     "AppSetting",
     "Base",
+    "DispatchUnit",
     "EbayCategory",
     "EbayCategoryAspect",
     "EbayNotification",

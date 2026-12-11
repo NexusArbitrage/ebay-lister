@@ -985,10 +985,57 @@ export interface InventorySyncResponse {
   products_updated: number;
   listings_updated: number;
   sold_skus: number;
+  /** Pick-list rows written from the same order feed (0 when it was refused). */
+  dispatch_units: number;
   ebay_calls: number;
   started_at: string;
   finished_at: string;
   orders_error: string | null;
   errors: string[];
+}
+
+/* ------------------------------------------------------------------------- *
+ * Dispatch pick list — `GET /inventory/dispatch` (roadmap P2)
+ *
+ * One row per eBay order and SKU, written by the inventory sync. `available` is the
+ * product's current quantity joined at read time, so `available < to_pick` is a short pick.
+ * ------------------------------------------------------------------------- */
+
+/** One open pick: what to pull for a parcel, and what is left on the shelf. */
+export interface DispatchPick {
+  unit_id: number;
+  product_id: number;
+  sku_code: string;
+  title: string | null;
+  storage_bin: string | null;
+  ebay_order_id: string;
+  marketplace_id: string;
+  /** Units of this SKU to pull for this order (duplicate line items are already summed). */
+  to_pick: number;
+  /** Units still on the shelf — compare with `to_pick` to spot a short pick. */
+  available: number;
+  ordered_at: string | null;
+  picked_at: string | null;
+}
+
+/** `GET /inventory/dispatch`: the open picks plus the header's totals. */
+export interface DispatchPickList {
+  items: DispatchPick[];
+  /** Rows — one per (order, SKU). */
+  total: number;
+  /** Physical units to pull across every row. */
+  units: number;
+  /** Distinct orders on the list. */
+  orders: number;
+  /** Rows the shelf cannot cover (`available < to_pick`). */
+  short: number;
+}
+
+/** `POST /inventory/dispatch/{unit_id}/pick` — idempotent, so `already_picked` is normal. */
+export interface DispatchPickResponse {
+  item: DispatchPick;
+  already_picked: boolean;
+  /** Rows still open after this one was stamped. */
+  remaining: number;
 }
 

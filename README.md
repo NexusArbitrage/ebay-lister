@@ -38,7 +38,7 @@ No API keys are needed for Steps 1–3 — the app boots with every key blank.
 ```bash
 make install                      # backend/.venv + deps, then npm install in frontend/
 cp .env.example backend/.env      # optional: the built-in defaults also work
-make migrate                      # creates data/db/app.db with all 17 tables + seed rows
+make migrate                      # creates data/db/app.db with all 18 tables + seed rows
 make api                          # FastAPI on http://127.0.0.1:8000
 make web                          # Vite dev server on http://127.0.0.1:5173 (second terminal)
 ```
@@ -73,7 +73,7 @@ Make targets:
 backend/            FastAPI app, SQLAlchemy models, Alembic migrations, pytest suite
   app/core/         config, paths, logging, exceptions
   app/db/           engine + pragmas, enums, model registry
-  app/models/       all 17 tables (including the Phase 2 ones)
+  app/models/       all 18 tables (including the Phase 2 ones)
   app/services/     sku_service, qr_service (encode/decode), label_service (PDF),
                     image_service (EXIF/thumbs/sha256), ingest_service (label-first slicing)
   app/workers/      watcher (watchdog + debounce, single-flight scan)
@@ -210,6 +210,8 @@ data/
 | POST | `/api/v1/inventory/{product_id}/end` | withdraw the offer; product → `ENDED` with an audit row (`409` when already ended/sold) | 1 |
 | POST | `/api/v1/inventory/sync` | reconcile every listing: item pages, one offer lookup per SKU, order pages | `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` |
 | POST | `/api/v1/inventory/{product_id}/sync` | reconcile one listing | 3 |
+| GET | `/api/v1/inventory/dispatch` | the open picks (one row per order and SKU, oldest parcel first) + `total`/`units`/`orders`/`short` | 0 |
+| POST | `/api/v1/inventory/dispatch/{unit_id}/pick` | stamp `picked_at`; idempotent (`already_picked`) and reports `remaining` | 0 |
 
 **Settings (Step 6)**
 
@@ -516,6 +518,25 @@ inventory tab pulls eBay's state back and lets you edit a live listing without l
 | Drawer save on an unlisted product | **0** | stored locally, with a warning |
 | End listing | **1** | `withdraw` the offer, product becomes `ENDED` with an audit row |
 | Sync from eBay | `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` | item pages + **one offer lookup per SKU** + order pages (eBay cannot page the offer feed) |
+| Open the dispatch pick list | **0** | a local read of `dispatch_units`, written by the last sync |
+| Mark a pick as pulled | **0** | stamps `picked_at`; the row stays for the pack history |
+
+**The dispatch pick list answers a different question.** `quantity_sold` says *that* units sold;
+`dispatch_units` says *which parcel is still on the shelf*. One row per `(eBay order, SKU)` — eBay
+sometimes splits the same SKU across two line items, and the picker still walks to the bin once, so
+they are summed. `GET /inventory/dispatch` returns the unpicked rows oldest-parcel-first with the
+SKU, the title, `storage_bin`, `to_pick` and `available`; `POST .../pick` stamps the row and is
+idempotent (a double tap on a phone with no signal keeps the first moment). `picked_at` is a stamp,
+not a delete, so a later sync can never put a pulled unit back on the list, and `available` is read
+from the product's current quantity at request time — never stored — so this table and the stock
+table can never disagree. A red `available` means the shelf cannot cover the pick.
+
+**Polling is opt-in.** `EBAY_BACKGROUND_SYNC_MINUTES=0` (the default) starts nothing: eBay is read
+when the operator asks, so an idle app makes **zero** metered calls. Any positive value starts one
+daemon thread in `app/workers/ebay_sync.py` that runs the same `sync_inventory()` every N minutes —
+one run at a time (an overlap is counted in `skipped_overlaps`, never stacked against the same rate
+limit), the first run one interval after startup, and a refused order feed or dead token is
+recorded on the worker's status instead of killing the thread.
 
 **States are derived, never stored:** `LIVE` (published, in stock), `OUT_OF_STOCK` (published at
 0 — eBay keeps the offer live), `SOLD` (sold out / eBay says sold), `ENDED` (withdrawn), and
@@ -550,13 +571,16 @@ inventory tab pulls eBay's state back and lets you edit a live listing without l
 | `POST /inventory/{id}/end` | `ebay_calls=1`, product `ENDED`, history row `actor=USER`; ending twice → `409` |
 | `POST /inventory/sync` with a `403` orders feed | `200` with `orders_error`, quantities still updated |
 | `POST /inventory/sync` call count | 1 item page + one offer lookup per SKU + 1 order page; **no** `GET /offer` without a `sku` |
+| `GET /inventory/dispatch` after a sync that saw an order | one row per order and SKU, `to_pick` summed, 0 eBay requests |
+| `POST /inventory/dispatch/{id}/pick` twice | second call is `200 already_picked=true` with the same `picked_at`, `remaining` drops once |
+| A row whose product has less stock than `to_pick` | `available` < `to_pick`, counted in `short`, shown red in the table |
 
 ## Database
 
-The migrations create all 17 tables — including the Phase 2 ones (`product_listings`,
-`ebay_notifications`, `product_status_history`) — and seed the locked defaults into
-`app_settings` plus the `SKU` counter row (`prefix='SKU'`, `next_number=1`). Seeding uses
-`INSERT OR IGNORE`, so re-running is safe.
+The migrations create all 18 tables — including the Phase 2 ones (`product_listings`,
+`ebay_notifications`, `product_status_history`) and the warehouse pick list (`dispatch_units`,
+revision `0006`) — and seed the locked defaults into `app_settings` plus the `SKU` counter row
+(`prefix='SKU'`, `next_number=1`). Seeding uses `INSERT OR IGNORE`, so re-running is safe.
 
 ```bash
 make migrate                                  # apply migrations
@@ -657,6 +681,7 @@ before the first label from the orphan tray on `/ingest`.
 | 4 | Gemini vision drafting | **done** |
 | 5 | Review queue: edit, photo curation, approve/archive | **done** |
 | 6 | R2 image upload + eBay inventory/offer publish (dry-run + live) | **done** |
+| 7 | Inventory management: sync, inline price/quantity edits, drawer copy edits, end listing, dispatch pick list | **done** |
 
 Phase 2 (webhooks, per-marketplace listing state) is scaffolded in the schema only.
 

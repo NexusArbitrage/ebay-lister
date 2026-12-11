@@ -13,6 +13,7 @@ from app.db.enums import ProductStatus, StatusActor, enum_type
 
 if TYPE_CHECKING:
     from app.models.ai import AiGeneration
+    from app.models.dispatch import DispatchUnit
     from app.models.ebay import EbayNotification, ProductListing
     from app.models.photo import Photo
     from app.models.publish import PublishItem
@@ -108,6 +109,9 @@ class Product(Base):
     )
     publish_items: Mapped[list[PublishItem]] = relationship(back_populates="product")
     notifications: Mapped[list[EbayNotification]] = relationship(back_populates="product")
+    dispatch_units: Mapped[list[DispatchUnit]] = relationship(
+        back_populates="product", cascade="all, delete-orphan"
+    )
 
     __table_args__ = (
         sa.UniqueConstraint("sku_id", name="uq_products_sku_id"),

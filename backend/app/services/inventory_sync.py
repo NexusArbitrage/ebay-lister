@@ -52,7 +52,7 @@ from app.db.base import utcnow
 from app.db.enums import OfferStatus, ProductStatus, StatusActor
 from app.models.ebay import ProductListing
 from app.models.product import Product
-from app.services import approval_service
+from app.services import approval_service, dispatch_service
 from app.services.ebay import fulfillment, inventory, offers
 from app.services.ebay.client import EbayClient, format_ebay_errors
 from app.services.ebay.errors import EbayApiError, EbayError
@@ -95,6 +95,8 @@ class SyncOutcome:
     products_updated: int = 0
     listings_updated: int = 0
     sold_skus: int = 0
+    #: Pick-list rows created or refreshed from the same order feed (``0`` when it was refused).
+    dispatch_units: int = 0
     ebay_calls: int = 0
     started_at: datetime = field(default_factory=utcnow)
     finished_at: datetime = field(default_factory=utcnow)
@@ -174,6 +176,10 @@ def sync_inventory(
         products_updated += int(applied.product_updated)
         listings_updated += int(applied.listing_updated)
 
+    # The same feed that just counted the sales says which parcels those sales belong to, so
+    # the pick list is refreshed here rather than in a second pass over eBay (0 extra calls).
+    dispatch_units = dispatch_service.record_units(db, orders, marketplace_id=marketplace_id)
+
     db.flush()
     outcome = SyncOutcome(
         marketplace_id=marketplace_id,
@@ -184,6 +190,7 @@ def sync_inventory(
         products_updated=products_updated,
         listings_updated=listings_updated,
         sold_skus=len(sold),
+        dispatch_units=dispatch_units,
         ebay_calls=client.tracker.api_calls - calls_before,
         started_at=started,
         finished_at=utcnow(),

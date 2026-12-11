@@ -4,7 +4,8 @@ Startup performs no blocking network I/O: the Google SDK client is built lazily 
 first generation, and the optional ``GEMINI_VALIDATE_MODEL_ON_STARTUP`` probe runs in a
 background thread so a slow or unreachable API never delays boot. Startup does create the
 ``data/`` tree, probe the local SQLite file, seed the prompt template + SEO rules (Step 4)
-and — when ``WATCHER_ENABLED`` is set — start the inbox watcher (Step 3).
+and — when ``WATCHER_ENABLED`` is set — start the inbox watcher (Step 3). The eBay poller is
+opt-in too: it only starts when ``EBAY_BACKGROUND_SYNC_MINUTES`` is greater than zero.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from app.core.paths import get_data_paths
 from app.db.base import ping_database, session_scope
 from app.services import ai_job_service, prompt_service
 from app.services.vision import get_vision_provider
+from app.workers.ebay_sync import reset_sync_worker, start_default_sync_worker
 from app.workers.watcher import reset_watcher, start_default_watcher
 
 logger = get_logger("main")
@@ -94,7 +96,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("GEMINI_API_KEY is empty: vision features stay disabled (no calls made).")
     if settings.ebay_configured:
         logger.info(
-            "eBay configured for %s (network calls only on publish/sync).", settings.ebay_env
+            "eBay configured for %s (network calls only on publish/sync%s).",
+            settings.ebay_env,
+            ", plus the background sync" if settings.ebay_background_sync_enabled else "",
         )
     else:
         logger.info("eBay credentials are empty: publishing stays disabled (no calls made).")
@@ -113,10 +117,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.settings = settings
     app.state.data_paths = paths
     app.state.watcher = start_default_watcher(settings, paths)
+    # Off unless EBAY_BACKGROUND_SYNC_MINUTES > 0: an idle app makes no eBay calls at all.
+    app.state.sync_worker = start_default_sync_worker(settings)
 
     try:
         yield
     finally:
+        reset_sync_worker()
         reset_watcher()
         ai_job_service.reset_jobs()
         logger.info("Shutting down ebay-lister backend")

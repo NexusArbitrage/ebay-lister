@@ -218,6 +218,8 @@ class InventorySyncResponse(BaseModel):
     products_updated: int = 0
     listings_updated: int = 0
     sold_skus: int = 0
+    #: Pick-list rows written from the same order feed (0 when it was refused).
+    dispatch_units: int = 0
     ebay_calls: int = 0
     started_at: UtcDatetime
     finished_at: UtcDatetime
@@ -226,7 +228,64 @@ class InventorySyncResponse(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class DispatchPickRead(BaseModel):
+    """One open pick: what to pull for a parcel, and what is left on the shelf.
+
+    ``available`` is the product's *current* quantity, joined at read time — it is never stored
+    on the pick, so the stock table and the pick list cannot disagree. When ``available`` is
+    below ``to_pick`` the shelf is short and the row is worth fixing before packing.
+    """
+
+    unit_id: int
+    product_id: int
+    sku_code: str
+    title: str | None = None
+    storage_bin: str | None = None
+    ebay_order_id: str
+    marketplace_id: str
+    #: Units of this SKU to pull for this order (line items of one SKU are already summed).
+    to_pick: int
+    #: Units still on the shelf; compared against ``to_pick`` to spot a short pick.
+    available: int = 0
+    ordered_at: UtcDatetime | None = None
+    picked_at: UtcDatetime | None = None
+
+
+class DispatchPickList(BaseModel):
+    """``GET /api/v1/inventory/dispatch``: the open picks plus the header's totals.
+
+    Deliberately unpaged: it is a to-do list, capped at
+    :data:`app.services.dispatch_service.MAX_PICK_ROWS` rows.
+    """
+
+    items: list[DispatchPickRead] = Field(default_factory=list)
+    #: Rows — one per (order, SKU).
+    total: int = 0
+    #: Physical units to pull across every row.
+    units: int = 0
+    #: Distinct orders on the list.
+    orders: int = 0
+    #: Rows the shelf cannot cover (``available < to_pick``).
+    short: int = 0
+
+
+class DispatchPickResponse(BaseModel):
+    """Result of ``POST /api/v1/inventory/dispatch/{unit_id}/pick``.
+
+    ``already_picked`` is ``True`` when the row was pulled before this call: the route is
+    idempotent on purpose, so a double-tap on a phone costs nothing and says so.
+    """
+
+    item: DispatchPickRead
+    already_picked: bool = False
+    #: Rows still open after this one was stamped — what the picker has left to do.
+    remaining: int = 0
+
+
 __all__ = [
+    "DispatchPickList",
+    "DispatchPickRead",
+    "DispatchPickResponse",
     "InventoryCounts",
     "InventoryDetail",
     "InventoryEditResponse",

@@ -10,7 +10,8 @@ Two halves, and the split is what keeps the eBay bill small:
   feed, and its response reports exactly how many calls it spent.
 
 Route order matters: ``/inventory/sync`` is declared before ``/inventory/{product_id}`` so the
-literal path is never parsed as a product id.
+literal path is never parsed as a product id. The dispatch routes (the pick list, 0 eBay calls)
+sit in the same block for exactly that reason.
 """
 
 from __future__ import annotations
@@ -22,6 +23,9 @@ from fastapi import APIRouter, Query
 from app.api.deps import DbSession, EbayClientDep, SettingsDep
 from app.models.photo import Photo
 from app.schemas.inventory import (
+    DispatchPickList,
+    DispatchPickRead,
+    DispatchPickResponse,
     InventoryCounts,
     InventoryDetail,
     InventoryEditResponse,
@@ -32,7 +36,7 @@ from app.schemas.inventory import (
     InventoryUpdate,
 )
 from app.schemas.photo import PhotoRead
-from app.services import inventory_service, listing_service
+from app.services import dispatch_service, inventory_service, listing_service
 from app.services.inventory_sync import SyncOutcome, sync_inventory
 
 router = APIRouter(tags=["inventory"])
@@ -84,11 +88,40 @@ def _sync_response(outcome: SyncOutcome) -> InventorySyncResponse:
         products_updated=outcome.products_updated,
         listings_updated=outcome.listings_updated,
         sold_skus=outcome.sold_skus,
+        dispatch_units=outcome.dispatch_units,
         ebay_calls=outcome.ebay_calls,
         started_at=outcome.started_at,
         finished_at=outcome.finished_at,
         orders_error=outcome.orders_error,
         errors=list(outcome.errors),
+    )
+
+
+def _pick(row: dispatch_service.PickRow) -> DispatchPickRead:
+    """One service pick as the JSON row the pick list renders."""
+    unit = row.unit
+    return DispatchPickRead(
+        unit_id=unit.id,
+        product_id=unit.product_id,
+        sku_code=unit.sku_code,
+        title=row.title,
+        storage_bin=row.storage_bin,
+        ebay_order_id=unit.ebay_order_id,
+        marketplace_id=unit.marketplace_id,
+        to_pick=row.to_pick,
+        available=row.available,
+        ordered_at=unit.ordered_at,
+        picked_at=unit.picked_at,
+    )
+
+
+def _pick_list(picks: dispatch_service.PickList) -> DispatchPickList:
+    return DispatchPickList(
+        items=[_pick(row) for row in picks.rows],
+        total=picks.total,
+        units=picks.units,
+        orders=picks.orders,
+        short=picks.short_rows,
     )
 
 
@@ -154,6 +187,42 @@ def sync_all(
 
 
 @router.get(
+    "/inventory/dispatch",
+    response_model=DispatchPickList,
+    summary="Open picks: what to pull, and what is left on the shelf (0 eBay calls)",
+)
+def list_dispatch(db: DbSession) -> DispatchPickList:
+    """The warehouse's to-do list: every unpicked ``(order, SKU)``, oldest parcel first.
+
+    Built entirely from rows the last sync wrote, so opening the tab costs nothing. ``available``
+    comes from the product's current quantity at read time — never a stored copy — so this list
+    and the stock table always agree.
+    """
+    return _pick_list(dispatch_service.open_picks(db))
+
+
+@router.post(
+    "/inventory/dispatch/{unit_id}/pick",
+    response_model=DispatchPickResponse,
+    summary="Mark one pick as pulled (0 eBay calls, idempotent)",
+    responses={404: {"description": "No such dispatch unit"}},
+)
+def pick_dispatch_unit(unit_id: int, db: DbSession) -> DispatchPickResponse:
+    """Stamp ``picked_at`` and report what is left.
+
+    Idempotent by design: marking a row twice keeps the first moment and returns
+    ``already_picked=True``, because the operator may be tapping on a phone with no signal.
+    """
+    picked = dispatch_service.mark_picked(db, unit_id)
+    item = _pick(picked.row)
+    db.commit()
+    remaining = dispatch_service.open_picks(db).total
+    return DispatchPickResponse(
+        item=item, already_picked=picked.already_picked, remaining=remaining
+    )
+
+
+@router.get(
     "/inventory/{product_id}",
     response_model=InventoryDetail,
     summary="One inventory row with its photos (0 eBay calls)",
@@ -163,7 +232,6 @@ def get_inventory_item(
     product_id: int, db: DbSession, settings: SettingsDep
 ) -> InventoryDetail:
     return _detail(db, product_id, settings)
-
 
 
 # --------------------------------------------------------------------------- #

@@ -1,10 +1,11 @@
-"""ORM models — 17 tables, matching PLAN.md §3.
+"""ORM models — 18 tables, matching PLAN.md §3 plus the dispatch pick list (P2).
 
 Importing this package registers every model on ``Base.metadata``; Alembic and
 ``Base.metadata.create_all`` therefore see the complete schema.
 """
 
 from app.models.ai import AiGeneration, PromptTemplate
+from app.models.dispatch import DispatchUnit
 from app.models.ebay import (
     EbayCategory,
     EbayCategoryAspect,
@@ -22,6 +23,7 @@ from app.models.sku import Sku, SkuBatch, SkuSequence
 __all__ = [
     "AiGeneration",
     "AppSetting",
+    "DispatchUnit",
     "EbayCategory",
     "EbayCategoryAspect",
     "EbayNotification",
