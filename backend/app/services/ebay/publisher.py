@@ -461,7 +461,9 @@ def _simulate_dry_run(
             )
             if policies is None:  # pragma: no cover - policy_error is set instead
                 continue
-            mapper.build_offer_payload(product, policies, settings=settings)
+            # Per item, because a postage preset or a pinned policy is a per-item choice.
+            product_policies = mapper.policies_for_product(db, product, policies)
+            mapper.build_offer_payload(product, product_policies, settings=settings)
         except AppError as exc:
             _fail_item(
                 item,
@@ -746,7 +748,14 @@ def _stage_offers(
     for product, _urls in surviving:
         try:
             mappable.append(
-                (product, mapper.build_offer_payload(product, policies, settings=settings))
+                (
+                    product,
+                    mapper.build_offer_payload(
+                        product,
+                        mapper.policies_for_product(db, product, policies),
+                        settings=settings,
+                    ),
+                )
             )
         except AppError as exc:
             item = items[product.id]

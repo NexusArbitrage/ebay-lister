@@ -20,7 +20,14 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from app.db.enums import OfferStatus, ProductStatus
 from app.schemas.common import UtcDatetime
 from app.schemas.photo import PhotoRead
-from app.schemas.product import ConditionStr, IdStr, ShortStr, TitleStr
+from app.schemas.product import (
+    ConditionStr,
+    IdStr,
+    PolicyIdStr,
+    PresetStr,
+    ShortStr,
+    TitleStr,
+)
 
 #: The five states the table filters on (derived, never stored — see ``inventory_state``).
 InventoryState = Literal["LIVE", "OUT_OF_STOCK", "ENDED", "SOLD", "NOT_LISTED"]
@@ -68,6 +75,9 @@ class InventoryItemRead(BaseModel):
 
     # --- eBay identifiers ------------------------------------------------- #
     storage_bin: str | None = None
+    #: Which parcel class the item ships under, plus a raw policy id when one is pinned.
+    postage_preset: str | None = None
+    fulfillment_policy_id: str | None = None
     ebay_offer_id: str | None = None
     ebay_listing_id: str | None = None
     ebay_marketplace_id: str | None = None
@@ -116,6 +126,8 @@ class InventoryItemRead(BaseModel):
             quantity=int(row.quantity),
             quantity_sold=int(listing.quantity_sold or 0) if listing is not None else 0,
             storage_bin=product.storage_bin,
+            postage_preset=product.postage_preset,
+            fulfillment_policy_id=product.fulfillment_policy_id,
             ebay_offer_id=product.ebay_offer_id,
             ebay_listing_id=product.ebay_listing_id,
             ebay_marketplace_id=(
@@ -178,6 +190,13 @@ class InventoryUpdate(BaseModel):
     quantity: Annotated[int, Field(ge=0, le=999_999)] | None = None
 
     storage_bin: BinStr | None = None
+
+    #: Postage overrides. ``postage_preset`` names a parcel class from
+    #: ``ebay.postage_presets``; ``fulfillment_policy_id`` pins the policy directly and wins
+    #: over the preset. Sending ``null`` clears the override, so the item inherits the account
+    #: default again (which is also what every pre-P3 row does).
+    postage_preset: PresetStr | None = None
+    fulfillment_policy_id: PolicyIdStr | None = None
 
     def changes(self) -> dict[str, Any]:
         """Only the fields the caller actually sent (``exclude_unset`` semantics)."""

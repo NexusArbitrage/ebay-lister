@@ -22,6 +22,10 @@ export interface ListingForm {
   categoryPath: string;
   conditionCode: string;
   priceCents: number | null;
+  /** Parcel class from `ebay.postage_presets`; "" means the account's default postage. */
+  postagePreset: string;
+  /** A raw policy id pinned to this item; "" means the preset decides. */
+  fulfillmentPolicyId: string;
   storageBin: string;
   notes: string;
   itemSpecifics: Record<string, string>;
@@ -47,6 +51,8 @@ export function formFromProduct(product: ProductDetail): ListingForm {
     categoryPath: product.category_path ?? "",
     conditionCode: product.condition_code ?? "",
     priceCents: product.price_cents,
+    postagePreset: product.postage_preset ?? "",
+    fulfillmentPolicyId: product.fulfillment_policy_id ?? "",
     storageBin: product.storage_bin ?? "",
     notes: product.notes ?? "",
     itemSpecifics: specificStrings(product.item_specifics),
@@ -68,6 +74,9 @@ export function payloadFromForm(form: ListingForm): ProductUpdatePayload {
     category_path: emptyToNull(form.categoryPath),
     condition_code: emptyToNull(form.conditionCode),
     price_cents: form.priceCents,
+    // A cleared parcel class is `null` (inherit), not "" — the API's two-state field.
+    postage_preset: emptyToNull(form.postagePreset),
+    fulfillment_policy_id: emptyToNull(form.fulfillmentPolicyId),
     storage_bin: emptyToNull(form.storageBin),
     notes: emptyToNull(form.notes),
     item_specifics: cleanSpecifics(form.itemSpecifics),
@@ -86,6 +95,8 @@ export function isDirty(product: ProductDetail, form: ListingForm): boolean {
   if (saved.categoryPath !== form.categoryPath) return true;
   if (saved.conditionCode !== form.conditionCode) return true;
   if (saved.priceCents !== form.priceCents) return true;
+  if (saved.postagePreset !== form.postagePreset) return true;
+  if (saved.fulfillmentPolicyId !== form.fulfillmentPolicyId) return true;
   if (saved.storageBin !== form.storageBin) return true;
   if (saved.notes !== form.notes) return true;
   return (

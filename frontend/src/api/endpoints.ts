@@ -54,6 +54,7 @@ import type {
   EbayCategorySearchResponse,
   EbayConditionListResponse,
   EbayPolicyListResponse,
+  EbayPostagePresetListResponse,
   EbayTokenRefresh,
   PolicySyncResponse,
   PublishEstimate,
@@ -524,6 +525,19 @@ export const ebayApi = {
       }`,
       { signal, timeoutMs: 20_000 },
     ),
+
+  /**
+   * The parcel classes a listing can ship under (`ebay.postage_presets`, 0 eBay calls).
+   *
+   * Served from `app_settings`, so both editors get the same four built-ins plus any classes
+   * the owner added — and a preset whose policy id is blank still resolves, to the account
+   * default. No credentials are needed, which is why the dropdowns may call it on mount.
+   */
+  postagePresets: (signal?: AbortSignal): Promise<EbayPostagePresetListResponse> =>
+    request<EbayPostagePresetListResponse>("/ebay/postage-presets", {
+      signal,
+      timeoutMs: 8_000,
+    }),
 };
 
 /** The SEO rule set that drives the vision prompt and the post-generation checks. */

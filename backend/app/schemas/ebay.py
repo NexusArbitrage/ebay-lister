@@ -135,6 +135,25 @@ class EbayConditionListResponse(BaseModel):
     cached: bool = False
 
 
+class EbayPostagePresetRead(BaseModel):
+    """One parcel class from ``app_settings['ebay.postage_presets']`` (P3)."""
+
+    name: str = Field(description="Stored key, e.g. 'small_parcel'")
+    label: str = Field(description="The wording the pickers show, e.g. 'Small Parcel'")
+    fulfillment_policy_id: str = Field(
+        default="", description="Blank means 'inherit the account default postage'"
+    )
+    #: ``True`` when the preset has no policy of its own — the UI says so instead of showing "—".
+    inherits_default: bool = True
+
+
+class EbayPostagePresetListResponse(BaseModel):
+    """``GET /api/v1/ebay/postage-presets`` — 0 eBay calls, read from ``app_settings``."""
+
+    default: str = Field(description="The class an item that names none ships under")
+    items: list[EbayPostagePresetRead] = Field(default_factory=list)
+
+
 class CategorySyncRequest(BaseModel):
     """Body for ``POST /api/v1/ebay/sync/categories`` (omitting ``tree_id`` auto-detects)."""
 

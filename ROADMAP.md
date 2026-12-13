@@ -43,10 +43,17 @@ are additive. Each priority is independently shippable and independently testabl
       `dispatch_units` pick list (`/inventory/dispatch`, `.../{id}/pick`) written by the existing
       sync, rendered as the **Dispatch pick list** table with the pull, the bin and `Available`,
       plus `app/workers/ebay_sync.py` (`EBAY_BACKGROUND_SYNC_MINUTES`, off by default).
-- [ ] **P3 — Postage Policy Presets & Default Assignment:** Configure a default UK fulfillment
+- [x] **P3 — Postage Policy Presets & Default Assignment:** Configure a default UK fulfillment
       policy (confirm default policy name before building) and quick parcel presets
       (`Large Letter`, `Small Parcel`, `Medium Parcel`, `Tracked`) mapped to synced UK policy
-      IDs.
+      IDs. — shipped as the `ebay.postage_presets` document (`app/services/ebay/postage.py`,
+      seeded by migration `0007_postage_presets`) served to both editors by one local route
+      (`GET /api/v1/ebay/postage-presets`, 0 eBay calls), with per-product `postage_preset` /
+      `fulfillment_policy_id` overrides resolved in `mapper.product_policy_override`, pickers in
+      `/review` and `/inventory`, and an editable card on `/settings`. A blank policy id still
+      inherits `ebay.default_policies['fulfillment']`, so a fresh install publishes exactly as it
+      did before P3; the document's `default` class is what an item that names none ships under
+      once its id is filled in.
 - [ ] **P4 — AI Copy Guardrails & SEO Formatting Rules:** Enforce UK buyer-intent SEO
       optimization, strip box/packaging mentions and condition words (`brand new`, `used`,
       etc.), ban `rep`, omit flaw/condition sections unless flaw notes are provided, and append
@@ -63,3 +70,8 @@ before the first real listing is published.
 - [ ] Rotate Cloudflare R2 API keys, switch `backend/.env` to `EBAY_ENV=production`, mint a live
       OAuth refresh token, and sync live UK policies and warehouse location before publishing
       real inventory.
+- [ ] **Postage presets:** open `/settings` → *Postage presets* and paste the synced live UK
+      fulfillment policy id into each class the shop actually uses (Large Letter, Small Parcel,
+      Medium Parcel, Tracked, plus any class added with *Add class*). A blank id is not an error
+      — it inherits `ebay.default_policies['fulfillment']` — but until the ids are filled in,
+      choosing a class changes nothing: every listing ships under the account default.

@@ -232,3 +232,83 @@ export function cleanSpecifics(entries: Record<string, string>): Record<string, 
   }
   return cleaned;
 }
+
+/* ------------------------------------------------------------------------- *
+ * Postage presets — `GET /ebay/postage-presets` (roadmap P3)
+ *
+ * eBay has no notion of a parcel class: an offer carries exactly one `fulfillmentPolicyId`.
+ * The owner thinks in classes (Large Letter, Small Parcel…), so `ebay.postage_presets` maps
+ * each class to a synced policy id. A blank id is not a missing policy — it inherits the
+ * account's default postage, which is what every pre-P3 listing shipped under.
+ * ------------------------------------------------------------------------- */
+
+/** One parcel class, in the shape both pickers render. */
+export interface PostagePresetOption {
+  name: string;
+  label: string;
+  /** Blank means "inherit the account default postage" rather than "no postage". */
+  fulfillmentPolicyId: string;
+}
+
+/** One row of `GET /ebay/postage-presets` (the fields the pickers need). */
+export interface EbayPostagePresetRow {
+  name: string;
+  label: string;
+  fulfillment_policy_id: string;
+}
+
+/** The four classes the backend seeds — the fallback while the route is unreachable. */
+export const POSTAGE_PRESET_OPTIONS: PostagePresetOption[] = [
+  { name: "large_letter", label: "Large Letter", fulfillmentPolicyId: "" },
+  { name: "small_parcel", label: "Small Parcel", fulfillmentPolicyId: "" },
+  { name: "medium_parcel", label: "Medium Parcel", fulfillmentPolicyId: "" },
+  { name: "tracked", label: "Tracked", fulfillmentPolicyId: "" },
+];
+
+/** The class a draft with no choice pre-selects (`postage.DEFAULT_PRESET_NAME`). */
+export const DEFAULT_POSTAGE_PRESET = "small_parcel";
+
+/** The list → the pickers' options. Names are lower-cased, like the API's `PresetStr`. */
+export function postagePresetOptionsFromEbay(rows: EbayPostagePresetRow[]): PostagePresetOption[] {
+  const options: PostagePresetOption[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    const name = row.name.trim().toLowerCase();
+    if (!name || seen.has(name)) continue;
+    const label =
+      row.label.trim() ||
+      POSTAGE_PRESET_OPTIONS.find((option) => option.name === name)?.label ||
+      name.replace(/_/g, " ");
+    options.push({ name, label, fulfillmentPolicyId: row.fulfillment_policy_id.trim() });
+    seen.add(name);
+  }
+  return options;
+}
+
+/**
+ * Keep a stored class selectable even when Settings no longer defines it.
+ *
+ * A draft saved before the preset was renamed still carries the old name, and an empty select
+ * would hide what the record says. The backend refuses the unknown name on the next save, so
+ * the label says so instead of pretending it is configured.
+ */
+export function postagePresetOptionsWithSelection(
+  options: PostagePresetOption[],
+  selected: string,
+): PostagePresetOption[] {
+  const name = selected.trim().toLowerCase();
+  if (!name || options.some((option) => option.name === name)) return options;
+  return [
+    ...options,
+    { name, label: `${name.replace(/_/g, " ")} (not configured)`, fulfillmentPolicyId: "" },
+  ];
+}
+
+/** What the option actually does, shown under the dropdown. */
+export function postagePresetHint(option: PostagePresetOption | undefined): string {
+  if (!option) return "Every item ships under the account's default postage policy.";
+  if (!option.fulfillmentPolicyId) {
+    return `${option.label} inherits the account's default postage policy.`;
+  }
+  return `${option.label} ships under fulfillment policy ${option.fulfillmentPolicyId}.`;
+}

@@ -9,8 +9,9 @@
  *   (1–2) and Test R2 Storage (a put/head/delete). Each one says how many calls it costs, and
  *   each one reports what came back instead of failing silently.
  * * **Editable rules** — the `listing.seo_rules` toggles/banned words the vision prompt
- *   renders, and `listing.defaults` (currency, quantity, condition) the review form copies.
- *   Both are stored JSON, so changing them needs no migration and no restart.
+ *   renders, `listing.defaults` (currency, quantity, condition) the review form copies, and
+ *   `ebay.postage_presets` (the parcel classes both editors pick from, roadmap P3). All three
+ *   are stored JSON, so changing them needs no migration and no restart.
  */
 
 import type { ReactNode } from "react";
@@ -27,7 +28,11 @@ import type {
   StorageTestResponse,
 } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
-import { CONDITION_OPTIONS } from "../components/review/reviewOptions";
+import {
+  CONDITION_OPTIONS,
+  DEFAULT_POSTAGE_PRESET,
+  POSTAGE_PRESET_OPTIONS,
+} from "../components/review/reviewOptions";
 
 type LoadState =
   | { status: "loading" }
@@ -42,7 +47,16 @@ type LoadState =
       defaults: Record<string, unknown>;
     };
 
-type Action = "r2" | "token" | "policies" | "categories" | "location" | "rules" | "defaults" | null;
+type Action =
+  | "r2"
+  | "token"
+  | "policies"
+  | "categories"
+  | "location"
+  | "rules"
+  | "defaults"
+  | "presets"
+  | null;
 
 function message(error: unknown): string {
   if (error instanceof ApiError) return error.message;
@@ -153,6 +167,109 @@ function RuleToggle({
   );
 }
 
+/** One editable parcel class in the postage card. */
+interface PostagePresetDraftRow {
+  name: string;
+  label: string;
+  fulfillmentPolicyId: string;
+}
+
+interface PostagePresetDraft {
+  /** The class an item that names none ships under. */
+  defaultName: string;
+  rows: PostagePresetDraftRow[];
+}
+
+/**
+ * `ebay.postage_presets` → the card's rows.
+ *
+ * The four built-ins are always shown, because the backend re-adds them whenever the document
+ * is read: a card that hid them would look like they had been deleted while both pickers still
+ * offered them. Classes the owner added follow, in document order.
+ */
+function postageDraftFrom(value: unknown): PostagePresetDraft {
+  const stored =
+    value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const rawPresets =
+    stored.presets !== null && typeof stored.presets === "object"
+      ? (stored.presets as Record<string, unknown>)
+      : {};
+  // Names are the keys products store, so they are matched lower-cased (like the API does).
+  const storedPresets: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(rawPresets)) {
+    const name = key.trim().toLowerCase();
+    if (name && !(name in storedPresets)) storedPresets[name] = entry;
+  }
+
+  const rows: PostagePresetDraftRow[] = [];
+  for (const name of [
+    ...POSTAGE_PRESET_OPTIONS.map((option) => option.name),
+    ...Object.keys(storedPresets),
+  ]) {
+    if (rows.some((row) => row.name === name)) continue;
+    const raw = storedPresets[name];
+    const entry = raw !== null && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    const builtIn = POSTAGE_PRESET_OPTIONS.find((option) => option.name === name);
+    rows.push({
+      name,
+      label:
+        typeof entry.label === "string" && entry.label
+          ? entry.label
+          : (builtIn?.label ?? labelFromName(name)),
+      fulfillmentPolicyId:
+        typeof entry.fulfillment_policy_id === "string" ? entry.fulfillment_policy_id : "",
+    });
+  }
+
+  const storedDefault =
+    typeof stored.default === "string" ? stored.default.trim().toLowerCase() : "";
+  // Same repair rule as the backend's `normalise_postage_presets`: a default naming no row falls
+  // back to the seeded class, then to whatever the document happens to start with.
+  const fallbackDefault = rows.some((row) => row.name === DEFAULT_POSTAGE_PRESET)
+    ? DEFAULT_POSTAGE_PRESET
+    : (rows[0]?.name ?? DEFAULT_POSTAGE_PRESET);
+  return {
+    defaultName: rows.some((row) => row.name === storedDefault) ? storedDefault : fallbackDefault,
+    rows,
+  };
+}
+
+/** The card's rows → the document `GET/PUT /settings/{key}` stores. */
+function postageDocumentFrom(draft: PostagePresetDraft): Record<string, unknown> {
+  const presets: Record<string, { label: string; fulfillment_policy_id: string }> = {};
+  for (const row of draft.rows) {
+    const name = row.name.trim().toLowerCase();
+    if (!name) continue;
+    presets[name] = {
+      label: row.label.trim() || labelFromName(name),
+      fulfillment_policy_id: row.fulfillmentPolicyId.trim(),
+    };
+  }
+  const wanted = draft.defaultName.trim().toLowerCase();
+  const fallbackDefault =
+    DEFAULT_POSTAGE_PRESET in presets
+      ? DEFAULT_POSTAGE_PRESET
+      : (Object.keys(presets)[0] ?? DEFAULT_POSTAGE_PRESET);
+  return {
+    default: wanted in presets ? wanted : fallbackDefault,
+    presets,
+  };
+}
+
+/** `true` for the four UK classes the backend always offers, which therefore cannot be removed. */
+function isBuiltInPreset(name: string): boolean {
+  return POSTAGE_PRESET_OPTIONS.some((option) => option.name === name);
+}
+
+/** `next_day_courier` → `Next Day Courier`: the label the backend invents for a nameless entry. */
+function labelFromName(name: string): string {
+  return name
+    .replace(/_/g, " ")
+    .split(" ")
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(" ");
+}
 
 export function SettingsPage() {
   const [state, setState] = useState<LoadState>({ status: "loading" });
@@ -161,10 +278,15 @@ export function SettingsPage() {
   const [notice, setNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [storageResult, setStorageResult] = useState<StorageTestResponse | null>(null);
 
-  // Local drafts for the two editable documents.
+  // Local drafts for the editable documents.
   const [ruleDraft, setRuleDraft] = useState<Record<string, unknown>>({});
   const [bannedWords, setBannedWords] = useState("");
   const [defaultDraft, setDefaultDraft] = useState<Record<string, unknown>>({});
+  const [postageDraft, setPostageDraft] = useState<PostagePresetDraft>({
+    defaultName: DEFAULT_POSTAGE_PRESET,
+    rows: [],
+  });
+  const [newPresetName, setNewPresetName] = useState("");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -186,12 +308,14 @@ export function SettingsPage() {
           defaultsEntry && typeof defaultsEntry.value === "object" && defaultsEntry.value
             ? (defaultsEntry.value as Record<string, unknown>)
             : {};
+        const postageEntry = settings.items.find((item) => item.key === "ebay.postage_presets");
         setState({ status: "ready", config, stats, auth, policies, rules, defaults });
         setRuleDraft({ ...rules.rules });
         setBannedWords(
           Array.isArray(rules.rules.banned_words) ? rules.rules.banned_words.join(", ") : "",
         );
         setDefaultDraft({ ...defaults });
+        setPostageDraft(postageDraftFrom(postageEntry?.value));
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") return;
         if (active) setState({ status: "error", message: message(error) });
@@ -241,6 +365,47 @@ export function SettingsPage() {
       return "Listing defaults saved.";
     });
 
+  const savePostagePresets = () =>
+    runAction("presets", async () => {
+      const document = postageDocumentFrom(postageDraft);
+      await settingsApi.update("ebay.postage_presets", document);
+      const count = Object.keys(document.presets as Record<string, unknown>).length;
+      return `Postage presets saved — ${count} classes, default "${String(document.default)}".`;
+    });
+
+  const updatePresetRow = (name: string, patch: Partial<PostagePresetDraftRow>) =>
+    setPostageDraft((current) => ({
+      ...current,
+      rows: current.rows.map((row) => (row.name === name ? { ...row, ...patch } : row)),
+    }));
+
+  const addPreset = () => {
+    const name = newPresetName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    setNewPresetName("");
+    if (!name) return;
+    setPostageDraft((current) =>
+      current.rows.some((row) => row.name === name)
+        ? current
+        : { ...current, rows: [...current.rows, { name, label: "", fulfillmentPolicyId: "" }] },
+    );
+  };
+
+  const removePreset = (name: string) =>
+    setPostageDraft((current) => {
+      const rows = current.rows.filter((row) => row.name !== name);
+      return {
+        defaultName:
+          current.defaultName === name
+            ? (rows[0]?.name ?? DEFAULT_POSTAGE_PRESET)
+            : current.defaultName,
+        rows,
+      };
+    });
+
   return (
     <>
       <PageHeader
@@ -271,7 +436,6 @@ export function SettingsPage() {
           {notice.text}
         </div>
       ) : null}
-
 
       {state.status === "ready" ? (
         <div className="grid gap-4">
@@ -423,7 +587,6 @@ export function SettingsPage() {
             </Card>
           </div>
 
-
           <div className="grid gap-4 md:grid-cols-2">
             <Card
               title="Listing rules (SEO)"
@@ -481,7 +644,6 @@ export function SettingsPage() {
                 </label>
               </div>
             </Card>
-
 
             <Card
               title="Listing defaults"
@@ -565,6 +727,95 @@ export function SettingsPage() {
             </Card>
           </div>
 
+          <Card
+            title="Postage presets"
+            description="The parcel classes the review form and the inventory drawer offer. A blank policy id inherits the account's default postage; the radio picks the class an item that names none ships under."
+            actions={
+              <Button
+                label={action === "presets" ? "Saving…" : "Save presets"}
+                busy={action === "presets"}
+                tone="primary"
+                onClick={() => void savePostagePresets()}
+              />
+            }
+          >
+            <div className="grid gap-2">
+              <div className="hidden gap-2 text-[11px] font-semibold uppercase tracking-wide text-slate-400 sm:grid sm:grid-cols-[9rem_1fr_1fr_6rem]">
+                <span>Default</span>
+                <span>Label</span>
+                <span>Fulfillment policy id</span>
+                <span />
+              </div>
+              {postageDraft.rows.map((row) => (
+                <div
+                  key={row.name}
+                  className="grid items-center gap-2 sm:grid-cols-[9rem_1fr_1fr_6rem]"
+                >
+                  <label className="flex items-center gap-2" title="Used when an item names no class">
+                    <input
+                      type="radio"
+                      name="postage-preset-default"
+                      checked={postageDraft.defaultName === row.name}
+                      onChange={() =>
+                        setPostageDraft((current) => ({ ...current, defaultName: row.name }))
+                      }
+                      className="h-4 w-4 border-slate-300 text-brand-600 focus:ring-brand-200"
+                    />
+                    <span className="font-mono text-xs text-slate-600">{row.name}</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={row.label}
+                    placeholder={labelFromName(row.name)}
+                    onChange={(event) => updatePresetRow(row.name, { label: event.target.value })}
+                    className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-800"
+                  />
+                  <input
+                    type="text"
+                    value={row.fulfillmentPolicyId}
+                    placeholder="inherit account default"
+                    onChange={(event) =>
+                      updatePresetRow(row.name, { fulfillmentPolicyId: event.target.value })
+                    }
+                    className="rounded border border-slate-300 px-2 py-1 font-mono text-xs text-slate-800"
+                  />
+                  {isBuiltInPreset(row.name) ? (
+                    <span className="text-[11px] text-slate-400">built-in</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => removePreset(row.name)}
+                      className="rounded-lg border border-slate-300 px-2 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              ))}
+
+              <div className="mt-1 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2">
+                <input
+                  type="text"
+                  value={newPresetName}
+                  placeholder="next_day_courier"
+                  onChange={(event) => setNewPresetName(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      addPreset();
+                    }
+                  }}
+                  className="w-48 rounded border border-slate-300 px-2 py-1 font-mono text-xs text-slate-800"
+                />
+                <Button label="Add class" busy={action === "presets"} onClick={addPreset} />
+                <span className="text-[11px] text-slate-400">
+                  A class&apos;s name is the key each product stores, so it cannot be renamed —
+                  add the new class and move its products across. The four built-ins cannot be
+                  removed.
+                </span>
+              </div>
+            </div>
+          </Card>
 
           <div className="grid gap-4 md:grid-cols-2">
             <Card title="Environment">

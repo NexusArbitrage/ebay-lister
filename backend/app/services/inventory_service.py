@@ -85,6 +85,11 @@ CONTENT_FIELDS: Final = (
     "brand",
     "product_code",
     "item_specifics",
+    # Postage rides on the offer's ``listingPolicies``, so a preset change is a content write:
+    # ``_push_content`` rebuilds the offer, and the mapper resolves the new policy from the
+    # freshly-set attribute (see ``mapper.resolve_policies(..., product=product)``).
+    "postage_preset",
+    "fulfillment_policy_id",
 )
 
 #: Fields that only need ``bulkUpdatePriceQuantity``.
@@ -377,6 +382,11 @@ def update_listing_details(
 
     live = _is_live(row)
     calls_before = client.tracker.api_calls
+    # A parcel class is validated before it is stored: the drawer's dropdown only offers
+    # configured presets, but a stale form (the owner deleted the preset in Settings) must get
+    # the same field-mapped 422 here as it would at publish time on a not-live product.
+    if "postage_preset" in content:
+        mapper.validate_postage_preset(db, content["postage_preset"])
     # The category's aspect rules are checked *before* the edit lands on the ORM object: a
     # rejected value must not survive in the session for the route to commit. The check is local
     # (the aspects are cached) and only applies to the copy fields that feed the payload.
@@ -552,7 +562,9 @@ def _push_content(
     )
     inventory.create_or_replace_inventory_item(client, item)
 
-    policies = mapper.resolve_policies(db, settings)
+    # The item's own postage override (preset or pinned policy) is applied here, so editing a
+    # listing's postage takes effect on eBay without a full re-publish.
+    policies = mapper.resolve_policies(db, settings, product=product)
     offer = mapper.build_offer_payload(product, policies, settings=settings)
     offers.update_offer(client, offer_id, offer)
 

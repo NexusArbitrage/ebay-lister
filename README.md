@@ -199,6 +199,7 @@ data/
 | GET | `/api/v1/ebay/categories?q=&leaf_only=` | cached category search for the review picker | 0 |
 | GET | `/api/v1/ebay/categories/{category_id}/aspects` | cached aspects (auto-syncs once when missing and credentials exist) | 0–1 |
 | GET | `/api/v1/ebay/categories/{category_id}/conditions` | Sell Metadata's allowed condition grades + eBay's labels (cached per marketplace/category) | 0–1 |
+| GET | `/api/v1/ebay/postage-presets` | the parcel classes from `ebay.postage_presets` (built-ins merged in) for both Postage dropdowns, plus the `default` class an item that names none ships under | 0 |
 
 **Inventory management (Step 7)**
 
@@ -218,7 +219,7 @@ data/
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/v1/settings` | every `app_settings` row, ordered by key |
-| PUT | `/api/v1/settings/{key}` | edit a whitelisted key (`listing.defaults`, `listing.seo_rules`, `ebay.default_policies`, `ebay.marketplace`); anything else is `422 SETTING_NOT_EDITABLE` |
+| PUT | `/api/v1/settings/{key}` | edit a whitelisted key (`listing.defaults`, `listing.seo_rules`, `ebay.default_policies`, `ebay.marketplace`, `ebay.postage_presets`); anything else is `422 SETTING_NOT_EDITABLE` |
 | POST | `/api/v1/settings/storage/test` | `put` → `head` → `delete` on `_healthcheck/ping.txt`; reports `{ok, backend, url, error, latency_ms}` |
 
 All errors share one envelope:

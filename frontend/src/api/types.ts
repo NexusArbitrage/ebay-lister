@@ -377,6 +377,12 @@ export interface Product {
   quantity: number;
 
   storage_bin: string | null;
+  /**
+   * Postage: the parcel class this item ships under, and the raw policy id when one was pinned
+   * (`PATCH /products/{id}`). Both `null` means "inherit the account default postage".
+   */
+  postage_preset: string | null;
+  fulfillment_policy_id: string | null;
   ebay_offer_id: string | null;
   ebay_listing_id: string | null;
   ebay_marketplace_id: string | null;
@@ -434,6 +440,10 @@ export interface ProductUpdatePayload {
   currency?: string;
   quantity?: number;
   storage_bin?: string | null;
+  /** Parcel class from `ebay.postage_presets`; `null` clears it back to the account default. */
+  postage_preset?: string | null;
+  /** Raw policy id — the escape hatch that beats the preset on this item only. */
+  fulfillment_policy_id?: string | null;
   notes?: string | null;
 }
 
@@ -777,6 +787,26 @@ export interface EbayConditionListResponse {
   cached: boolean;
 }
 
+/**
+ * One parcel class from `ebay.postage_presets` (`GET /ebay/postage-presets`, 0 eBay calls).
+ *
+ * `name` is the stored key the product/offer payloads carry (`small_parcel`), `label` the
+ * wording the dropdowns show, and a blank `fulfillment_policy_id` means the item ships under
+ * the account's default postage rather than under a policy of its own.
+ */
+export interface EbayPostagePreset {
+  name: string;
+  label: string;
+  fulfillment_policy_id: string;
+  inherits_default: boolean;
+}
+
+export interface EbayPostagePresetListResponse {
+  /** The preset a draft with no choice of its own pre-selects. */
+  default: string;
+  items: EbayPostagePreset[];
+}
+
 export interface PolicySyncResponse {
   marketplace_id: string;
   counts: Record<string, number>;
@@ -918,6 +948,10 @@ export interface InventoryItem {
   quantity_sold: number;
 
   storage_bin: string | null;
+  /** Parcel class from `ebay.postage_presets` (P3); `null` inherits the account default. */
+  postage_preset: string | null;
+  /** A raw policy id that beats the preset, or `null` when the item uses its preset. */
+  fulfillment_policy_id: string | null;
   ebay_offer_id: string | null;
   ebay_listing_id: string | null;
   ebay_marketplace_id: string | null;
@@ -958,6 +992,9 @@ export interface InventoryUpdatePayload {
   price_cents?: number | null;
   quantity?: number | null;
   storage_bin?: string | null;
+  /** Postage rides on the offer, so changing either of these is the 2-call copy path. */
+  postage_preset?: string | null;
+  fulfillment_policy_id?: string | null;
 }
 
 export interface InventoryEditResponse {

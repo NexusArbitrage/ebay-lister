@@ -26,8 +26,14 @@ Deliberate details:
   product with a brand but no part number gets eBay's own placeholder — ``Does not apply`` —
   instead of a rejection. When both are blank both keys are omitted, which is the pair eBay
   accepts for a product that genuinely has neither.
-* Policy ids resolve **cache → ``app_settings`` → env**; a missing one is a local ``422``,
-  raised before any eBay call is spent.
+* Policy ids resolve **product → postage preset → cache → ``app_settings`` → env**; a missing
+  one is a local ``422``, raised before any eBay call is spent. The product layer is the P3
+  override: a row may name a `postage_preset` (a parcel class from
+  ``app_settings['ebay.postage_presets']``) or a raw `fulfillment_policy_id`, and either one
+  beats the account default for that item only. An item that names neither still ships under
+  the document's ``default`` class, and that class's own blank id is the seeded state, so it
+  falls through to the account layers above. A preset that is not configured is a field-mapped
+  ``422`` — never a silent downgrade to the default postage class.
 * ``condition`` is checked against the leaf category's **allowed grades** from the Sell
   Metadata cache (:mod:`app.services.ebay.metadata`, 0 calls here): a granular used grade the
   category does not publish is collapsed to ``USED_EXCELLENT`` (``3000``, eBay's "Used") when
@@ -38,7 +44,7 @@ Deliberate details:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
@@ -50,7 +56,7 @@ from app.core.exceptions import ValidationAppError
 from app.db.enums import EbayPolicyType, ListingFormat
 from app.models.ebay import EbayPolicy
 from app.services import settings_service
-from app.services.ebay import metadata, taxonomy
+from app.services.ebay import metadata, postage, taxonomy
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard for typing only
     from app.models.photo import Photo
@@ -58,6 +64,8 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle guard for typing only
 
 #: ``app_settings`` keys this module reads (PLAN.md §3.3).
 DEFAULT_POLICIES_KEY = "ebay.default_policies"
+#: Parcel-class presets — re-exported so callers need one import, not two.
+POSTAGE_PRESETS_KEY = postage.POSTAGE_PRESETS_KEY
 
 #: eBay's ``BrandMPN`` pair: the two ``InventoryItem.product`` keys that must be sent together.
 BRAND_KEY = "brand"
@@ -76,6 +84,8 @@ MISSING_DESCRIPTION_CODE = "DESCRIPTION_MISSING"
 INVALID_CATEGORY_CODE = "CATEGORY_INVALID"
 #: The category does not publish the chosen grade and cannot fall back either.
 CONDITION_NOT_LISTED_CODE = "CONDITION_NOT_LISTED"
+#: The product names a postage preset that ``ebay.postage_presets`` does not define.
+POSTAGE_PRESET_UNKNOWN_CODE = "POSTAGE_PRESET_UNKNOWN"
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,8 +101,11 @@ class ResolvedPolicies:
     payment_policy_id: str
     return_policy_id: str
     merchant_location_key: str = ""
-    #: ``cache`` | ``settings`` | ``env`` — which layer supplied the ids (diagnostics only).
+    #: ``product`` | ``preset`` | ``cache`` | ``settings`` | ``env`` — which layer supplied the
+    #: ids (diagnostics only; ``product``/``preset`` mean this item overrode the default postage).
     source: str = "settings"
+    #: The postage preset this item ships under, when one was named (diagnostics only).
+    postage_preset: str = ""
 
     def listing_policies(self) -> dict[str, str]:
         """The ``listingPolicies`` block eBay expects on an offer."""
@@ -114,19 +127,32 @@ _POLICY_FIELDS: tuple[tuple[EbayPolicyType, str, str], ...] = (
 )
 
 
-def resolve_policies(db: Session, settings: Settings | None = None) -> ResolvedPolicies:
+def resolve_policies(
+    db: Session,
+    settings: Settings | None = None,
+    *,
+    product: Any | None = None,
+) -> ResolvedPolicies:
     """Resolve the identifiers, or raise a field-mapped ``422``.
 
     Order per policy: ``app_settings['ebay.default_policies']`` → cached default for this
     marketplace (``ebay_policies.is_default``, else the newest row) → ``.env``. Never touches
     eBay: publishing must not depend on an account call (D10). The merchant location key is
     resolved the same way but never blocks a run — see :class:`ResolvedPolicies`.
+
+    Pass ``product`` to let a single item override its **postage**: the row's own
+    ``fulfillment_policy_id`` wins, then the policy behind its ``postage_preset`` (see
+    :func:`product_policy_override`). Payment and return stay account-wide — they are not
+    per-item facts, and splitting them would fragment the seller's checkout settings.
     """
     resolved = settings or get_settings()
     stored = settings_service.get_value(db, DEFAULT_POLICIES_KEY, {}) or {}
     if not isinstance(stored, dict):
         stored = {}
     cached = cached_policy_ids(db, resolved.ebay_marketplace_id)
+    # Resolved up front so an unknown preset raises its own 422 ("that parcel class does not
+    # exist") instead of being misreported as "policies are not resolved yet".
+    postage_policy_id, postage_source, postage_preset = product_policy_override(db, product)
 
     found: dict[str, str] = {}
     sources: set[str] = set()
@@ -142,6 +168,13 @@ def resolve_policies(db: Session, settings: Settings | None = None) -> ResolvedP
             sources.add("settings" if from_settings else ("cache" if from_cache else "env"))
         else:
             missing.append(stored_key)
+
+    # The product layer is applied last, so it beats every account-wide layer.
+    if postage_policy_id:
+        found["fulfillment"] = postage_policy_id
+        sources.add(postage_source)
+        if "fulfillment" in missing:
+            missing.remove("fulfillment")
 
     merchant_location = str(stored.get("merchant_location_key") or "").strip() or (
         resolved.ebay_merchant_location_key.strip()
@@ -171,7 +204,101 @@ def resolve_policies(db: Session, settings: Settings | None = None) -> ResolvedP
         payment_policy_id=found["payment"],
         return_policy_id=found["return"],
         merchant_location_key=found.get("merchant_location_key", ""),
+        source=postage_source or source,
+        postage_preset=postage_preset,
+    )
+
+
+def product_policy_override(db: Session, product: Any | None) -> tuple[str, str, str]:
+    """The fulfillment id one product names — plus the layer and preset behind it.
+
+    ``("", "", "")`` means "inherit the account default", which is what every row did before
+    P3. An explicit ``fulfillment_policy_id`` beats a ``postage_preset`` (it is the manual
+    override for the one-off policy the presets do not cover); a preset whose policy id is
+    blank is the same thing spelled as a parcel class, so it inherits too.
+
+    A row that names **nothing** is not an override either, but it still ships under the
+    account's standard class: ``ebay.postage_presets['default']``. That is what the Settings
+    radio edits, and it costs nothing on a fresh install because the seeded default
+    (``small_parcel``) has no policy id of its own — so the pre-P3 inheritance still wins.
+
+    Raises a field-mapped ``422`` when the named preset is not configured: shipping under a
+    different postage class than the operator picked is a worse outcome than a refusal.
+    """
+    if product is None:
+        return "", "", ""
+    explicit = str(getattr(product, "fulfillment_policy_id", "") or "").strip()
+    if explicit:
+        return explicit, "product", ""
+    name = str(getattr(product, "postage_preset", "") or "").strip().lower()
+
+    document = settings_service.get_value(db, postage.POSTAGE_PRESETS_KEY, None)
+    if not name:
+        # No class named: the document's default class is the account's standard postage. A
+        # blank id there is the seeded state, and then this reports "no override" as before.
+        standard = postage.default_preset(document)
+        if not standard.fulfillment_policy_id:
+            return "", "", ""
+        return standard.fulfillment_policy_id, "preset", standard.name
+
+    preset = postage.find_preset(document, name)
+    if preset is None:
+        raise unknown_preset_error(name, document)
+    source = "preset" if preset.fulfillment_policy_id else ""
+    return preset.fulfillment_policy_id, source, preset.name
+
+
+def unknown_preset_error(name: str, document: Any = None) -> ValidationAppError:
+    """The field-mapped ``422`` for a preset the operator picked but that does not exist.
+
+    Shared so the *edit* surface can refuse the value where it was typed (see
+    :func:`validate_postage_preset`) with exactly the error publishing would raise.
+    """
+    return ValidationAppError(
+        f"Postage preset {name!r} is not configured.",
+        code=POSTAGE_PRESET_UNKNOWN_CODE,
+        details={
+            "fields": {"postage_preset": "Pick one of the configured postage presets."},
+            "postage_preset": name,
+            "configured": postage.preset_names(document),
+        },
+    )
+
+
+def validate_postage_preset(db: Session, name: str | None) -> None:
+    """Raise :func:`unknown_preset_error` unless ``name`` is a configured preset.
+
+    Called by the inventory editor *before* the edit is applied, so a typo in the drawer is a
+    ``422`` next to the field instead of a refusal to publish the item later on.
+    """
+    wanted = str(name or "").strip().lower()
+    if not wanted:
+        return
+    document = settings_service.get_value(db, postage.POSTAGE_PRESETS_KEY, None)
+    if postage.find_preset(document, wanted) is None:
+        raise unknown_preset_error(wanted, document)
+
+
+def policies_for_product(
+    db: Session,
+    product: Any | None,
+    policies: ResolvedPolicies,
+) -> ResolvedPolicies:
+    """``policies`` with this product's own postage choice applied.
+
+    Bulk paths resolve the account defaults once — doing it per row would re-read the settings
+    row and the policy cache for every SKU in the batch — and then narrow the fulfillment id
+    per item with this. Returns ``policies`` untouched when the product names nothing.
+    """
+    fulfillment, source, preset = product_policy_override(db, product)
+    if not fulfillment:
+        # A preset with a blank policy id still names a parcel class — record it, ship default.
+        return replace(policies, postage_preset=preset) if preset else policies
+    return replace(
+        policies,
+        fulfillment_policy_id=fulfillment,
         source=source,
+        postage_preset=preset,
     )
 
 
@@ -596,6 +723,8 @@ __all__ = [
     "MPN_KEY",
     "NO_MPN",
     "POLICIES_UNRESOLVED_CODE",
+    "POSTAGE_PRESETS_KEY",
+    "POSTAGE_PRESET_UNKNOWN_CODE",
     "ResolvedPolicies",
     "build_inventory_item_payload",
     "build_offer_payload",
@@ -606,10 +735,14 @@ __all__ = [
     "normalise_aspects",
     "offer_currency",
     "order_photos_for_listing",
+    "policies_for_product",
+    "product_policy_override",
     "require_category_id",
     "require_description",
     "require_sku",
     "resolve_brand_and_mpn",
     "resolve_condition",
     "resolve_policies",
+    "unknown_preset_error",
+    "validate_postage_preset",
 ]

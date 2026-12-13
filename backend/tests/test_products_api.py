@@ -157,6 +157,35 @@ def test_patch_persists_edits_across_a_reload(client, inbox: Path) -> None:
     assert reloaded["status"] == "DRAFT"
 
 
+def test_a_postage_preset_is_set_cleared_and_inherited(client, inbox: Path) -> None:
+    """The per-item postage override is a plain nullable field pair on the product row."""
+    seeded = make_product(client, inbox)
+    assert detail(client, seeded.product_id)["postage_preset"] is None
+    assert detail(client, seeded.product_id)["fulfillment_policy_id"] is None
+
+    # Names travel through a ``<select>``, so they are trimmed and lower-cased on the way in.
+    patched = client.patch(
+        f"{PRODUCTS}/{seeded.product_id}", json={"postage_preset": "  Medium_Parcel "}
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["postage_preset"] == "medium_parcel"
+    assert patched.json()["fulfillment_policy_id"] is None
+
+    pinned = client.patch(
+        f"{PRODUCTS}/{seeded.product_id}", json={"fulfillment_policy_id": " 6000000002 "}
+    )
+    assert pinned.json()["fulfillment_policy_id"] == "6000000002"
+    assert pinned.json()["postage_preset"] == "medium_parcel"
+
+    # ``null`` clears, which is the documented way back to the account default.
+    cleared = client.patch(
+        f"{PRODUCTS}/{seeded.product_id}",
+        json={"postage_preset": None, "fulfillment_policy_id": None},
+    )
+    assert cleared.json()["postage_preset"] is None
+    assert cleared.json()["fulfillment_policy_id"] is None
+
+
 def test_patch_rejects_unknown_fields_and_over_long_titles(client, inbox: Path) -> None:
     seeded = make_product(client, inbox)
 

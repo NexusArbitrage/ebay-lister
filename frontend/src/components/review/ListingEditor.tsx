@@ -2,9 +2,9 @@
  * The listing form: what the operator edits, and the buttons that change its state.
  *
  * Layout follows the order a reviewer actually works in — title, then the long description,
- * then price/condition/taxonomy, then the physical facts (bin, product code), then aspects.
- * Nothing here calls the API directly: the page owns the requests so that "save before
- * approve" and the keyboard shortcuts have a single implementation.
+ * then price/condition/postage/taxonomy, then the physical facts (bin, product code), then
+ * aspects. Nothing here calls the API directly: the page owns the requests so that "save
+ * before approve" and the keyboard shortcuts have a single implementation.
  */
 
 import type { AiGeneration, ProductDetail, StatusHistoryEntry } from "../../api/types";
@@ -16,10 +16,13 @@ import type { ListingForm } from "./listingForm";
 import {
   TITLE_MAX_CHARS,
   conditionOptionsWithSelection,
+  postagePresetHint,
+  postagePresetOptionsWithSelection,
   requiredAspectGaps,
 } from "./reviewOptions";
 import { useCategoryAspects } from "./useCategoryAspects";
 import { useConditionOptions } from "./useConditionOptions";
+import { usePostagePresets } from "./usePostagePresets";
 
 interface ListingEditorProps {
   product: ProductDetail;
@@ -83,6 +86,16 @@ export function ListingEditor({
     conditions.options,
     form.conditionCode,
   );
+  // Parcel classes: one stored document (`ebay.postage_presets`) behind both editors, read from
+  // a local row so the dropdown works with no eBay credentials. A blank choice inherits the
+  // account's default postage — what every listing did before P3 — and a pinned policy id beats
+  // the class, so it is always shown rather than silently winning.
+  const presets = usePostagePresets();
+  const postageOptions = postagePresetOptionsWithSelection(presets.options, form.postagePreset);
+  const selectedPostage = postageOptions.find((option) => option.name === form.postagePreset);
+  const postageHint = presets.loading
+    ? "Loading the parcel classes from Settings…"
+    : (presets.message ?? postagePresetHint(selectedPostage));
   // The aspects eBay publishes for the picked category: required ones are badged and
   // SELECTION_ONLY ones become dropdowns. No cache yet simply means no rules to show — the
   // backend validates the same list at approve time, so this hint is guidance, not the gate.
@@ -305,6 +318,46 @@ export function ListingEditor({
             ) : null}
             <FieldError message={fieldErrors.condition_code} />
           </label>
+
+          <div className="grid gap-1 text-xs font-medium text-slate-600">
+            <span>Postage</span>
+            <select
+              aria-label="Postage"
+              value={form.postagePreset}
+              disabled={busy}
+              onChange={(event) => onFormChange({ postagePreset: event.target.value })}
+              className={[
+                "rounded-lg border px-2 py-2 text-sm text-slate-900 outline-none focus:ring-2",
+                fieldErrors.postage_preset
+                  ? "border-rose-300 focus:border-rose-400 focus:ring-rose-100"
+                  : "border-slate-300 focus:border-brand-500 focus:ring-brand-100",
+              ].join(" ")}
+            >
+              <option value="">Account default postage</option>
+              {postageOptions.map((option) => (
+                <option key={option.name} value={option.name}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            <span className="text-[11px] font-normal text-slate-400">{postageHint}</span>
+            {form.fulfillmentPolicyId ? (
+              <span className="flex flex-wrap items-center gap-1 text-[11px] font-normal text-amber-700">
+                Pinned to policy{" "}
+                <span className="font-mono">{form.fulfillmentPolicyId}</span> — it overrides the
+                parcel class.
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onFormChange({ fulfillmentPolicyId: "" })}
+                  className="rounded px-1 font-medium text-brand-700 underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:text-slate-300"
+                >
+                  Clear pin
+                </button>
+              </span>
+            ) : null}
+            <FieldError message={fieldErrors.postage_preset} />
+          </div>
 
           <CategoryPicker
             categoryId={form.categoryId}

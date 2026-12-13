@@ -27,6 +27,13 @@ ShortStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=12
 IdStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=32)]
 ConditionStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
 BinStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
+#: A postage preset name (``small_parcel``). Lower-cased so a capitalised form still matches
+#: the ``app_settings['ebay.postage_presets']`` keys instead of reading as "unknown preset".
+PresetStr = Annotated[
+    str, StringConstraints(strip_whitespace=True, to_lower=True, max_length=64)
+]
+#: An eBay fulfillment policy id (``6000000001`` — always numeric, but stored as text).
+PolicyIdStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
 CurrencyStr = Annotated[
     str, StringConstraints(strip_whitespace=True, to_upper=True, min_length=3, max_length=3)
 ]
@@ -63,6 +70,9 @@ class ProductRead(BaseModel):
 
     # --- Physical storage / eBay identifiers -----------------------------
     storage_bin: str | None = None
+    #: Which parcel class this item ships under, and the raw policy id when one was pinned.
+    postage_preset: str | None = None
+    fulfillment_policy_id: str | None = None
     ebay_offer_id: str | None = None
     ebay_listing_id: str | None = None
     ebay_marketplace_id: str | None = None
@@ -102,6 +112,10 @@ class ProductUpdate(BaseModel):
     quantity: Annotated[int, Field(ge=1)] | None = None
 
     storage_bin: BinStr | None = None
+    #: Postage overrides: a parcel class, or a raw policy id. Sending ``null`` clears the
+    #: override so the item inherits the account default again.
+    postage_preset: PresetStr | None = None
+    fulfillment_policy_id: PolicyIdStr | None = None
     notes: str | None = None
 
     def changes(self) -> dict[str, Any]:

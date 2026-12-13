@@ -69,6 +69,15 @@ class Product(Base):
     #: Optional bin/shelf label. Editable before *and* after publish.
     storage_bin: Mapped[str | None] = mapped_column(sa.String(64))
 
+    # --- Postage (P3 overrides) ------------------------------------------
+    #: Parcel class from ``app_settings['ebay.postage_presets']`` (``small_parcel``, …).
+    #: Blank inherits ``ebay.default_policies['fulfillment']``, which is what every row did
+    #: before the presets existed — so a NULL here is "unchanged", never "no postage".
+    postage_preset: Mapped[str | None] = mapped_column(sa.String(64))
+    #: Escape hatch for the one-off policy the presets do not cover. Beats the preset; both
+    #: blank means the item ships under the account default.
+    fulfillment_policy_id: Mapped[str | None] = mapped_column(sa.String(64))
+
     # --- eBay identifiers (mirrored for fast lookups) --------------------
     ebay_offer_id: Mapped[str | None] = mapped_column(sa.String(64))
     ebay_listing_id: Mapped[str | None] = mapped_column(sa.String(64))

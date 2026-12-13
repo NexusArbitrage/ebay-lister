@@ -8,7 +8,8 @@ Split into three groups, each with a different call cost — the whole point of 
   served entirely from the local cache so the review UI's picker is free to type into;
 * ``/ebay/categories/{id}/conditions`` — 0 calls once cached, at most 1 per leaf category:
   Sell Metadata's ``get_item_condition_policies`` is what tells the Condition dropdown which
-  grades eBay actually accepts there.
+  grades eBay actually accepts there;
+* ``/ebay/postage-presets`` — 0 calls, the parcel classes the pickers offer (P3).
 """
 
 from __future__ import annotations
@@ -33,12 +34,14 @@ from app.schemas.ebay import (
     EbayConditionRead,
     EbayPolicyListResponse,
     EbayPolicyRead,
+    EbayPostagePresetListResponse,
+    EbayPostagePresetRead,
     EbayTokenRefreshResponse,
     LocationSyncResponse,
     PolicySyncResponse,
 )
 from app.services import settings_service
-from app.services.ebay import account, locations, mapper, metadata, taxonomy
+from app.services.ebay import account, locations, mapper, metadata, postage, taxonomy
 
 router = APIRouter(tags=["ebay"])
 
@@ -314,6 +317,37 @@ def category_conditions(
             for option in options
         ],
         cached=bool(options),
+    )
+
+
+@router.get(
+    "/ebay/postage-presets",
+    response_model=EbayPostagePresetListResponse,
+    summary="Parcel classes mapped to fulfillment policies (0 eBay calls)",
+)
+def postage_presets(db: DbSession) -> EbayPostagePresetListResponse:
+    """The configured postage presets, normalised, so every editor renders the same list.
+
+    One JSON row (``ebay.postage_presets``) behind both dropdowns — the review form and the
+    inventory drawer — instead of each one parsing the document itself. The four built-ins are
+    always present (see :func:`app.services.ebay.postage.normalise_postage_presets`), and a
+    blank ``fulfillment_policy_id`` means "inherit the account default", which the UI shows as
+    such rather than as a broken option.
+    """
+    document = postage.normalise_postage_presets(
+        settings_service.get_value(db, postage.POSTAGE_PRESETS_KEY, None)
+    )
+    return EbayPostagePresetListResponse(
+        default=document["default"],
+        items=[
+            EbayPostagePresetRead(
+                name=preset.name,
+                label=preset.label,
+                fulfillment_policy_id=preset.fulfillment_policy_id,
+                inherits_default=preset.inherits_default,
+            )
+            for preset in postage.presets(document)
+        ],
     )
 
 

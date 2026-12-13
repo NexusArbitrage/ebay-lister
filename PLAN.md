@@ -447,6 +447,7 @@ Seeded keys:
 | `ebay.marketplace` | `{"marketplace_id":"EBAY_US","category_tree_id":"0","currency":"USD"}` — overridable by env (§10.1) |
 | `sku.defaults` | `{"prefix":"SKU","padding":4,"separator":"-","layout":"avery_5160"}` |
 | `ingest.photo_extensions` | `[".jpg",".jpeg",".png",".webp"]` |
+| `ebay.postage_presets` | `{"default":"small_parcel","presets":{"large_letter":{"label":"Large Letter","fulfillment_policy_id":""},"small_parcel":{...},"medium_parcel":{...},"tracked":{...}}}` — added by `0007_postage_presets` (roadmap P3); blank ids inherit `ebay.default_policies['fulfillment']`, `default` names the class an item that names none ships under, and built-ins are re-added on read so the document can never lose them |
 
 #### `prompt_templates` — prompt/model hot-swap (D16)
 `id` PK · `name` TEXT · `version` TEXT · `provider` TEXT · `model` TEXT ·
@@ -596,6 +597,7 @@ Failures return `422` with a per-field `details` map the UI renders inline. `sto
 | GET | `/api/v1/ebay/categories?q=` | cached category search for the UI picker | 0 |
 | GET | `/api/v1/ebay/categories/{category_id}/aspects` | cached aspects + allowed values | 0 (auto-syncs once if missing) |
 | GET | `/api/v1/ebay/categories/{category_id}/conditions` | Sell Metadata's `get_item_condition_policies` → allowed grades + labels | 0 (1 per leaf category, then cached) |
+| GET | `/api/v1/ebay/postage-presets` | `ebay.postage_presets` → parcel classes + the account default (roadmap P3) | 0 |
 
 ### 4.7b Inventory management (`/inventory`)
 The read side is local; the write side is priced per action.

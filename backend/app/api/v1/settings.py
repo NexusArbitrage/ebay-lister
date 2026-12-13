@@ -29,6 +29,9 @@ EDITABLE_SETTINGS = frozenset(
         "listing.seo_rules",
         "ebay.default_policies",
         "ebay.marketplace",
+        # Parcel classes → fulfillment policy ids (P3). Editable so re-pointing a preset at a
+        # re-created eBay policy is a settings edit, not a deployment.
+        "ebay.postage_presets",
     }
 )
 

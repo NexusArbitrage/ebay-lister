@@ -21,6 +21,8 @@ from app.api.deps import (
 )
 from app.db.enums import AspectCardinality, AspectMode
 from app.models.ebay import EbayCategoryAspect
+from app.services import settings_service
+from app.services.ebay import postage
 from sqlalchemy.orm import Session
 
 from ebay_factory import (
@@ -315,6 +317,69 @@ def test_patch_content_and_price_uses_the_two_call_path(client, inbox, ebay) -> 
     assert fake.written_inventory_items[0]["availability"]["shipToLocationAvailability"] == {
         "quantity": 2
     }
+
+
+def _store_postage_presets(db: Session) -> None:
+    """Point ``medium_parcel`` at a policy of its own; the rest keep inheriting (0 calls)."""
+    settings_service.set_value(
+        db,
+        postage.POSTAGE_PRESETS_KEY,
+        {
+            "default": "small_parcel",
+            "presets": {
+                "medium_parcel": {
+                    "label": "Medium Parcel",
+                    "fulfillment_policy_id": "PRESET-MEDIUM",
+                }
+            },
+        },
+    )
+    db.commit()
+
+
+def test_patch_a_postage_preset_repolicies_the_offer(
+    client, inbox, ebay, db_session: Session
+) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    _store_postage_presets(db_session)
+
+    response = client.patch(
+        f"{INVENTORY}/{product_id}", json={"postage_preset": "medium_parcel"}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["item"]["postage_preset"] == "medium_parcel"
+    assert body["details_updated"] is True
+    # Postage lives on the offer, so the copy path (2 calls) is the one that runs.
+    assert fake.price_quantity_requests == []
+    policies = fake.updated_offers[0]["listingPolicies"]
+    assert policies == {
+        "fulfillmentPolicyId": "PRESET-MEDIUM",
+        "paymentPolicyId": "ENV-PAYMENT",
+        "returnPolicyId": "ENV-RETURN",
+    }
+
+
+def test_an_unknown_postage_preset_is_refused_before_it_is_stored(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    draft = make_product(client, inbox, title="Unlisted cap")
+    before = len(fake.requests)
+
+    response = client.patch(
+        f"{INVENTORY}/{draft.product_id}", json={"postage_preset": "pigeon_post"}
+    )
+
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "POSTAGE_PRESET_UNKNOWN"
+    assert "postage_preset" in error["details"]["fields"]
+    assert "small_parcel" in error["details"]["configured"]
+    # A not-live product makes no eBay call either way, and the bad name is not persisted.
+    assert len(fake.requests) == before
+    assert _item(client, draft.product_id)["postage_preset"] is None
 
 
 def test_patch_on_a_product_that_is_not_on_ebay_stays_local(client, inbox, ebay) -> None:

@@ -24,7 +24,8 @@ from app.db.enums import (
 from app.models.ebay import EbayCategoryAspect, ProductListing
 from app.models.photo import Photo
 from app.models.product import Product, ProductStatusHistory
-from app.services.ebay import mapper, publisher
+from app.services import settings_service
+from app.services.ebay import mapper, postage, publisher
 from app.services.storage.base import StorageError
 from sqlalchemy import select
 
@@ -260,6 +261,53 @@ def test_live_run_sends_r2_urls_policies_and_a_fixed_price(client, inbox, runtim
         "returnPolicyId": "ENV-RETURN",
     }
     assert offer_request["merchantLocationKey"] == "default-location"
+
+
+def test_a_product_postage_preset_repolicies_only_that_items_offer(
+    client, inbox, runtime
+) -> None:
+    """Bulk publish resolves the account defaults once, then narrows fulfillment per item."""
+    settings, fake, ebay_client, storage = runtime
+    approved = _products(2, client, inbox)
+
+    with session_scope() as db:
+        item = db.get(Product, approved[0].product_id)
+        assert item is not None
+        item.postage_preset = "large_letter"
+        settings_service.set_value(
+            db,
+            postage.POSTAGE_PRESETS_KEY,
+            {
+                "default": "small_parcel",
+                "presets": {
+                    "large_letter": {
+                        "label": "Large Letter",
+                        "fulfillment_policy_id": "PRESET-LARGE",
+                    }
+                },
+            },
+        )
+
+    with session_scope() as db:
+        publisher.run_publish(
+            db,
+            product_ids=[product.product_id for product in approved],
+            settings=settings,
+            storage=storage,
+            client=ebay_client,
+        )
+
+    offers = {
+        request["sku"]: request["listingPolicies"]
+        for request in fake.bodies_for(OFFER_PATH)[0]["requests"]
+    }
+    assert offers[approved[0].sku_code] == {
+        "fulfillmentPolicyId": "PRESET-LARGE",
+        "paymentPolicyId": "ENV-PAYMENT",
+        "returnPolicyId": "ENV-RETURN",
+    }
+    # The second item names no preset, so it keeps the account default.
+    assert offers[approved[1].sku_code]["fulfillmentPolicyId"] == "ENV-FULFILLMENT"
 
 
 def test_every_bulk_inventory_item_carries_a_sku_and_an_underscored_locale(client, inbox) -> None:

@@ -217,6 +217,7 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
 
     from app.db.base import session_scope
     from app.services import prompt_service, settings_service
+    from app.services.ebay import postage
     from app.services.ebay.mapper import DEFAULT_POLICIES_KEY
     from app.services.vision import DEFAULT_SEO_RULES
 
@@ -232,6 +233,14 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
             DEFAULT_POLICIES_KEY,
             {"fulfillment": "", "payment": "", "return": "", "merchant_location_key": ""},
             description="eBay policy ids used by the publisher (PLAN.md §3.3).",
+        )
+        # Parcel classes are global too: a test that maps a preset to a policy id must not
+        # change which postage the next test publishes under.
+        settings_service.set_value(
+            db,
+            postage.POSTAGE_PRESETS_KEY,
+            postage.default_postage_presets(),
+            description=postage.POSTAGE_PRESETS_DESCRIPTION,
         )
         prompt_service.seed_default_template(db)
 

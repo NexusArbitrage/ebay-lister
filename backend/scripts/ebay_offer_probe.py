@@ -39,7 +39,8 @@ def build_payload(
         product = db.get(Product, product_id)
         if product is None:
             raise SystemExit(f"product {product_id} does not exist")
-        policies = mapper.resolve_policies(db, settings)
+        # ``product=`` so the probe reports the postage the item would actually ship under.
+        policies = mapper.resolve_policies(db, settings, product=product)
         payload = mapper.build_offer_payload(product, policies, settings=settings)
         print("resolved policies:", json.dumps(asdict(policies)))
     # The session is read-only in practice; the payload is a plain dict, so nothing is written.

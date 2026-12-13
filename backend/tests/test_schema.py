@@ -35,6 +35,7 @@ EXPECTED_SETTING_KEYS = {
     "vision.defaults",
     "ebay.marketplace",
     "ebay.default_policies",
+    "ebay.postage_presets",
     "labels.defaults",
     "ingest.photos",
 }
@@ -121,6 +122,30 @@ def test_seed_json_values_are_readable(engine) -> None:
     assert seo_rules.value == DEFAULT_SEO_RULES
     assert seo_rules.value["title_max_chars"] == 80
     assert seo_rules.value["banned_words"] == ["rep", "replica"]
+
+
+def test_seeded_postage_presets_are_readable(engine) -> None:
+    """The P3 seed must be the same document the mapper normalises (0 network calls)."""
+    from app.db.base import get_session_factory
+    from app.models.settings import AppSetting
+    from app.services.ebay import postage
+    from sqlalchemy import select
+
+    with get_session_factory()() as session:
+        row = session.execute(
+            select(AppSetting).where(AppSetting.key == "ebay.postage_presets")
+        ).scalar_one()
+
+    assert isinstance(row.value, dict)
+    assert postage.preset_names(row.value) == [
+        "large_letter",
+        "small_parcel",
+        "medium_parcel",
+        "tracked",
+    ]
+    assert row.value["default"] == "small_parcel"
+    # Every id is blank, so a fresh install ships under the account default.
+    assert [preset.inherits_default for preset in postage.presets(row.value)] == [True] * 4
 
 
 def test_migration_seed_is_idempotent(engine, alembic_cfg) -> None:

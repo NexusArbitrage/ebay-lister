@@ -28,10 +28,13 @@ import {
   cleanSpecifics,
   conditionOptionsWithSelection,
   emptyToNull,
+  postagePresetHint,
+  postagePresetOptionsWithSelection,
   requiredAspectGaps,
 } from "../review/reviewOptions";
 import { useCategoryAspects } from "../review/useCategoryAspects";
 import { useConditionOptions } from "../review/useConditionOptions";
+import { usePostagePresets } from "../review/usePostagePresets";
 import { STATE_LABELS, STATE_TONES } from "./stateStyles";
 
 interface FormState {
@@ -45,6 +48,10 @@ interface FormState {
   specifics: Record<string, string>;
   priceCents: number | null;
   quantity: number;
+  /** Parcel class from `ebay.postage_presets`; "" inherits the account's default postage. */
+  postagePreset: string;
+  /** A raw policy id pinned to this item; "" means the parcel class decides. */
+  fulfillmentPolicyId: string;
 }
 
 const EMPTY_FORM: FormState = {
@@ -58,6 +65,8 @@ const EMPTY_FORM: FormState = {
   specifics: {},
   priceCents: null,
   quantity: 1,
+  postagePreset: "",
+  fulfillmentPolicyId: "",
 };
 
 /** Field messages the API put in `details.fields` (its per-input 422 map), if any. */
@@ -102,6 +111,8 @@ function toForm(item: InventoryDetail): FormState {
     specifics: toStringRecord(item.item_specifics),
     priceCents: item.price_cents,
     quantity: item.quantity,
+    postagePreset: item.postage_preset ?? "",
+    fulfillmentPolicyId: item.fulfillment_policy_id ?? "",
   };
 }
 
@@ -140,9 +151,14 @@ function buildPatch(form: FormState, item: InventoryDetail): InventoryUpdatePayl
   if (form.priceCents !== item.price_cents) patch.price_cents = form.priceCents;
   if (form.quantity !== item.quantity) patch.quantity = form.quantity;
 
+  // Postage rides on the offer, so either field being sent triggers the inventory+offer copy.
+  const postagePreset = emptyToNull(form.postagePreset);
+  if (postagePreset !== (item.postage_preset ?? null)) patch.postage_preset = postagePreset;
+  const policyId = emptyToNull(form.fulfillmentPolicyId);
+  if (policyId !== (item.fulfillment_policy_id ?? null)) patch.fulfillment_policy_id = policyId;
+
   return patch;
 }
-
 
 interface DetailDrawerProps {
   /** `null` closes the drawer. */
@@ -223,6 +239,15 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
       (conditions.source === "ebay"
         ? "Only the grades this category accepts are listed."
         : undefined);
+
+  // The parcel class list is the same stored document the review form reads (0 eBay calls), so
+  // the two pickers cannot disagree about a label or a policy id.
+  const presets = usePostagePresets();
+  const postageOptions = postagePresetOptionsWithSelection(presets.options, form.postagePreset);
+  const selectedPostage = postageOptions.find((option) => option.name === form.postagePreset);
+  const postageHint = presets.loading
+    ? "Loading the parcel classes from Settings…"
+    : (presets.message ?? postagePresetHint(selectedPostage));
 
   // The category's item specifics (same contract as the review queue): required aspects are
   // badged, SELECTION_ONLY ones are dropdowns, and Refresh re-reads eBay's list on demand.
@@ -482,6 +507,38 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
                       className={INPUT_CLASS}
                     />
                   </Field>
+                </div>
+
+                <div>
+                  <span className="text-xs font-medium text-slate-600">Postage</span>
+                  <select
+                    aria-label="Postage"
+                    value={form.postagePreset}
+                    onChange={(event) => update("postagePreset", event.target.value)}
+                    className={INPUT_CLASS}
+                  >
+                    <option value="">Account default postage</option>
+                    {postageOptions.map((option) => (
+                      <option key={option.name} value={option.name}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="mt-1 block text-[11px] text-slate-400">{postageHint}</span>
+                  {form.fulfillmentPolicyId ? (
+                    <span className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-amber-700">
+                      Pinned to policy{" "}
+                      <span className="font-mono">{form.fulfillmentPolicyId}</span> — it overrides
+                      the parcel class.
+                      <button
+                        type="button"
+                        onClick={() => update("fulfillmentPolicyId", "")}
+                        className="rounded px-1 font-medium text-brand-700 underline-offset-2 hover:underline"
+                      >
+                        Clear pin
+                      </button>
+                    </span>
+                  ) : null}
                 </div>
 
                 <div>

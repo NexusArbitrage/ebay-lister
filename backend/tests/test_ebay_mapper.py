@@ -9,7 +9,7 @@ from app.core.exceptions import ValidationAppError
 from app.db.base import session_scope
 from app.db.enums import EbayPolicyType
 from app.models.ebay import EbayPolicy
-from app.services.ebay import mapper, metadata, taxonomy
+from app.services.ebay import mapper, metadata, postage, taxonomy
 from app.services.ebay.metadata import ConditionOption
 
 from ebay_factory import make_settings
@@ -554,3 +554,173 @@ def test_a_blank_merchant_location_resolves_to_an_empty_key() -> None:
 
     assert resolved.merchant_location_key == ""
     assert resolved.fulfillment_policy_id == "ENV-FULFILLMENT"
+
+
+# --------------------------------------------------------------------------- #
+# Postage presets (P3): the per-item layer on top of the account default
+# --------------------------------------------------------------------------- #
+def _store_presets(db: object, policy_id: str = "PRESET-SMALL") -> None:
+    """Point ``small_parcel`` at a policy; the other three built-ins keep inheriting."""
+    from app.services import settings_service
+
+    settings_service.set_value(
+        db,  # type: ignore[arg-type]
+        postage.POSTAGE_PRESETS_KEY,
+        {
+            "default": "medium_parcel",
+            "presets": {
+                "small_parcel": {
+                    "label": "Small Parcel",
+                    "fulfillment_policy_id": policy_id,
+                }
+            },
+        },
+    )
+
+
+def test_a_preset_overrides_only_the_fulfillment_policy() -> None:
+    with session_scope() as db:
+        _store_presets(db)
+        resolved = mapper.resolve_policies(
+            db, make_settings(), product=_product(postage_preset="small_parcel")
+        )
+
+    assert resolved.fulfillment_policy_id == "PRESET-SMALL"
+    # Payment and return are account-wide facts, so the preset must not touch them.
+    assert resolved.payment_policy_id == "ENV-PAYMENT"
+    assert resolved.return_policy_id == "ENV-RETURN"
+    assert resolved.source == "preset"
+    assert resolved.postage_preset == "small_parcel"
+
+
+def test_the_product_preset_beats_the_stored_account_default() -> None:
+    with session_scope() as db:
+        from app.services import settings_service
+
+        settings_service.set_value(
+            db, mapper.DEFAULT_POLICIES_KEY, {"fulfillment": "STORED-FULFILLMENT"}
+        )
+        _store_presets(db)
+        resolved = mapper.resolve_policies(
+            db, make_settings(), product=_product(postage_preset="small_parcel")
+        )
+
+    assert resolved.fulfillment_policy_id == "PRESET-SMALL"
+
+
+def test_an_explicit_policy_id_beats_the_preset() -> None:
+    with session_scope() as db:
+        _store_presets(db)
+        resolved = mapper.resolve_policies(
+            db,
+            make_settings(),
+            product=_product(
+                postage_preset="small_parcel", fulfillment_policy_id="  PINNED-POLICY  "
+            ),
+        )
+
+    assert resolved.fulfillment_policy_id == "PINNED-POLICY"
+    assert resolved.source == "product"
+    # A pinned policy is the manual escape hatch, so no parcel class is claimed for it.
+    assert resolved.postage_preset == ""
+
+
+def test_a_preset_with_no_policy_id_still_inherits_the_default() -> None:
+    with session_scope() as db:
+        from app.services import settings_service
+
+        # The seeded state: every preset present, every id blank.
+        settings_service.set_value(
+            db, postage.POSTAGE_PRESETS_KEY, postage.default_postage_presets()
+        )
+        resolved = mapper.resolve_policies(
+            db, make_settings(), product=_product(postage_preset="medium_parcel")
+        )
+
+    assert resolved.fulfillment_policy_id == "ENV-FULFILLMENT"
+    assert resolved.source == "env"
+    assert resolved.postage_preset == "medium_parcel"
+
+
+def test_an_unknown_preset_is_a_field_mapped_422() -> None:
+    with session_scope() as db:
+        with pytest.raises(ValidationAppError) as excinfo:
+            mapper.resolve_policies(
+                db, make_settings(), product=_product(postage_preset="pigeon_post")
+            )
+
+    error = excinfo.value
+    assert error.code == mapper.POSTAGE_PRESET_UNKNOWN_CODE
+    assert "postage_preset" in error.details["fields"]
+    # The message lists what *is* configured, so the UI can point at the fixed list.
+    assert "small_parcel" in error.details["configured"]
+
+
+def test_an_item_that_names_no_class_ships_under_the_default_class() -> None:
+    with session_scope() as db:
+        from app.services import settings_service
+
+        settings_service.set_value(
+            db,
+            postage.POSTAGE_PRESETS_KEY,
+            {
+                "default": "medium_parcel",
+                "presets": {
+                    "medium_parcel": {
+                        "label": "Medium Parcel",
+                        "fulfillment_policy_id": "PRESET-MEDIUM",
+                    }
+                },
+            },
+        )
+        resolved = mapper.resolve_policies(db, make_settings(), product=_product())
+
+    # Settings calls this class the account's standard postage, so a row with no choice of its
+    # own ships under it instead of falling through to the account-wide default.
+    assert resolved.fulfillment_policy_id == "PRESET-MEDIUM"
+    assert resolved.source == "preset"
+    assert resolved.postage_preset == "medium_parcel"
+
+
+def test_the_seeded_default_class_leaves_the_account_policy_alone() -> None:
+    with session_scope() as db:
+        from app.services import settings_service
+
+        settings_service.set_value(
+            db, postage.POSTAGE_PRESETS_KEY, postage.default_postage_presets()
+        )
+        resolved = mapper.resolve_policies(db, make_settings(), product=_product())
+
+    # ``small_parcel`` ships blank on a fresh install, so nothing is overridden and the pre-P3
+    # inheritance (settings → cache → env) still decides the postage.
+    assert resolved.fulfillment_policy_id == "ENV-FULFILLMENT"
+    assert resolved.source == "env"
+    assert resolved.postage_preset == ""
+
+
+def test_policies_for_product_narrows_an_already_resolved_batch() -> None:
+    base = mapper.ResolvedPolicies("ENV-FULFILLMENT", "P", "R")
+    with session_scope() as db:
+        _store_presets(db)
+        narrow = mapper.policies_for_product(db, _product(postage_preset="small_parcel"), base)
+        untouched = mapper.policies_for_product(db, _product(), base)
+
+    assert narrow.fulfillment_policy_id == "PRESET-SMALL"
+    assert narrow.postage_preset == "small_parcel"
+    assert narrow.payment_policy_id == "P"
+    # No override: the very same object comes back, so a batch of plain rows costs nothing.
+    assert untouched is base
+
+
+def test_the_offer_payload_carries_the_preset_policy() -> None:
+    settings = make_settings()
+    with session_scope() as db:
+        _store_presets(db)
+        policies = mapper.resolve_policies(
+            db, settings, product=_product(postage_preset="small_parcel")
+        )
+
+    payload = mapper.build_offer_payload(_product(), policies, settings=settings)
+
+    assert payload["listingPolicies"]["fulfillmentPolicyId"] == "PRESET-SMALL"
+

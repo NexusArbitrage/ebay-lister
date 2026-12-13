@@ -33,6 +33,28 @@ def test_settings_are_listed_by_key(client) -> None:
     assert "listing.defaults" in keys
     assert "listing.seo_rules" in keys
     assert "ebay.default_policies" in keys
+    assert "ebay.postage_presets" in keys
+
+
+def test_the_postage_presets_are_editable_from_the_settings_page(client) -> None:
+    """Re-pointing a parcel class at a re-created eBay policy must not need a deployment."""
+    document = {
+        "default": "large_letter",
+        "presets": {
+            "large_letter": {"label": "Large Letter", "fulfillment_policy_id": "6000000000"},
+            "small_parcel": {"label": "Small Parcel", "fulfillment_policy_id": "6000000001"},
+        },
+    }
+
+    response = client.put("/api/v1/settings/ebay.postage_presets", json={"value": document})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["value"] == document
+
+    after = client.get("/api/v1/settings").json()["items"]
+    stored = next(item for item in after if item["key"] == "ebay.postage_presets")
+    assert stored["value"]["default"] == "large_letter"
+    assert stored["value"]["presets"]["small_parcel"]["fulfillment_policy_id"] == "6000000001"
 
 
 def test_an_editable_setting_can_be_updated(client) -> None:
