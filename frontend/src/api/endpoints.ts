@@ -52,10 +52,16 @@ import type {
   EbayAspectListResponse,
   EbayAuthStatus,
   EbayCategorySearchResponse,
+  EbayCompsLink,
+  EbayCompsSnapshot,
   EbayConditionListResponse,
   EbayPolicyListResponse,
   EbayPostagePresetListResponse,
   EbayTokenRefresh,
+  MarginBreakdown,
+  MarginDefaults,
+  MarginDefaultsUpdate,
+  MarginQuoteRequest,
   PolicySyncResponse,
   PublishEstimate,
   PublishItem,
@@ -538,6 +544,41 @@ export const ebayApi = {
       signal,
       timeoutMs: 8_000,
     }),
+
+  /**
+   * eBay UK's sold/completed search for one product — **0 eBay calls**.
+   *
+   * Sold prices are partner-only (Marketplace Insights), so the free, always-current answer is
+   * a link into eBay's own archive. `query` is an optional owner-typed override: the server
+   * normalises it and falls back to the generated phrase (brand + opening title words) when it is
+   * omitted or blank. `url` is `null` when there is nothing to search for.
+   */
+  compsLink: (
+    productId: number,
+    { query, signal }: { query?: string; signal?: AbortSignal } = {},
+  ): Promise<EbayCompsLink> =>
+    request<EbayCompsLink>(`/ebay/comps/link${queryString({ product_id: productId, q: query })}`, {
+      signal,
+      timeoutMs: 8_000,
+    }),
+
+  /**
+   * Active asking prices for one product — **exactly 1 Browse call**, only when asked.
+   *
+   * Browse is Limited Release, so a refused call comes back `available: false` with eBay's
+   * reason instead of an error: the sold link in the same response still answers the question.
+   * `query` overrides the search phrase for both the Browse call and the returned sold link.
+   */
+  comps: (
+    productId: number,
+    { limit = 20, query, signal }: { limit?: number; query?: string; signal?: AbortSignal } = {},
+  ): Promise<EbayCompsSnapshot> =>
+    request<EbayCompsSnapshot>(`/ebay/comps${queryString({ product_id: productId, limit })}`, {
+      method: "POST",
+      body: query === undefined ? undefined : { query },
+      signal,
+      timeoutMs: 30_000,
+    }),
 };
 
 /** The SEO rule set that drives the vision prompt and the post-generation checks. */
@@ -547,6 +588,29 @@ export const aiApi = {
 
   updateRules: (rules: Record<string, unknown>): Promise<SeoRulesResponse> =>
     request<SeoRulesResponse>("/ai/rules", { method: "PUT", body: { rules } }),
+};
+
+/**
+ * UK margin assumptions and the live quote (P5) — every route is 0 eBay calls.
+ *
+ * The rates are *assumptions* (eBay's final value fee varies by category and seller type), so
+ * they live in `pricing.margin_defaults` and are edited on the Settings page.
+ */
+export const pricingApi = {
+  defaults: (signal?: AbortSignal): Promise<MarginDefaults> =>
+    request<MarginDefaults>("/pricing/defaults", { signal }),
+
+  update: (payload: MarginDefaultsUpdate): Promise<MarginDefaults> =>
+    request<MarginDefaults>("/pricing/defaults", { method: "PUT", body: payload }),
+
+  /** Price one item without saving anything — the preview beside the price field. */
+  quote: (payload: MarginQuoteRequest, signal?: AbortSignal): Promise<MarginBreakdown> =>
+    request<MarginBreakdown>("/pricing/quote", {
+      method: "POST",
+      body: payload,
+      signal,
+      timeoutMs: 8_000,
+    }),
 };
 
 /** App settings and the R2 health check (PLAN.md §4.8). */

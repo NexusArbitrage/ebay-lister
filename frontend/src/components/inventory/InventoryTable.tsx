@@ -11,6 +11,7 @@
 
 import { productApi } from "../../api/endpoints";
 import type { InventoryItem, InventoryUpdatePayload } from "../../api/types";
+import { formatMoney } from "../review/reviewOptions";
 import { EditableNumberCell } from "./EditableNumberCell";
 import { STATE_LABELS, STATE_TONES } from "./stateStyles";
 
@@ -23,6 +24,47 @@ function formatSyncTime(value: string | null): string {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+/**
+ * The row's profit, or an honest "—" when the COGS is still unknown.
+ *
+ * A £0.00 here would read as "this sale makes nothing"; the em dash plus the tooltip says what
+ * is actually true — nobody has typed what the item cost yet. The percentage is the margin on
+ * the gross (price + buyer-paid postage), matching the margin panel exactly.
+ */
+function MarginCell({ item }: { item: InventoryItem }) {
+  const { margin } = item;
+  if (margin.net_profit_cents === null) {
+    return (
+      <span
+        className="text-[11px] text-slate-400"
+        title={
+          margin.price_cents === null
+            ? "Set a price to see the margin."
+            : "Add a purchase cost to see the margin."
+        }
+      >
+        —
+      </span>
+    );
+  }
+  return (
+    <div>
+      <p
+        className={`tabular-nums font-medium ${
+          margin.net_profit_cents >= 0 ? "text-emerald-700" : "text-rose-600"
+        }`}
+      >
+        {formatMoney(margin.net_profit_cents, margin.currency)}
+      </p>
+      {margin.margin_percent !== null ? (
+        <p className="text-[11px] tabular-nums text-slate-400">
+          {margin.margin_percent.toFixed(1)}%
+        </p>
+      ) : null}
+    </div>
+  );
 }
 
 /** Only a live offer can be withdrawn — ended and sold rows have nothing left to end. */
@@ -56,6 +98,7 @@ export function InventoryTable({
             <th className="px-3 py-2 font-medium">State</th>
             <th className="px-3 py-2 text-right font-medium">Price</th>
             <th className="px-3 py-2 text-right font-medium">Qty</th>
+            <th className="px-3 py-2 text-right font-medium">Margin</th>
             <th className="px-3 py-2 text-right font-medium">Sold</th>
             <th className="px-3 py-2 font-medium">eBay</th>
             <th className="px-3 py-2 font-medium">Synced</th>
@@ -132,6 +175,10 @@ export function InventoryTable({
                   />
                 </td>
 
+                <td className="px-3 py-2 text-right">
+                  <MarginCell item={item} />
+                </td>
+
                 <td className="px-3 py-2 text-right tabular-nums text-slate-600">
                   {item.quantity_sold}
                 </td>
@@ -185,7 +232,8 @@ export function InventoryTable({
       </table>
       <p className="border-t border-slate-100 px-3 py-2 text-[11px] text-slate-400">
         Price and quantity cells save in one eBay call. Everything else is edited in the drawer,
-        which costs two: the inventory item is replaced, then the offer.
+        which costs two: the inventory item is replaced, then the offer. A purchase cost is local
+        money — saving one alone costs nothing.
       </p>
     </div>
   );

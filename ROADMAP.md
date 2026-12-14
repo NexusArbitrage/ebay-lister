@@ -1,8 +1,7 @@
 # Pre-Live Roadmap — What Ships Before Real Inventory
 
-> **Status:** P1 and P2 are implemented; P3–P5 are still planning only. The *Completed Baseline*
-> plus P1 and P2 describe what the code does today, and this file records the remaining priorities
-> in order.
+> **Status:** P1–P5 are implemented. The *Completed Baseline* plus P1–P5 describe what the code
+> does today, and this file records what remains before live inventory.
 > **Companion docs:** `PLAN.md` is the Phase 1 build plan (source of truth for what was built),
 > `README.md` documents the shipped behaviour, endpoint by endpoint.
 
@@ -54,13 +53,32 @@ are additive. Each priority is independently shippable and independently testabl
       inherits `ebay.default_policies['fulfillment']`, so a fresh install publishes exactly as it
       did before P3; the document's `default` class is what an item that names none ships under
       once its id is filled in.
-- [ ] **P4 — AI Copy Guardrails & SEO Formatting Rules:** Enforce UK buyer-intent SEO
+- [x] **P4 — AI Copy Guardrails & SEO Formatting Rules:** Enforce UK buyer-intent SEO
       optimization, strip box/packaging mentions and condition words (`brand new`, `used`,
       etc.), ban `rep`, omit flaw/condition sections unless flaw notes are provided, and append
-      only the raw product code at the bottom when present.
-- [ ] **P5 — COGS Tracking, Net Margin Calculator & UK Sold Comps:** Add optional purchase cost
+      only the raw product code at the bottom when present. Deterministic rules live in
+      `app/services/listing_rules.py` and run on fresh, cached and re-applied generations; manual
+      edits and approval return field-mapped `422 LISTING_COPY_INVALID` errors, while the bare
+      `product_code` footer is auto-synced.
+- [x] **P5 — COGS Tracking, Net Margin Calculator & UK Sold Comps:** Add optional purchase cost
       (`cost_cents`) and estimated postage fields for net profit calculation plus a one-click
-      eBay UK completed/sold comps search link on `/review`.
+      eBay UK completed/sold comps search link on `/review`. — shipped as
+      `products.cost_cents` / `products.postage_cost_cents` (migration `0008`, local-only, so a
+      cost edit spends **0** eBay calls), the pure UK calculator in `app/services/pricing.py`
+      (Decimal pence, `ROUND_HALF_UP`, `NULL` COGS ⇒ `null` profit — never £0.00) behind
+      `GET/PUT /api/v1/pricing/defaults` and `POST /api/v1/pricing/quote`, per-row margins and a
+      catalogue profit total on `/inventory`, a live **Margin estimate** and **Comps** panel on
+      `/review` and in the inventory drawer, editable fee/postage assumptions on `/settings`
+      (`pricing.margin_defaults`), and `GET /api/v1/ebay/comps/link` (0 calls) +
+      `POST /api/v1/ebay/comps` (1 Browse call, active asking prices only).
+      **Recorded deviation:** sold prices are *not* fetched. Marketplace Insights (and the
+      retired Finding API) are partner-only "Limited Release" programmes this app cannot call, so
+      the sold half is a generated `ebay.co.uk/sch/i.html?...&LH_Sold=1&LH_Complete=1` link that
+      opens eBay's own archive in the browser; the Browse snapshot is labelled asking prices
+      everywhere it appears and degrades to an explanatory `available: false` when the account
+      lacks Browse approval. The default comps phrase (`comp_query`) is the brand plus the opening
+      ~8 title words — no SEO tail, no internal `product_code` — and the panel's search box (or
+      `q` / `{"query": …}` on the routes) lets the owner override it without editing the title.
 
 ## Production Cutover Checklist
 

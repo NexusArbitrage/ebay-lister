@@ -364,3 +364,57 @@ def test_apply_result_canonicalises_a_selection_only_aspect(client, inbox: Path)
         ai_service.apply_result(db, product, result)
 
         assert product.item_specifics == {"brand": "Nike", "Size": "L"}
+
+        assert product.item_specifics == {"brand": "Nike", "Size": "L"}
+
+
+# --------------------------------------------------------------------------- #
+# P4 guardrails on every generation path
+# --------------------------------------------------------------------------- #
+def test_cached_generation_is_re_enforced_before_it_is_reapplied(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    first = generate(seeded.product_id)
+
+    # Simulate a cached payload written before the current guardrails existed (or edited by an
+    # older release). The input hash still matches, so the cache path is used.
+    with session() as db:
+        row = db.get(AiGeneration, first.generation.id)
+        assert row is not None and row.result is not None
+        row.result = {
+            **row.result,
+            "title": "Replica Vintage Band Tee",
+            "description": "Replica tee.\n\nCondition: Excellent\n\nClean throughout.",
+        }
+        db.commit()
+
+    second = generate(seeded.product_id)
+
+    assert second.cached is True
+    assert second.provider_calls == 0
+    assert "Replica" not in (second.product.title or "")
+    assert "Condition" not in (second.product.description or "")
+    assert "Replica" not in (second.product.description or "")
+
+
+def test_generation_strips_condition_and_packaging_claims(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    provider = FakeVisionProvider(
+        payload={
+            "title": "Vintage Band Graphic Tee",
+            "description": (
+                "This is brand new with tags. Comes with the original box. "
+                "Good condition, light stain on the cuff."
+            ),
+            "brand": "Screen Stars",
+            "item_specifics": [{"name": "Type", "value": "T-Shirt"}],
+            "suggested_condition_code": "USED_GOOD",
+            "confidence": 0.7,
+        }
+    )
+
+    outcome = generate(seeded.product_id, provider=provider)
+
+    assert outcome.succeeded is True
+    assert "brand new" not in (outcome.product.description or "").lower()
+    assert "box" not in (outcome.product.description or "").lower()
+    assert "light stain on the cuff" in (outcome.product.description or "")

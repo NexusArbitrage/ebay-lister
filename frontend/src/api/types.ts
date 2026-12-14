@@ -373,6 +373,9 @@ export interface Product {
   condition_code: string | null;
   condition_description: string | null;
   price_cents: number | null;
+  /** COGS and the owner's postage estimate (local only; `null` is "not known yet"). */
+  cost_cents: number | null;
+  postage_cost_cents: number | null;
   currency: string;
   quantity: number;
 
@@ -437,6 +440,10 @@ export interface ProductUpdatePayload {
   condition_code?: string | null;
   condition_description?: string | null;
   price_cents?: number | null;
+  /** What the item cost to acquire; `null` clears it back to "unknown". */
+  cost_cents?: number | null;
+  /** The owner's outbound postage estimate; `null` inherits the parcel class's default. */
+  postage_cost_cents?: number | null;
   currency?: string;
   quantity?: number;
   storage_bin?: string | null;
@@ -807,6 +814,138 @@ export interface EbayPostagePresetListResponse {
   items: EbayPostagePreset[];
 }
 
+/* ------------------------------------------------------------------------- *
+ * Pricing & margin (P5) — `GET/PUT /pricing/defaults`, `POST /pricing/quote`
+ *
+ * Every amount is **pence**, like `price_cents`. `null` profit means "unknown" (no COGS yet),
+ * never £0.00: the calculator refuses to guess, and so does every panel that renders it.
+ * ------------------------------------------------------------------------- */
+
+/** One parcel class's cost and buyer-paid postage, as the Settings card edits them. */
+export interface MarginPostageAssumption {
+  preset: string;
+  label: string;
+  cost_cents: number;
+  charged_cents: number;
+  /** The class an item that names none ships under (exactly one row). */
+  is_default: boolean;
+}
+
+/** `GET /pricing/defaults` — the UK fee assumptions the calculator uses. */
+export interface MarginDefaults {
+  currency: string;
+  final_value_fee_percent: number;
+  fixed_fee_cents: number;
+  ad_rate_percent: number;
+  default_preset: string;
+  postage: MarginPostageAssumption[];
+  description: string;
+}
+
+/** `PUT /pricing/defaults` — omitting `postage` keeps the stored per-class amounts. */
+export interface MarginDefaultsUpdate {
+  currency?: string;
+  final_value_fee_percent: number;
+  fixed_fee_cents: number;
+  ad_rate_percent: number;
+  postage?: { preset: string; cost_cents: number; charged_cents: number }[];
+}
+
+/** `POST /pricing/quote` — the live preview beside a price field (0 eBay calls). */
+export interface MarginQuoteRequest {
+  price_cents?: number | null;
+  cost_cents?: number | null;
+  postage_cost_cents?: number | null;
+  postage_preset?: string | null;
+}
+
+/** One item's margin, line by line (mirrors `app/services/pricing.py`). */
+export interface MarginBreakdown {
+  currency: string;
+  price_cents: number | null;
+  buyer_postage_cents: number;
+  gross_cents: number | null;
+  final_value_fee_percent: number;
+  final_value_fee_cents: number | null;
+  fixed_fee_cents: number;
+  ad_rate_percent: number;
+  ad_fee_cents: number | null;
+  total_fees_cents: number | null;
+  cost_cents: number | null;
+  cost_known: boolean;
+  postage_cost_cents: number;
+  /** `product` when the owner typed a postage cost, `preset` when the class supplied it. */
+  postage_cost_source: "product" | "preset";
+  postage_preset: string;
+  net_profit_cents: number | null;
+  margin_percent: number | null;
+  roi_percent: number | null;
+  break_even_price_cents: number | null;
+}
+
+/** Catalogue totals — they cover only the items that have both a price and a cost. */
+export interface MarginSummary {
+  /** The currency every total is in (the assumptions' currency). */
+  currency: string;
+  items: number;
+  cost_known: number;
+  cost_missing: number;
+  net_profit_items: number;
+  gross_cents: number;
+  fees_cents: number;
+  postage_cents: number;
+  cogs_cents: number;
+  net_profit_cents: number | null;
+  margin_percent: number | null;
+}
+
+/* ------------------------------------------------------------------------- *
+ * eBay UK comps (P5) — a free sold-search link, plus opt-in asking prices
+ * ------------------------------------------------------------------------- */
+
+/** `GET /ebay/comps/link` — eBay UK's sold/completed search for one product (0 calls). */
+export interface EbayCompsLink {
+  product_id: number;
+  /** The phrase actually searched: the owner's override when given, else the generated one. */
+  query: string;
+  /** The generated phrase (brand + opening title words, no product code) — what Reset restores. */
+  default_query: string;
+  /** `null` when there is nothing to search for yet (no title, no override). */
+  url: string | null;
+  category_id: string | null;
+  note: string;
+}
+
+/** One active listing from a Browse snapshot — an *asking* price, never a sale. */
+export interface EbayComp {
+  title: string;
+  price_cents: number | null;
+  currency: string;
+  condition: string | null;
+  url: string | null;
+  image_url: string | null;
+  location: string | null;
+}
+
+/** `POST /ebay/comps` — one Browse call, or `available: false` with eBay's reason. */
+export interface EbayCompsSnapshot {
+  product_id: number;
+  query: string;
+  marketplace_id: string;
+  kind: "active";
+  /** Always says these are asking prices, not sold prices. */
+  notice: string;
+  items: EbayComp[];
+  total: number;
+  median_price_cents: number | null;
+  low_price_cents: number | null;
+  high_price_cents: number | null;
+  ebay_calls: number;
+  available: boolean;
+  error: string | null;
+  link: EbayCompsLink;
+}
+
 export interface PolicySyncResponse {
   marketplace_id: string;
   counts: Record<string, number>;
@@ -922,6 +1061,11 @@ export interface InventoryCounts {
   ended: number;
   sold: number;
   not_listed: number;
+  /**
+   * Profit totals. They sum only items with both a price and a COGS and say how many that was
+   * (`net_profit_items`) and how many still need one (`cost_missing`) — never a fake £0.00.
+   */
+  margin: MarginSummary;
 }
 
 /** One row of `GET /api/v1/inventory`. */
@@ -946,6 +1090,11 @@ export interface InventoryItem {
   currency: string;
   quantity: number;
   quantity_sold: number;
+  /** What the item cost to acquire (local only). `null` means the margin is unknown. */
+  cost_cents: number | null;
+  /** The owner's outbound postage estimate; `null` uses the parcel class's default. */
+  postage_cost_cents: number | null;
+  margin: MarginBreakdown;
 
   storage_bin: string | null;
   /** Parcel class from `ebay.postage_presets` (P3); `null` inherits the account default. */
@@ -992,6 +1141,9 @@ export interface InventoryUpdatePayload {
   price_cents?: number | null;
   quantity?: number | null;
   storage_bin?: string | null;
+  /** Local money (0 eBay calls): COGS and the outbound postage estimate. `null` clears. */
+  cost_cents?: number | null;
+  postage_cost_cents?: number | null;
   /** Postage rides on the offer, so changing either of these is the 2-call copy path. */
   postage_preset?: string | null;
   fulfillment_policy_id?: string | null;

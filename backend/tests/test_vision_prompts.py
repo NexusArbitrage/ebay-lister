@@ -86,7 +86,7 @@ def test_rule_instructions_track_the_toggles() -> None:
     assert "at most 80 characters" in default
     assert "- SEO:" in default
     assert "never mention the box" in default
-    assert "never use rep, replica" in default
+    assert "never use rep, reps, replica, replicas" in default
     assert "bare number" in default
 
     stripped = render_rule_instructions(
@@ -106,7 +106,8 @@ def test_rule_instructions_track_the_toggles() -> None:
     assert "never mention the box" not in stripped
     assert "Condition wording" not in stripped
     assert "Condition section" not in stripped
-    assert "Banned words" not in stripped
+    # The hard floor survives even when the stored list is empty.
+    assert "never use rep, reps, replica, replicas" in stripped
     assert "bare number" not in stripped
 
 
@@ -344,3 +345,116 @@ def test_enforcement_is_idempotent() -> None:
     assert once == twice
     assert len(once.title) <= 45
     assert once.description.endswith("\n\n774920")
+
+
+# --------------------------------------------------------------------------- #
+# P4 copy guardrails
+# --------------------------------------------------------------------------- #
+def test_hard_banned_words_are_whole_word_and_cannot_be_configured_away() -> None:
+    draft = result(
+        title="Replica Screen Stars Tee 774920",
+        description="Reps are not sold here. Repair and replacement parts are fine.",
+        brand="Replicas",
+    )
+
+    cleaned = enforce_listing_rules(
+        draft,
+        {**DEFAULT_SEO_RULES, "banned_words": []},
+        "774920",
+    )
+
+    assert cleaned.title == "Screen Stars Tee"
+    assert cleaned.description.startswith("are not sold here.")
+    assert "Repair and replacement parts are fine." in cleaned.description
+    assert cleaned.brand is None
+
+
+def test_a_condition_section_is_removed_unless_the_notes_report_a_flaw() -> None:
+    draft = result(
+        description=(
+            "Black cotton tee with a printed graphic.\n\n"
+            "Condition: Excellent\n\n"
+            "No issues at all, ready to wear."
+        )
+    )
+
+    without_flaw = enforce_listing_rules(draft, DEFAULT_SEO_RULES, notes=None)
+    with_flaw = enforce_listing_rules(
+        draft, DEFAULT_SEO_RULES, notes="small stain on the left cuff"
+    )
+
+    assert "Condition" not in without_flaw.description
+    assert "No issues at all" not in without_flaw.description
+    assert "Black cotton tee" in without_flaw.description
+    assert "Condition: Excellent" in with_flaw.description
+
+
+def test_notes_negations_do_not_create_a_flaw_section_excuse() -> None:
+    draft = result(description="Black tee.\n\nCondition: Excellent\n\nClean throughout.")
+
+    for notes in ("no flaws", "no scratches or wear", "flawless", "no repairs needed"):
+        cleaned = enforce_listing_rules(draft, DEFAULT_SEO_RULES, notes=notes)
+        assert "Condition" not in cleaned.description, notes
+
+
+def test_condition_claims_and_packaging_promises_are_stripped_but_flaws_survive() -> None:
+    draft = result(
+        description=(
+            "This is brand new with tags. Comes with the original box. "
+            "Good condition, light stain on the cuff."
+        )
+    )
+
+    cleaned = enforce_listing_rules(draft, DEFAULT_SEO_RULES, notes=None)
+
+    assert "brand new" not in cleaned.description.lower()
+    assert "box" not in cleaned.description.lower()
+    assert "good condition" not in cleaned.description.lower()
+    assert "light stain on the cuff" in cleaned.description
+
+
+def test_a_draft_that_is_entirely_guardrail_copy_does_not_fall_back_to_the_original() -> None:
+    draft = result(title="Replica", description="BNIB. Brand new with tags, in the box.")
+
+    cleaned = enforce_listing_rules(draft, DEFAULT_SEO_RULES, notes=None)
+
+    assert cleaned.title == "Item"
+    assert cleaned.description == "See photos for details."
+    assert "replica" not in cleaned.title.lower()
+    assert "bnib" not in cleaned.description.lower()
+    assert "box" not in cleaned.description.lower()
+
+
+def test_bnib_bnwt_unboxed_and_no_box_are_covered() -> None:
+    draft = result(description="BNIB. BNWT. Unboxed, no box. Black cotton tee.")
+
+    cleaned = enforce_listing_rules(draft, DEFAULT_SEO_RULES, notes=None)
+
+    assert cleaned.description == "Black cotton tee."
+
+
+def test_used_for_storage_is_not_a_condition_claim() -> None:
+    draft = result(description="Used for storage only. Black cotton tee.")
+
+    cleaned = enforce_listing_rules(draft, DEFAULT_SEO_RULES, notes=None)
+
+    assert cleaned.description.startswith("Used for storage only.")
+
+
+def test_the_bare_product_code_footer_tracks_code_changes() -> None:
+    draft = result(
+        title="Screen Stars Tee 222",
+        description="Black cotton tee.\n\nProduct code: 111\n\n111",
+    )
+
+    cleaned = enforce_listing_rules(
+        draft,
+        DEFAULT_SEO_RULES,
+        "222",
+        previous_code="111",
+    )
+
+    assert cleaned.title == "Screen Stars Tee"
+    assert "111" not in cleaned.description
+    assert cleaned.description.endswith("\n\n222")
+    assert cleaned.description.count("222") == 1

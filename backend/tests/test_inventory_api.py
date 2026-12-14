@@ -120,14 +120,24 @@ def test_list_returns_the_row_states_and_kpis(client, inbox, ebay) -> None:
     assert item["ebay_listing_id"] == f"LISTING-OFFER-{published[0].sku_code}"
     assert item["quantity"] == 1
     assert item["price_cents"] == 2_450
-    assert body["counts"] == {
-        "total": 1,
-        "live": 1,
-        "out_of_stock": 0,
-        "ended": 0,
-        "sold": 0,
-        "not_listed": 0,
-    }
+    assert body["counts"]["total"] == 1
+    assert body["counts"]["live"] == 1
+    assert body["counts"]["out_of_stock"] == 0
+    assert body["counts"]["ended"] == 0
+    assert body["counts"]["sold"] == 0
+    assert body["counts"]["not_listed"] == 0
+    # No COGS typed yet: the margin is *unknown*, so the totals say so instead of £0.00.
+    margin = body["counts"]["margin"]
+    assert margin["items"] == 1
+    assert margin["cost_known"] == 0
+    assert margin["cost_missing"] == 1
+    assert margin["net_profit_items"] == 0
+    assert margin["net_profit_cents"] is None
+    assert margin["margin_percent"] is None
+    # The row still prices its fees — only the profit is missing.
+    assert item["cost_cents"] is None
+    assert item["margin"]["total_fees_cents"] is not None
+    assert item["margin"]["net_profit_cents"] is None
     # Reads are entirely local: not one extra eBay request.
     assert len(fake.requests) == before
 
@@ -247,6 +257,8 @@ def test_patch_content_rewrites_the_inventory_item_and_the_offer(client, inbox, 
     product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
     new_title = "Vintage 1994 Band Tee — single stitch"
     new_description = "Soft faded black tee. Measures 21in pit to pit.\n\nShips next day."
+    # The bare code is derived data: the edit stores it as the final line automatically.
+    synced_description = f"{new_description}\n\n774920"
 
     response = client.patch(
         f"{INVENTORY}/{product_id}",
@@ -276,7 +288,7 @@ def test_patch_content_rewrites_the_inventory_item_and_the_offer(client, inbox, 
     item_body = fake.written_inventory_items[0]
     assert item_body["sku"] == sku
     assert item_body["product"]["title"] == new_title
-    assert item_body["product"]["description"] == new_description
+    assert item_body["product"]["description"] == synced_description
     assert item_body["product"]["aspects"]["Size"] == ["L"]
     assert item_body["product"]["aspects"]["MPN"] == ["774920"]
     assert item_body["condition"] == "USED_VERY_GOOD"
@@ -285,7 +297,7 @@ def test_patch_content_rewrites_the_inventory_item_and_the_offer(client, inbox, 
     assert len(fake.updated_offers) == 1
     offer_body = fake.updated_offers[0]
     assert offer_body["offerId"] == f"OFFER-{sku}"
-    assert offer_body["listingDescription"] == new_description
+    assert offer_body["listingDescription"] == synced_description
     assert offer_body["categoryId"] == "15687"
     assert offer_body["pricingSummary"]["price"] == {"value": "24.50", "currency": "USD"}
     # Copy alone never needs the bulk price/quantity call.
@@ -399,6 +411,91 @@ def test_patch_on_a_product_that_is_not_on_ebay_stays_local(client, inbox, ebay)
 
 
 # --------------------------------------------------------------------------- #
+# COGS / margin (P5): local money eBay never sees, so the patch costs nothing
+# --------------------------------------------------------------------------- #
+def test_patch_a_cost_saves_locally_and_spends_no_ebay_call(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    published = _published(client, inbox, 1)
+    before = len(fake.requests)
+
+    response = client.patch(
+        f"{INVENTORY}/{published[0].product_id}",
+        json={"cost_cents": 400, "postage_cost_cents": 700},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ebay_calls"] == 0
+    assert body["price_quantity_updated"] is False
+    assert body["details_updated"] is False
+    # A live listing, and yet nothing was sent: a COGS is not an eBay field.
+    assert body["warnings"] == []
+    item = body["item"]
+    assert item["cost_cents"] == 400
+    assert item["postage_cost_cents"] == 700
+    margin = item["margin"]
+    assert margin["cost_known"] is True
+    assert margin["postage_cost_source"] == "product"
+    assert margin["postage_cost_cents"] == 700
+    # £24.50 + £2.95 postage charged − £3.81 fees − £7.00 postage − £4.00 COGS.
+    assert margin["gross_cents"] == 2_745
+    assert margin["total_fees_cents"] == 381
+    assert margin["net_profit_cents"] == 1_264
+    assert margin["margin_percent"] == 46.05
+    assert len(fake.requests) == before
+
+
+def test_patch_a_cost_on_a_draft_does_not_warn_about_ebay(client, inbox, ebay) -> None:
+    """The "saved locally only" warning must not cry wolf for fields eBay never wanted."""
+    fake, _ = ebay
+    draft = make_product(client, inbox, title="Draft with a cost")
+    before = len(fake.requests)
+
+    response = client.patch(f"{INVENTORY}/{draft.product_id}", json={"cost_cents": 500})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ebay_calls"] == 0
+    assert body["warnings"] == []
+    assert body["item"]["margin"]["cost_known"] is True
+    assert body["item"]["margin"]["net_profit_cents"] is not None
+    assert len(fake.requests) == before
+
+
+def test_clearing_a_cost_returns_the_margin_to_unknown(client, inbox, ebay) -> None:
+    published = _published(client, inbox, 1)
+    url = f"{INVENTORY}/{published[0].product_id}"
+    assert client.patch(url, json={"cost_cents": 400}).status_code == 200
+
+    response = client.patch(url, json={"cost_cents": None})
+
+    assert response.status_code == 200, response.text
+    item = response.json()["item"]
+    assert item["cost_cents"] is None
+    assert item["margin"]["cost_known"] is False
+    assert item["margin"]["net_profit_cents"] is None
+    assert item["margin"]["margin_percent"] is None
+
+
+def test_the_kpis_total_only_the_items_that_have_a_cost(client, inbox, ebay) -> None:
+    published = _published(client, inbox, 1)
+    make_product(client, inbox, title="No cost typed yet")
+    client.patch(f"{INVENTORY}/{published[0].product_id}", json={"cost_cents": 400})
+
+    body = client.get(INVENTORY).json()
+    margin = body["counts"]["margin"]
+
+    assert body["counts"]["total"] == 2
+    assert margin["items"] == 2
+    assert margin["cost_known"] == 1
+    assert margin["cost_missing"] == 1
+    assert margin["net_profit_items"] == 1
+    # £27.45 gross − £3.81 fees − £2.95 postage (small parcel) − £4.00 COGS.
+    assert margin["net_profit_cents"] == 1_669
+    assert margin["cogs_cents"] == 400
+
+
+# --------------------------------------------------------------------------- #
 # Category-required item specifics (the cached aspect rules)
 # --------------------------------------------------------------------------- #
 def _cache_brand_aspect(db: Session) -> None:
@@ -470,12 +567,44 @@ def test_patch_rejects_an_empty_body(client, inbox, ebay) -> None:
     assert response.json()["error"]["code"] == "INVENTORY_NO_CHANGES"
 
 
+def test_patch_content_guardrails_refuse_copy_without_touching_the_row(
+    client, inbox, ebay
+) -> None:
+    fake, _ = ebay
+    draft = make_product(client, inbox, title="Guardrail tee")
+    before_calls = len(fake.requests)
+    before = _item(client, draft.product_id)
+
+    for payload, term in (
+        ({"description": "Replica band tee."}, "Replica"),
+        ({"description": "Good condition throughout."}, "Good condition"),
+        ({"description": "Comes with the original box."}, "box"),
+        (
+            {"description": "Clean tee.\n\nCondition: Excellent\n\nReady to wear."},
+            "Condition",
+        ),
+    ):
+        response = client.patch(f"{INVENTORY}/{draft.product_id}", json=payload)
+
+        assert response.status_code == 422, response.text
+        error = response.json()["error"]
+        assert error["code"] == "LISTING_COPY_INVALID"
+        assert term in error["details"]["fields"]["description"]
+
+    # A refused edit is never applied and never reaches eBay.
+    assert len(fake.requests) == before_calls
+    assert _item(client, draft.product_id)["description"] == before["description"]
+
+
+
 @pytest.mark.parametrize(
     "payload",
     [
         {"title": "x" * 81},
         {"price_cents": 0},
         {"quantity": -1},
+        {"cost_cents": -1},
+        {"postage_cost_cents": -1},
         {"not_a_field": 1},
     ],
 )

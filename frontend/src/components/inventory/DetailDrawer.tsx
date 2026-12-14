@@ -35,6 +35,8 @@ import {
 import { useCategoryAspects } from "../review/useCategoryAspects";
 import { useConditionOptions } from "../review/useConditionOptions";
 import { usePostagePresets } from "../review/usePostagePresets";
+import { CompsPanel } from "../pricing/CompsPanel";
+import { MarginPanel } from "../pricing/MarginPanel";
 import { STATE_LABELS, STATE_TONES } from "./stateStyles";
 
 interface FormState {
@@ -48,6 +50,10 @@ interface FormState {
   specifics: Record<string, string>;
   priceCents: number | null;
   quantity: number;
+  /** What the item cost to acquire (local only); null is "not known yet". */
+  costCents: number | null;
+  /** The owner's outbound postage estimate; null inherits the parcel class's rate. */
+  postageCostCents: number | null;
   /** Parcel class from `ebay.postage_presets`; "" inherits the account's default postage. */
   postagePreset: string;
   /** A raw policy id pinned to this item; "" means the parcel class decides. */
@@ -65,6 +71,8 @@ const EMPTY_FORM: FormState = {
   specifics: {},
   priceCents: null,
   quantity: 1,
+  costCents: null,
+  postageCostCents: null,
   postagePreset: "",
   fulfillmentPolicyId: "",
 };
@@ -111,6 +119,8 @@ function toForm(item: InventoryDetail): FormState {
     specifics: toStringRecord(item.item_specifics),
     priceCents: item.price_cents,
     quantity: item.quantity,
+    costCents: item.cost_cents,
+    postageCostCents: item.postage_cost_cents,
     postagePreset: item.postage_preset ?? "",
     fulfillmentPolicyId: item.fulfillment_policy_id ?? "",
   };
@@ -150,6 +160,11 @@ function buildPatch(form: FormState, item: InventoryDetail): InventoryUpdatePayl
 
   if (form.priceCents !== item.price_cents) patch.price_cents = form.priceCents;
   if (form.quantity !== item.quantity) patch.quantity = form.quantity;
+  // COGS is local money: changing it alone costs 0 eBay calls (the backend's LOCAL_FIELDS).
+  if (form.costCents !== item.cost_cents) patch.cost_cents = form.costCents;
+  if (form.postageCostCents !== item.postage_cost_cents) {
+    patch.postage_cost_cents = form.postageCostCents;
+  }
 
   // Postage rides on the offer, so either field being sent triggers the inventory+offer copy.
   const postagePreset = emptyToNull(form.postagePreset);
@@ -509,6 +524,35 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
                   </Field>
                 </div>
 
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="Purchase cost" hint="Local only — never sent to eBay.">
+                    <MoneyInput
+                      value={form.costCents}
+                      currency={detail.currency}
+                      onChange={(cents) => update("costCents", cents)}
+                    />
+                  </Field>
+                  <Field
+                    label="Postage cost"
+                    hint="Blank uses the parcel class's rate from Settings."
+                  >
+                    <MoneyInput
+                      value={form.postageCostCents}
+                      currency={detail.currency}
+                      onChange={(cents) => update("postageCostCents", cents)}
+                    />
+                  </Field>
+                </div>
+
+                <MarginPanel
+                  priceCents={form.priceCents}
+                  costCents={form.costCents}
+                  postageCostCents={form.postageCostCents}
+                  postagePreset={form.postagePreset}
+                  currency={detail.currency}
+                  compact
+                />
+
                 <div>
                   <span className="text-xs font-medium text-slate-600">Postage</span>
                   <select
@@ -569,6 +613,8 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
                     />
                   </div>
                 </div>
+
+                <CompsPanel productId={detail.product_id} compact />
               </div>
             </>
           ) : null}

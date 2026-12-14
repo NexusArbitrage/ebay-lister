@@ -3,16 +3,18 @@
 Three responsibilities, and nothing else:
 
 * **Reading** — :func:`list_inventory` returns every product with the state its eBay offer
-  implies, plus the KPI counts. One scan of ``products`` + ``product_listings`` feeds the table,
-  the KPIs and the detail drawer, so the state rule lives in exactly one function
-  (:func:`inventory_state`) instead of being re-derived in SQL, in the drawer and in the tests.
-* **Editing** — :func:`update_listing_details` splits a patch into *price/quantity* and
-  *content* and spends the smallest number of eBay calls that is still correct:
+  implies, its margin under the stored UK assumptions, plus the KPI counts. One scan of
+  ``products`` + ``product_listings`` feeds the table, the KPIs and the detail drawer, so the
+  state rule lives in exactly one function (:func:`inventory_state`) instead of being re-derived
+  in SQL, in the drawer and in the tests.
+* **Editing** — :func:`update_listing_details` splits a patch into *price/quantity*, *content*
+  and *local* fields and spends the smallest number of eBay calls that is still correct:
 
   - price and/or quantity only → **one** ``bulkUpdatePriceQuantity``;
   - title/description/condition/category/brand/mpn/item specifics → ``createOrReplaceInventoryItem``
     + ``updateOffer`` (the offer body carries ``listingDescription`` because eBay replaces it
     wholesale);
+  - a COGS or postage estimate (local money eBay never sees) → **no** call at all;
   - a product that is not live on eBay → no eBay call at all.
 
   eBay is written **first** and the local rows second: a rejected edit must not leave the
@@ -27,7 +29,7 @@ cap.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
@@ -42,7 +44,14 @@ from app.db.enums import OfferStatus, ProductStatus
 from app.models.ebay import ProductListing
 from app.models.product import Product
 from app.schemas.inventory import InventoryCounts, InventoryUpdate
-from app.services import approval_service, listing_service
+from app.schemas.pricing import MarginSummaryRead
+from app.services import (
+    approval_service,
+    listing_rules,
+    listing_service,
+    pricing,
+    settings_service,
+)
 from app.services.ebay import inventory, mapper, offers, taxonomy
 from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import EbayError
@@ -95,8 +104,9 @@ CONTENT_FIELDS: Final = (
 #: Fields that only need ``bulkUpdatePriceQuantity``.
 PRICING_FIELDS: Final = ("price_cents", "quantity")
 
-#: Local-only fields: stored, never sent to eBay (the bin is a shelf label, not listing data).
-LOCAL_FIELDS: Final = ("storage_bin",)
+#: Local-only fields: stored, never sent to eBay (a shelf label and the two money fields are
+#: the owner's records, not listing data). A COGS-only patch therefore costs **0** eBay calls.
+LOCAL_FIELDS: Final = ("storage_bin", "cost_cents", "postage_cost_cents")
 
 #: Accepted ``sort`` values for ``GET /api/v1/inventory``.
 SORT_KEYS: Final = ("updated", "newest", "oldest", "title", "price", "quantity", "sku")
@@ -179,6 +189,40 @@ def inventory_state(product: Product, listing: ProductListing | None) -> Invento
     return STATE_NOT_LISTED
 
 
+def margin_breakdowns(
+    db: Session, rows: Sequence[InventoryRow]
+) -> list[pricing.MarginBreakdown]:
+    """Each row's margin under the stored assumptions (pure arithmetic, 0 eBay calls).
+
+    One settings read covers the whole page: the fee rules and the account default parcel class
+    are resolved once, then every row is priced with
+    :func:`app.services.pricing.compute_margin`. A row whose owner has not typed a cost comes
+    back with ``net_profit_cents is None`` — never with the price treated as pure profit.
+    """
+    defaults = pricing.margin_defaults(db)
+    default_preset = pricing.default_preset_name(db)
+    return [
+        pricing.compute_margin(
+            row.product.price_cents,
+            cost_cents=row.product.cost_cents,
+            postage_cost_cents=row.product.postage_cost_cents,
+            postage_preset=row.product.postage_preset or default_preset,
+            defaults=defaults,
+        )
+        for row in rows
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class InventoryPageRows:
+    """One page of the table: its rows, their margins (aligned), the total and the KPI counts."""
+
+    rows: list[InventoryRow]
+    margins: list[pricing.MarginBreakdown]
+    total: int
+    counts: InventoryCounts
+
+
 def list_inventory(
     db: Session,
     *,
@@ -188,20 +232,31 @@ def list_inventory(
     page: int = 1,
     page_size: int = DEFAULT_PAGE_SIZE,
     marketplace_id: str | None = None,
-) -> tuple[list[InventoryRow], int, InventoryCounts]:
-    """The inventory table: matching rows, the unpaginated total, and the KPI counts."""
+) -> InventoryPageRows:
+    """The inventory table: matching rows, their margins, the unpaginated total and the KPIs."""
     page, page_size = _normalise_pagination(page, page_size)
     rows = _scan(db, _marketplace(marketplace_id))
-    counts = _counts(rows)
+    margins = margin_breakdowns(db, rows)
+    counts = _counts(rows, margin=pricing.summarise_margins(margins))
     matching = [row for row in rows if _matches(row, q=q, state=state)]
     ordered = _sorted(matching, sort)
     start = (page - 1) * page_size
-    return ordered[start : start + page_size], len(ordered), counts
+    window = ordered[start : start + page_size]
+
+    # Keep each margin with its row through filtering and sorting, without pricing twice.
+    by_product = {row.product.id: margin for row, margin in zip(rows, margins, strict=True)}
+    return InventoryPageRows(
+        rows=window,
+        margins=[by_product[row.product.id] for row in window],
+        total=len(ordered),
+        counts=counts,
+    )
 
 
 def inventory_counts(db: Session, *, marketplace_id: str | None = None) -> InventoryCounts:
     """Just the KPI numbers (one scan, no filtering)."""
-    return _counts(_scan(db, _marketplace(marketplace_id)))
+    rows = _scan(db, _marketplace(marketplace_id))
+    return _counts(rows, margin=pricing.summarise_margins(margin_breakdowns(db, rows)))
 
 
 def get_inventory_row(
@@ -264,7 +319,7 @@ def _best_listing(rows: list[ProductListing], marketplace_id: str) -> ProductLis
     return rows[0] if rows else None
 
 
-def _counts(rows: list[InventoryRow]) -> InventoryCounts:
+def _counts(rows: list[InventoryRow], *, margin: pricing.MarginSummary) -> InventoryCounts:
     tally = {state: 0 for state in INVENTORY_STATES}
     for row in rows:
         tally[row.state] += 1
@@ -275,6 +330,7 @@ def _counts(rows: list[InventoryRow]) -> InventoryCounts:
         ended=tally[STATE_ENDED],
         sold=tally[STATE_SOLD],
         not_listed=tally[STATE_NOT_LISTED],
+        margin=MarginSummaryRead.model_validate(margin),
     )
 
 
@@ -387,6 +443,43 @@ def update_listing_details(
     # the same field-mapped 422 here as it would at publish time on a not-live product.
     if "postage_preset" in content:
         mapper.validate_postage_preset(db, content["postage_preset"])
+
+    # Copy guardrails run before anything is applied. A live edit is never silently rewritten:
+    # the operator gets the offending term back, field-mapped, and can fix the input. The bare
+    # product-code footer is derived data, so it is the one thing kept in sync automatically.
+    rules = settings_service.seo_rules(db)
+    if content:
+        previous_code = row.product.product_code
+        effective_description = content.get("description", row.product.description)
+        new_code = content.get("product_code", previous_code)
+        body = "" if effective_description is None else str(effective_description)
+        if body.strip() and (
+            "description" in content or "product_code" in content
+        ):
+            synced = listing_rules.sync_product_code(
+                body,
+                previous_code,
+                new_code,
+                enabled=bool(rules["append_bare_product_code"]),
+            )
+            content["description"] = synced
+            changes["description"] = synced
+
+        copy_errors = listing_rules.listing_copy_errors(
+            title=str(content.get("title", row.product.title) or ""),
+            description=str(content.get("description", row.product.description) or ""),
+            brand=content.get("brand", row.product.brand),
+            item_specifics=content.get("item_specifics", row.product.item_specifics),
+            seo_rules=rules,
+            notes=row.product.notes,
+        )
+        if copy_errors:
+            raise ValidationAppError(
+                "Fix the highlighted listing copy before saving.",
+                code=listing_rules.LISTING_COPY_INVALID_CODE,
+                details={"product_id": product_id, "fields": copy_errors},
+            )
+
     # The category's aspect rules are checked *before* the edit lands on the ORM object: a
     # rejected value must not survive in the session for the route to commit. The check is local
     # (the aspects are cached) and only applies to the copy fields that feed the payload.
@@ -409,7 +502,9 @@ def update_listing_details(
     # session is only committed by the route once eBay has accepted it.
     _apply_changes(row.product, changes)
 
-    if live:
+    # A COGS/bin edit has nothing eBay-bound in it, so a live listing costs **0** calls — the
+    # same path a draft takes, minus the "saved locally only" warning (nothing was withheld).
+    if live and (content or pricing):
         try:
             if content:
                 _push_content(db, client, row.product, row.offer_id, resolved)
@@ -419,7 +514,9 @@ def update_listing_details(
             # eBay refused: drop the in-memory edit so the session cannot persist it.
             db.rollback()
             raise
-    else:
+    elif not live and (content or pricing):
+        # Only an eBay-bound edit can be "saved locally only": a COGS or a storage bin was
+        # never going to reach eBay, so warning about it would be noise on every save.
         warnings.append(
             "This product has no live eBay listing, so the change was saved locally only."
         )
@@ -623,6 +720,7 @@ __all__ = [
     "InventoryCounts",
     "InventoryEditOutcome",
     "InventoryEndOutcome",
+    "InventoryPageRows",
     "InventoryRow",
     "InventoryState",
     "LOCAL_FIELDS",
@@ -640,6 +738,7 @@ __all__ = [
     "inventory_counts",
     "inventory_state",
     "list_inventory",
+    "margin_breakdowns",
     "update_listing_details",
 ]
 

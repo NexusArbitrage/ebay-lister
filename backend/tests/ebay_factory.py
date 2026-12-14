@@ -65,6 +65,9 @@ BULK_PRICE_QUANTITY_PATH = "/sell/inventory/v1/bulk_update_price_quantity"
 WITHDRAW_SUFFIX = "/withdraw"
 ORDERS_PATH = "/sell/fulfillment/v1/order"
 
+#: Browse's item-summary search — the one call an on-demand comps snapshot spends (P5).
+BROWSE_SEARCH_PATH = "/buy/browse/v1/item_summary/search"
+
 
 FULFILLMENT_POLICIES: dict[str, Any] = {
     "fulfillmentPolicies": [
@@ -259,6 +262,12 @@ class FakeEbay:
     #: When set, ``withdraw`` answers with this status.
     withdraw_failure_status: int | None = None
 
+    # --- Comps (Browse item summary search, P5) ------------------------- #
+    #: ``itemSummaries[]`` rows the Browse search returns.
+    comp_items: list[dict[str, Any]] = field(default_factory=list)
+    #: When set, the Browse search answers with this status (403 = no Browse approval).
+    comps_failure_status: int | None = None
+
     requests: list[httpx.Request] = field(default_factory=list)
 
 
@@ -339,6 +348,8 @@ class FakeEbay:
                 )
 
         body = json.loads(request.content or b"{}")
+        if path.endswith(BROWSE_SEARCH_PATH):
+            return self._browse()
         if path.endswith(ORDERS_PATH):
             return self._orders(request)
         if path.endswith(BULK_PRICE_QUANTITY_PATH):
@@ -519,6 +530,18 @@ class FakeEbay:
         self.withdrawn_offers.append(offer_id)
         return httpx.Response(200, json={"listingId": f"LISTING-{offer_id}"})
 
+    def _browse(self) -> httpx.Response:
+        """``GET /buy/browse/v1/item_summary/search`` — live asking prices only (P5)."""
+        if self.comps_failure_status is not None:
+            return httpx.Response(
+                self.comps_failure_status,
+                json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
+            )
+        return httpx.Response(
+            200,
+            json={"itemSummaries": self.comp_items, "total": len(self.comp_items)},
+        )
+
     def _orders(self, request: httpx.Request) -> httpx.Response:
         """``GET /sell/fulfillment/v1/order`` — the sales window (403 when scope is missing)."""
         if self.orders_failure_status is not None:
@@ -571,6 +594,27 @@ class FakeEbay:
         return httpx.Response(200, json={"responses": responses})
 
 
+def comp_row(
+    title: str,
+    price: str,
+    *,
+    condition: str = "Used",
+    currency: str = "GBP",
+    url: str = "https://www.ebay.co.uk/itm/1",
+    country: str = "GB",
+) -> dict[str, Any]:
+    """One Browse ``itemSummaries[]`` row, shaped like eBay's own answer (P5 comps)."""
+    return {
+        "itemId": "v1|1|0",
+        "title": title,
+        "price": {"value": price, "currency": currency},
+        "condition": condition,
+        "itemWebUrl": url,
+        "image": {"imageUrl": "https://i.ebayimg.com/images/g/1/s-l225.jpg"},
+        "itemLocation": {"country": country},
+    }
+
+
 def make_client(fake: FakeEbay, settings: Settings) -> EbayClient:
     """An ``EbayClient`` wired to the fake transport (still the real client code)."""
     http_client = httpx.Client(transport=httpx.MockTransport(fake.handler))
@@ -614,6 +658,7 @@ def make_storage() -> LocalFakeStorage:
 __all__ = [
     "ACCESS_TOKEN",
     "ASPECTS_PATH",
+    "BROWSE_SEARCH_PATH",
     "BULK_PRICE_QUANTITY_PATH",
     "CATEGORY_TREE",
     "COMMERCE_SCOPE",
@@ -643,6 +688,7 @@ __all__ = [
     "TREE_ID_PATH",
     "TREE_PATH",
     "WITHDRAW_SUFFIX",
+    "comp_row",
     "make_client",
     "make_settings",
     "make_storage",

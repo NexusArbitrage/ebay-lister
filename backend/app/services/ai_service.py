@@ -415,7 +415,16 @@ def generate_for_product(
     if not force:
         cached = find_cached_generation(db, product, input_hash)
         if cached is not None and cached.result:
-            apply_result(db, product, VisionResult.model_validate(cached.result))
+            # The cached payload was enforced when it was first written, but the rules may have
+            # changed since. Re-enforce on the way back onto the product (this path used to skip
+            # the post-processor entirely).
+            cached_result = enforce_listing_rules(
+                VisionResult.model_validate(cached.result),
+                rules,
+                product.product_code,
+                notes=product.notes,
+            )
+            apply_result(db, product, cached_result)
             logger.info("Reused generation %s for product %s", cached.id, product.id)
             return GenerateOutcome(
                 generation=cached, product=product, cached=True, provider_calls=0
@@ -459,7 +468,9 @@ def generate_for_product(
             provider_calls=int(getattr(exc, "attempts", 1)),
         )
 
-    result = enforce_listing_rules(response.result, rules, product.product_code)
+    result = enforce_listing_rules(
+        response.result, rules, product.product_code, notes=product.notes
+    )
     generation.status = AiGenerationStatus.SUCCESS
     generation.result = result.model_dump()
     generation.raw_response = (response.raw_response or "")[:RAW_RESPONSE_LIMIT]
@@ -512,6 +523,7 @@ def apply_generation(
         VisionResult.model_validate(generation.result),
         settings_service.seo_rules(db),
         product.product_code,
+        notes=product.notes,
     )
     apply_result(db, product, result)
     logger.info("Applied generation %s to product %s", generation_id, product_id)

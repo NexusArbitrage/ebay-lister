@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.db.enums import AspectCardinality, AspectMode, EbayPolicyType
@@ -152,6 +154,86 @@ class EbayPostagePresetListResponse(BaseModel):
 
     default: str = Field(description="The class an item that names none ships under")
     items: list[EbayPostagePresetRead] = Field(default_factory=list)
+
+
+class CompsRequest(BaseModel):
+    """Optional body for ``POST /api/v1/ebay/comps``: an owner-typed search override.
+
+    Omit it — or send a blank/null ``query`` — and the server falls back to the product's own
+    default phrase (:func:`app.services.ebay.comps.comp_query`), so the panel works without
+    sending a body at all.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str | None = Field(
+        default=None,
+        max_length=200,
+        description=(
+            "Search phrase to use instead of the generated one; blank/null falls back to it"
+        ),
+    )
+
+
+class EbayCompsLinkResponse(BaseModel):
+    """``GET /api/v1/ebay/comps/link`` — eBay UK's sold search for one product (0 calls).
+
+    This is the **sold** half of comps: Marketplace Insights is partner-only, so the honest,
+    zero-quota answer is a link into eBay's own sold/completed archive.
+    """
+
+    product_id: int
+    query: str = Field(description="The phrase searched: the owner's override, else the default")
+    default_query: str = Field(
+        default="",
+        description="The generated phrase (brand + first title words); what Reset returns to",
+    )
+    url: str | None = Field(
+        default=None,
+        description="eBay UK sold/completed search; null when there is nothing to search for",
+    )
+    category_id: str | None = None
+    note: str = (
+        "Opens eBay UK's sold and completed listings in a new tab — free, and always current."
+    )
+
+
+class EbayCompRead(BaseModel):
+    """One active listing from a Browse snapshot (an *asking* price, never a sale)."""
+
+    title: str
+    price_cents: int | None = None
+    currency: str = ""
+    condition: str | None = None
+    url: str | None = None
+    image_url: str | None = None
+    location: str | None = None
+
+
+class EbayCompsSnapshotResponse(BaseModel):
+    """``POST /api/v1/ebay/comps`` — one Browse call, or a degraded answer that says why.
+
+    ``kind`` is always ``active``: Browse cannot return sold prices, and ``notice`` says so in
+    the UI. ``available=False`` means the call could not be made (no credentials, no Browse
+    approval, quota) — the panel then shows ``error`` plus the sold link, instead of failing.
+    """
+
+    product_id: int
+    query: str
+    marketplace_id: str
+    kind: Literal["active"] = "active"
+    notice: str
+    items: list[EbayCompRead] = Field(default_factory=list)
+    total: int = 0
+    median_price_cents: int | None = None
+    low_price_cents: int | None = None
+    high_price_cents: int | None = None
+    #: Metered eBay calls this request spent (0 when degraded or when the query was blank).
+    ebay_calls: int = 0
+    available: bool = True
+    error: str | None = None
+    #: The same sold-search link the GET route serves, so the panel needs one round trip.
+    link: EbayCompsLinkResponse
 
 
 class CategorySyncRequest(BaseModel):

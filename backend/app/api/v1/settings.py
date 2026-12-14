@@ -32,6 +32,10 @@ EDITABLE_SETTINGS = frozenset(
         # Parcel classes → fulfillment policy ids (P3). Editable so re-pointing a preset at a
         # re-created eBay policy is a settings edit, not a deployment.
         "ebay.postage_presets",
+        # The UK margin assumptions (P5). The dedicated card is ``PUT /pricing/defaults``, which
+        # normalises what it saves; this entry keeps the raw JSON reachable from the same table
+        # every other tunable lives in.
+        "pricing.margin_defaults",
     }
 )
 

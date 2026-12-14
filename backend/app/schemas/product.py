@@ -65,6 +65,10 @@ class ProductRead(BaseModel):
     condition_code: str | None = None
     condition_description: str | None = None
     price_cents: int | None = None
+    #: COGS and the owner's postage estimate (local money eBay never sees). ``None`` is
+    #: "not known yet" — the margin report says so rather than reading it as £0.00.
+    cost_cents: int | None = None
+    postage_cost_cents: int | None = None
     currency: str = "USD"
     quantity: int = 1
 
@@ -108,6 +112,10 @@ class ProductUpdate(BaseModel):
     condition_code: ConditionStr | None = None
     condition_description: str | None = None
     price_cents: Annotated[int, Field(ge=0)] | None = None
+    #: Local money, never sent to eBay (P5). ``null`` clears it back to "unknown"; a draft's
+    #: COGS is optional data, so it is stored exactly as typed and never padded to zero.
+    cost_cents: Annotated[int, Field(ge=0, le=100_000_000)] | None = None
+    postage_cost_cents: Annotated[int, Field(ge=0, le=100_000_000)] | None = None
     currency: CurrencyStr | None = None
     quantity: Annotated[int, Field(ge=1)] | None = None
 

@@ -11,6 +11,7 @@ from app.api.v1 import (
     ingest,
     inventory,
     media,
+    pricing,
     products,
     publish,
     settings,
@@ -31,5 +32,6 @@ api_router.include_router(ebay.router)
 api_router.include_router(publish.router)
 api_router.include_router(inventory.router)
 api_router.include_router(settings.router)
+api_router.include_router(pricing.router)
 
 __all__ = ["api_router"]

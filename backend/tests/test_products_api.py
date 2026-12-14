@@ -155,6 +155,56 @@ def test_patch_persists_edits_across_a_reload(client, inbox: Path) -> None:
     assert reloaded["notes"] == "sleeve repaired"
     assert reloaded["item_specifics"] == {"Size": "M", "Colour": "Black"}
     assert reloaded["status"] == "DRAFT"
+def test_manual_copy_guardrails_return_field_mapped_errors(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox)
+    cases = [
+        ({"title": "Replica Band Tee"}, "title", "Replica"),
+        ({"description": "Good condition throughout."}, "description", "Good condition"),
+        ({"description": "Comes with the original box."}, "description", "box"),
+        (
+            {"description": "Black tee.\n\nCondition: Excellent\n\nClean throughout."},
+            "description",
+            "Condition",
+        ),
+    ]
+
+    for payload, field, term in cases:
+        response = client.patch(f"{PRODUCTS}/{seeded.product_id}", json=payload)
+
+        assert response.status_code == 422, response.text
+        error = response.json()["error"]
+        assert error["code"] == "LISTING_COPY_INVALID"
+        assert term in error["details"]["fields"][field]
+
+    # Nothing from a rejected edit reached the row.
+    body = detail(client, seeded.product_id)
+    assert body["title"] == "Vintage 1994 Band Graphic T-Shirt"
+    assert "Black cotton band tee" in body["description"]
+
+
+def test_manual_product_code_changes_keep_the_bare_footer_in_sync(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox, product_code=None)
+
+    first = client.patch(
+        f"{PRODUCTS}/{seeded.product_id}",
+        json={"description": "Black cotton tee.\n\nMPN: OTHER-123"},
+    )
+    assert first.status_code == 200, first.text
+
+    added = client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"product_code": "111"})
+    assert added.status_code == 200, added.text
+    assert added.json()["description"] == "Black cotton tee.\n\nMPN: OTHER-123\n\n111"
+
+    changed = client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"product_code": "222"})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["description"] == "Black cotton tee.\n\nMPN: OTHER-123\n\n222"
+
+    cleared = client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"product_code": None})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["description"] == "Black cotton tee.\n\nMPN: OTHER-123"
+
+
+
 
 
 def test_a_postage_preset_is_set_cleared_and_inherited(client, inbox: Path) -> None:
@@ -184,6 +234,33 @@ def test_a_postage_preset_is_set_cleared_and_inherited(client, inbox: Path) -> N
     )
     assert cleared.json()["postage_preset"] is None
     assert cleared.json()["fulfillment_policy_id"] is None
+
+def test_costs_are_set_cleared_and_never_required(client, inbox: Path) -> None:
+    """P5: a COGS is optional local money — stored as typed, cleared with ``null``."""
+    seeded = make_product(client, inbox)
+    assert detail(client, seeded.product_id)["cost_cents"] is None
+    assert detail(client, seeded.product_id)["postage_cost_cents"] is None
+
+    patched = client.patch(
+        f"{PRODUCTS}/{seeded.product_id}",
+        json={"cost_cents": 400, "postage_cost_cents": 700},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["cost_cents"] == 400
+    assert patched.json()["postage_cost_cents"] == 700
+    # Read back from a fresh request, so the value really is on the row.
+    reloaded = detail(client, seeded.product_id)
+    assert (reloaded["cost_cents"], reloaded["postage_cost_cents"]) == (400, 700)
+
+    # A free item is a legitimate COGS of 0 — distinct from "not known yet".
+    zero = client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"cost_cents": 0})
+    assert zero.json()["cost_cents"] == 0
+
+    cleared = client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"cost_cents": None})
+    assert cleared.json()["cost_cents"] is None
+    assert cleared.json()["postage_cost_cents"] == 700
+
+
 
 
 def test_patch_rejects_unknown_fields_and_over_long_titles(client, inbox: Path) -> None:

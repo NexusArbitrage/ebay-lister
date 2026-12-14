@@ -12,6 +12,8 @@ import type { AiGeneration, ProductDetail, StatusHistoryEntry } from "../../api/
 import { CategoryPicker } from "./CategoryPicker";
 import { ItemSpecificsEditor } from "./ItemSpecificsEditor";
 import { MoneyInput } from "./MoneyInput";
+import { CompsPanel } from "../pricing/CompsPanel";
+import { MarginPanel } from "../pricing/MarginPanel";
 import type { ListingForm } from "./listingForm";
 import {
   TITLE_MAX_CHARS,
@@ -258,7 +260,7 @@ export function ListingEditor({
             value={form.description}
             disabled={busy}
             rows={8}
-            placeholder="Condition notes, measurements, what's included…"
+            placeholder="Measurements, features, what's included…"
             onChange={(event) => onFormChange({ description: event.target.value })}
             className={[
               "rounded-lg border px-3 py-2 text-sm leading-relaxed text-slate-900 outline-none focus:ring-2",
@@ -268,6 +270,11 @@ export function ListingEditor({
             ].join(" ")}
           />
           <FieldError message={fieldErrors.description} />
+          <p className="text-[11px] text-slate-400">
+            Guardrails remove rep/replica, condition claims and packaging promises. A
+            Condition/Flaw section needs a real flaw in Notes; the product code is added as the
+            last line automatically.
+          </p>
         </div>
       </section>
 
@@ -283,6 +290,32 @@ export function ListingEditor({
               onChange={(cents) => onFormChange({ priceCents: cents })}
             />
             <FieldError message={fieldErrors.price_cents} />
+          </label>
+
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Purchase cost <span className="font-normal text-slate-400">(optional)</span>
+            <MoneyInput
+              value={form.costCents}
+              currency={product.currency}
+              disabled={busy}
+              onChange={(cents) => onFormChange({ costCents: cents })}
+            />
+            <span className="text-[11px] font-normal text-slate-400">
+              For the margin only — never sent to eBay.
+            </span>
+          </label>
+
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Postage cost <span className="font-normal text-slate-400">(optional)</span>
+            <MoneyInput
+              value={form.postageCostCents}
+              currency={product.currency}
+              disabled={busy}
+              onChange={(cents) => onFormChange({ postageCostCents: cents })}
+            />
+            <span className="text-[11px] font-normal text-slate-400">
+              Blank uses the parcel class&apos;s rate from Settings.
+            </span>
           </label>
 
           <label className="grid gap-1 text-xs font-medium text-slate-600">
@@ -452,9 +485,24 @@ export function ListingEditor({
               onChange={(event) => onFormChange({ notes: event.target.value })}
               className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
             />
+            <span className="text-[11px] font-normal text-slate-400">
+              Mention a real flaw here to allow a Condition/Flaw section in the description.
+            </span>
           </label>
         </div>
+
+        <div className="mt-3">
+          <MarginPanel
+            priceCents={form.priceCents}
+            costCents={form.costCents}
+            postageCostCents={form.postageCostCents}
+            postagePreset={form.postagePreset}
+            currency={product.currency}
+          />
+        </div>
       </section>
+
+      <CompsPanel productId={product.id} />
 
       <section className="rounded-xl border border-slate-200 bg-white p-4">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">

@@ -9,7 +9,12 @@ Split into three groups, each with a different call cost — the whole point of 
 * ``/ebay/categories/{id}/conditions`` — 0 calls once cached, at most 1 per leaf category:
   Sell Metadata's ``get_item_condition_policies`` is what tells the Condition dropdown which
   grades eBay actually accepts there;
-* ``/ebay/postage-presets`` — 0 calls, the parcel classes the pickers offer (P3).
+* ``/ebay/postage-presets`` — 0 calls, the parcel classes the pickers offer (P3);
+* ``/ebay/comps/link`` — 0 calls, a link into eBay UK's sold/completed search (P5), with an
+  optional ``q`` override for an owner-typed phrase;
+* ``/ebay/comps`` — exactly 1 Browse call, and only when the owner asks: active *asking* prices,
+  clearly labelled, because sold prices are a partner-only API this app cannot reach (P5). Its
+  optional body carries the same ``query`` override.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ from fastapi import APIRouter, Query
 
 from app.api.deps import DbSession, EbayClientDep, SettingsDep
 from app.db.enums import EbayPolicyType
+from app.models.product import Product
 from app.schemas.ebay import (
     AspectSyncRequest,
     AspectSyncResponse,
@@ -25,11 +31,15 @@ from app.schemas.ebay import (
     CategoryCacheStatus,
     CategorySyncRequest,
     CategorySyncResponse,
+    CompsRequest,
     EbayAspectListResponse,
     EbayAspectRead,
     EbayAuthStatusResponse,
     EbayCategoryRead,
     EbayCategorySearchResponse,
+    EbayCompRead,
+    EbayCompsLinkResponse,
+    EbayCompsSnapshotResponse,
     EbayConditionListResponse,
     EbayConditionRead,
     EbayPolicyListResponse,
@@ -40,8 +50,9 @@ from app.schemas.ebay import (
     LocationSyncResponse,
     PolicySyncResponse,
 )
-from app.services import settings_service
-from app.services.ebay import account, locations, mapper, metadata, postage, taxonomy
+from app.services import listing_service, settings_service
+from app.services.ebay import account, comps, locations, mapper, metadata, postage, taxonomy
+from app.services.ebay.errors import EbayError
 
 router = APIRouter(tags=["ebay"])
 
@@ -349,6 +360,122 @@ def postage_presets(db: DbSession) -> EbayPostagePresetListResponse:
             for preset in postage.presets(document)
         ],
     )
+
+
+# --------------------------------------------------------------------------- #
+# Comps (P5) — a free sold search link, plus opt-in asking prices
+# --------------------------------------------------------------------------- #
+def _comps_link(product: Product, query: str | None = None) -> EbayCompsLinkResponse:
+    """The sold-search link for one product: the owner's override, else the generated phrase.
+
+    Both routes go through here, so the sold URL and the Browse ``q`` parameter can never drift
+    apart: the same resolved string is searched in each. A blank (or punctuation-only) override
+    falls back to :func:`app.services.ebay.comps.comp_query`.
+    """
+    default_query = comps.comp_query(product)
+    effective = comps.normalise_query(query) or default_query
+    return EbayCompsLinkResponse(
+        product_id=product.id,
+        query=effective,
+        default_query=default_query,
+        url=comps.sold_comps_url(effective, category_id=product.category_id) if effective else None,
+        category_id=product.category_id,
+    )
+
+
+@router.get(
+    "/ebay/comps/link",
+    response_model=EbayCompsLinkResponse,
+    summary="Sold/completed search link for one product (0 eBay calls)",
+    responses={404: {"description": "No such product"}},
+)
+def comps_sold_link(
+    product_id: int,
+    db: DbSession,
+    q: str | None = Query(
+        default=None,
+        max_length=200,
+        description="Owner-typed search phrase; omit or leave blank to use the generated one",
+    ),
+) -> EbayCompsLinkResponse:
+    """The free half of comps: eBay UK's own sold archive, filtered to completed sales.
+
+    Nothing is fetched and nothing is cached: opening the URL is what reads eBay, so the
+    number is as current as the browser's next page load and costs no API quota. ``q`` swaps the
+    phrase (an MPN beats an SEO title) without touching the listing's own title.
+    """
+    return _comps_link(listing_service.get_product(db, product_id), q)
+
+
+@router.post(
+    "/ebay/comps",
+    response_model=EbayCompsSnapshotResponse,
+    summary="Active asking prices for one product (1 eBay call)",
+    responses={404: {"description": "No such product"}},
+)
+def comps_snapshot(
+    product_id: int,
+    db: DbSession,
+    settings: SettingsDep,
+    client: EbayClientDep,
+    payload: CompsRequest | None = None,
+    limit: int = Query(comps.DEFAULT_LIMIT, ge=1, le=comps.MAX_LIMIT),
+) -> EbayCompsSnapshotResponse:
+    """One Browse search for fixed-price asking prices — never sold prices, and never hidden.
+
+    A failure is **degraded, not raised**: missing credentials, missing Browse approval or an
+    exhausted quota all come back as ``available=False`` with eBay's message, because the sold
+    link in the same response still answers the owner's question for free. An optional body's
+    ``query`` overrides the generated phrase for both the search and the returned link.
+    """
+    product = listing_service.get_product(db, product_id)
+    link = _comps_link(product, payload.query if payload else None)
+    calls_before = client.tracker.api_calls
+
+    try:
+        snapshot = comps.active_comps(
+            client, link.query, marketplace_id=settings.ebay_marketplace_id, limit=limit
+        )
+    except EbayError as exc:
+        return EbayCompsSnapshotResponse(
+            product_id=product_id,
+            query=link.query,
+            marketplace_id=settings.ebay_marketplace_id,
+            notice=comps.ACTIVE_ONLY_NOTICE,
+            ebay_calls=client.tracker.api_calls - calls_before,
+            available=False,
+            error=str(exc),
+            link=link,
+        )
+
+    return EbayCompsSnapshotResponse(
+        product_id=product_id,
+        query=snapshot.query,
+        marketplace_id=snapshot.marketplace_id,
+        kind="active",
+        notice=snapshot.notice,
+        items=[
+            EbayCompRead(
+                title=item.title,
+                price_cents=item.price_cents,
+                currency=item.currency,
+                condition=item.condition,
+                url=item.url,
+                image_url=item.image_url,
+                location=item.location,
+            )
+            for item in snapshot.items
+        ],
+        total=snapshot.total,
+        median_price_cents=snapshot.median_price_cents,
+        low_price_cents=snapshot.low_price_cents,
+        high_price_cents=snapshot.high_price_cents,
+        ebay_calls=client.tracker.api_calls - calls_before,
+        available=snapshot.error is None,
+        error=snapshot.error,
+        link=link,
+    )
+
 
 
 __all__ = ["router"]

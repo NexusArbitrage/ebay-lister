@@ -75,7 +75,8 @@ backend/            FastAPI app, SQLAlchemy models, Alembic migrations, pytest s
   app/db/           engine + pragmas, enums, model registry
   app/models/       all 18 tables (including the Phase 2 ones)
   app/services/     sku_service, qr_service (encode/decode), label_service (PDF),
-                    image_service (EXIF/thumbs/sha256), ingest_service (label-first slicing)
+                    image_service (EXIF/thumbs/sha256), ingest_service (label-first slicing),
+                    listing_rules (deterministic copy guardrails)
   app/workers/      watcher (watchdog + debounce, single-flight scan)
   app/schemas/      Pydantic v2 request/response models
   app/api/v1/       health / config / stats, SKU labels, ingestion, media, Phase 2 webhook stubs
@@ -200,6 +201,16 @@ data/
 | GET | `/api/v1/ebay/categories/{category_id}/aspects` | cached aspects (auto-syncs once when missing and credentials exist) | 0–1 |
 | GET | `/api/v1/ebay/categories/{category_id}/conditions` | Sell Metadata's allowed condition grades + eBay's labels (cached per marketplace/category) | 0–1 |
 | GET | `/api/v1/ebay/postage-presets` | the parcel classes from `ebay.postage_presets` (built-ins merged in) for both Postage dropdowns, plus the `default` class an item that names none ships under | 0 |
+| GET | `/api/v1/ebay/comps/link` | `?product_id=&q=` → eBay UK's sold/completed search for that item (a URL; sold prices are partner-only, so this is the zero-quota answer). `q` is an optional own-phrase override | 0 |
+| POST | `/api/v1/ebay/comps` | `?product_id=&limit=` (+ optional `{"query": "…"}` body) → up to 50 fixed-price **asking** prices from Browse, with median/low/high; a refused call degrades to `available: false` (the sold link still works) | 1 |
+
+**Pricing & margin (ROADMAP P5)** — arithmetic over one `app_settings` row: 0 eBay calls.
+
+| Method | Path | Purpose | eBay calls |
+|---|---|---|---|
+| GET | `/api/v1/pricing/defaults` | the normalised UK assumptions: final value fee %, fixed fee, ad rate, and each parcel class's cost/buyer-paid postage | 0 |
+| PUT | `/api/v1/pricing/defaults` | save those assumptions (percentages clamped 0–100, pence non-negative); returns the normalised document | 0 |
+| POST | `/api/v1/pricing/quote` | `{price_cents?, cost_cents?, postage_cost_cents?, postage_preset?}` → the full fee/profit breakdown, or `null` profit when the COGS is unknown | 0 |
 
 **Inventory management (Step 7)**
 
@@ -207,7 +218,7 @@ data/
 |---|---|---|---|
 | GET | `/api/v1/inventory` | `?q=&state=&sort=&page=&page_size=` → rows + KPI counts for every derived state | 0 |
 | GET | `/api/v1/inventory/{product_id}` | one row plus its listing photos (the drawer) | 0 |
-| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → inventory item + offer | 1 or 2 |
+| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → inventory item + offer; `cost_cents`/`postage_cost_cents` are local money → nothing sent | 1, 2 or 0 |
 | POST | `/api/v1/inventory/{product_id}/end` | withdraw the offer; product → `ENDED` with an audit row (`409` when already ended/sold) | 1 |
 | POST | `/api/v1/inventory/sync` | reconcile every listing: item pages, one offer lookup per SKU, order pages | `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` |
 | POST | `/api/v1/inventory/{product_id}/sync` | reconcile one listing | 3 |
@@ -219,7 +230,7 @@ data/
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/v1/settings` | every `app_settings` row, ordered by key |
-| PUT | `/api/v1/settings/{key}` | edit a whitelisted key (`listing.defaults`, `listing.seo_rules`, `ebay.default_policies`, `ebay.marketplace`, `ebay.postage_presets`); anything else is `422 SETTING_NOT_EDITABLE` |
+| PUT | `/api/v1/settings/{key}` | edit a whitelisted key (`listing.defaults`, `listing.seo_rules`, `ebay.default_policies`, `ebay.marketplace`, `ebay.postage_presets`, `pricing.margin_defaults`); anything else is `422 SETTING_NOT_EDITABLE` |
 | POST | `/api/v1/settings/storage/test` | `put` → `head` → `delete` on `_healthcheck/ping.txt`; reports `{ok, backend, url, error, latency_ms}` |
 
 All errors share one envelope:
@@ -308,9 +319,16 @@ written twice and the model's raw JSON is always kept for auditing (`raw_respons
 * **Prompt = data, not code.** `prompt_templates` holds versioned system/user prompts and
   the response schema; `GET/PUT /ai/prompt-templates` swaps the active one without a deploy.
   `listing.seo_rules` is rendered into the prompt *and* enforced afterwards by
-  `enforce_listing_rules` (title clamped to `title_max_chars` on a word boundary, banned
-  words removed, packaging/condition wording kept out of the description, the bare
-  `product_code` appended exactly once), so a rule cannot be missed by a chatty model.
+  `enforce_listing_rules` (`app/services/listing_rules.py`): the title is clamped to
+  `title_max_chars`, banned words are removed as whole words (the hard floor `rep`, `reps`,
+  `replica`, `replicas` cannot be configured away), condition claims and packaging promises
+  (`box`, `boxes`, `boxed`, `unboxed`, `packaging`, `bnib`, `bnwt`, …) are stripped, and the
+  bare `product_code` is kept as exactly one final line. A Condition/Flaw section survives
+  only when `product.notes` names a real flaw (negations such as “no flaws” do not count).
+  The same rules are re-applied on the cached-generation path, on “apply an older draft”, and
+  at approval/publish time. Manual edits are never silently rewritten: `PATCH /products/{id}`,
+  `PATCH /inventory/{id}` and approval return a field-mapped `422 LISTING_COPY_INVALID` naming
+  the offending term, while the product-code footer is auto-synced because it is derived data.
 * **Cache on the input hash.** Photos (`id` + hash, in order), notes, product code, prompt
   version and the SEO rules all feed the hash. Re-generating an unchanged product returns the
   stored draft with `cached: true` and costs no call; `{"force": true}` always rerolls, and
@@ -517,6 +535,7 @@ inventory tab pulls eBay's state back and lets you edit a live listing without l
 | Drawer save that changes copy | **2** | `createOrReplaceInventoryItem`, then `updateOffer` (with `listingDescription`, because `updateOffer` is a full replace) |
 | Drawer save that changes both | **2** | the same two calls — the offer replace already carries the new price/quantity |
 | Drawer save on an unlisted product | **0** | stored locally, with a warning |
+| Saving a purchase cost / postage estimate | **0** | local money: stored, never sent, and no "saved locally only" warning |
 | End listing | **1** | `withdraw` the offer, product becomes `ENDED` with an audit row |
 | Sync from eBay | `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` | item pages + **one offer lookup per SKU** + order pages (eBay cannot page the offer feed) |
 | Open the dispatch pick list | **0** | a local read of `dispatch_units`, written by the last sync |
@@ -577,11 +596,93 @@ recorded on the worker's status instead of killing the thread.
 | A row whose product has less stock than `to_pick` | `available` < `to_pick`, counted in `short`, shown red in the table |
 
 ## Database
+## COGS, margin and eBay UK comps (ROADMAP P5)
+
+Two optional pence fields on `products` — `cost_cents` (what the item cost to acquire) and
+`postage_cost_cents` (what the parcel costs to send) — turn the app from a lister into a pricing
+helper: every listing now shows what a sale would actually leave behind.
+
+**The maths is one pure function.** `app/services/pricing.py` prices an item from stored pence
+using `Decimal` with `ROUND_HALF_UP` — never a float, so a margin cannot drift by a cent:
+
+| Line | Source |
+|---|---|
+| Gross | `price_cents` + the parcel class's `charged_cents` (buyer-paid postage) |
+| Final value fee | gross × `final_value_fee_percent` |
+| Fixed fee | `fixed_fee_cents`, once per sale |
+| Ad fee | `price_cents` × `ad_rate_percent` (item price only, so postage is not taxed) |
+| Postage cost | `postage_cost_cents` when typed, else the parcel class's `cost_cents` |
+| COGS | `cost_cents` |
+| Net profit | gross − fees − postage cost − COGS |
+
+Worked example with the seeded assumptions (£20.00 item, £2.95 postage charged and spent, £4.00
+COGS): gross £22.95, final value fee £2.94, fixed fee £0.30, net **£12.76**, margin **55.6%**,
+ROI **319%**, break-even **£5.36**.
+
+**`NULL` is not zero.** An item with no `cost_cents` has an *unknown* margin, so the API returns
+`net_profit_cents: null`, `margin_percent: null` and `cost_known: false`, and the UI says "add a
+purchase cost" instead of showing a confident £0.00. The catalogue totals follow the same rule:
+they sum only the rows that can be priced and report `net_profit_items` (how many) and
+`cost_missing` (how many still need one).
+
+**Assumptions live in Settings.** `pricing.margin_defaults` (seeded by migration `0008`, edited on
+`/settings` → *Margin assumptions*) holds the fee percentages, the fixed fee and each parcel
+class's cost / buyer-paid postage. These are starting points, not eBay's live rates — the UK final
+value fee depends on category, seller type and promotions — so the owner tunes them once and every
+panel follows.
+
+**Comps: a sold link, plus opt-in asking prices.** eBay's sold/completed data lives in Marketplace
+Insights (and the retired Finding API), both partner-only "Limited Release" programmes this app's
+key cannot read. So:
+
+* **Sold comps** are a generated link. `GET /ebay/comps/link` builds
+  `https://www.ebay.co.uk/sch/i.html?_nkw=…&LH_Sold=1&LH_Complete=1` (plus `_sacat` when the
+  category is known), and the panel opens it in a browser — **0 calls**, always current, no
+  approval needed. The default phrase (`comp_query`) is the brand plus the first ~8 meaningful
+  title words, de-duplicated: an 80-character SEO title's tail (size, condition, postage) and the
+  internal `product_code` only narrow the result set, so neither is searched. A generic brand
+  placeholder (`Unbranded`, `Does not apply`) counts as no brand.
+* **The phrase is editable.** `GET /ebay/comps/link?q=…` and `POST /ebay/comps` with a
+  `{"query": "…"}` body take an owner-typed override (`normalise_query`: same tidy-up, up to 15
+  words); a blank or punctuation-only override falls back to the generated phrase. The panel
+  prefills its search box with `default_query`, debounces the 0-call link rebuild as you type,
+  offers **Reset**, and sends the typed phrase to both the sold URL and the Browse search —
+  without touching the listing's title. That is how an MPN gets used when it helps.
+* **Asking prices** are an on-demand Browse snapshot. `POST /ebay/comps` spends exactly one call
+  (fixed-price listings only) and is labelled *asking prices, not sold prices* everywhere it
+  appears. Without Browse approval it returns `available: false` with eBay's reason instead of an
+  error, because the sold link still answers the question.
+
+Where it shows up: the review page and the inventory drawer edit the two cost fields and show the
+live **Margin estimate** (a debounced `POST /pricing/quote`, so typing never spams) plus the
+**Comps** panel; the inventory table gains a **Margin** column (an em dash while the cost is
+unknown) and the KPI bar a **Net profit** line; `/settings` edits the assumptions.
+
+### Smoke checklist
+
+| Check | Expected |
+|---|---|
+| `PATCH /inventory/{id}` with only `cost_cents` | `200`, `ebay_calls=0`, no eBay request, no "saved locally only" warning |
+| The same on a draft | `200`, `ebay_calls=0`, no warning — a COGS was never going to eBay |
+| `POST /pricing/quote` £20.00 / £4.00 COGS / small parcel | `net_profit_cents=1276`, `margin_percent=55.6`, `break_even_price_cents=536` |
+| The same without `cost_cents` | `net_profit_cents=null`, `cost_known=false`, the fees still filled in |
+| `GET /inventory` after typing one cost | `counts.margin.net_profit_items=1`, `cost_missing` counts the rest, 0 eBay requests |
+| `GET /ebay/comps/link?product_id=` | an `ebay.co.uk/sch/i.html` URL with `LH_Sold=1&LH_Complete=1`, 0 eBay requests; `query` is brand + the opening title words (no `product_code`) and `default_query` matches it |
+| `GET /ebay/comps/link?product_id=&q=Makita+DHP482` | `query="makita dhp482"`, `_nkw=makita+dhp482`, `default_query` unchanged, 0 eBay requests |
+| `POST /ebay/comps?product_id=` | one Browse request, `ebay_calls=1`, `notice` says "asking prices" |
+| The same with `{"query": "…"}` | the Browse request's `q` and `link.query` both carry the normalised override; a blank override falls back to the default |
+| `POST /ebay/comps` with Browse refused (`403`) | `200`, `available=false`, `error` set, sold link still present |
+
+
 
 The migrations create all 18 tables — including the Phase 2 ones (`product_listings`,
-`ebay_notifications`, `product_status_history`) and the warehouse pick list (`dispatch_units`,
-revision `0006`) — and seed the locked defaults into `app_settings` plus the `SKU` counter row
-(`prefix='SKU'`, `next_number=1`). Seeding uses `INSERT OR IGNORE`, so re-running is safe.
+`ebay_notifications`, `product_status_history`), the warehouse pick list (`dispatch_units`,
+revision `0006`) and the P5 cost columns (`products.cost_cents`,
+`products.postage_cost_cents`, revision `0008`) — and seed the locked defaults into
+`app_settings` plus the `SKU` counter row (`prefix='SKU'`, `next_number=1`). Seeding uses
+`INSERT OR IGNORE`, so re-running is safe; the two documents added by revisions `0007` and `0008`
+(`ebay.postage_presets`, `pricing.margin_defaults`) instead insert only when the row is missing,
+so a deploy never wipes ids or rates the owner has already filled in.
 
 ```bash
 make migrate                                  # apply migrations
@@ -670,7 +771,10 @@ before the first label from the orphan tray on `/ingest`.
 - Listings are **fixed-price, quantity 1** (unique physical items).
 - Category comes from the cached category tree; item aspects and the category's allowed
   condition grades are fetched on demand (once per category).
-- `storage_bin` is optional and **local only** — it is never sent to eBay.
+- `storage_bin` is optional and **local only** — it is never sent to eBay. The same is true of
+  `cost_cents` and `postage_cost_cents`: they price a sale and never reach a listing.
+- Comps are free for sold data (a browser link to eBay UK's completed search) and one Browse call
+  for active asking prices — Browse is Limited Release, so it may simply be unavailable.
 
 ## Roadmap
 

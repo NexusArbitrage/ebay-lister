@@ -201,7 +201,12 @@ def get_review_queue(
     summary="Edit a draft",
     responses={
         404: {"description": "No such product"},
-        422: {"description": "Invalid field value (e.g. a title longer than 80 characters)"},
+        422: {
+            "description": (
+                "Invalid field value (e.g. a title longer than 80 characters) or copy that "
+                "breaks the listing guardrails (details.fields names the offending term)"
+            )
+        },
     },
 )
 def update_product(product_id: int, payload: ProductUpdate, db: DbSession) -> ProductDetail:
@@ -209,7 +214,9 @@ def update_product(product_id: int, payload: ProductUpdate, db: DbSession) -> Pr
 
     ``storage_bin`` and ``product_code`` are editable in *any* status — including after the
     item is published (plan A3) — because a shelf position changes without the listing
-    changing.
+    changing. Copy fields are checked against the same guardrails the generator enforces; a
+    rejected edit changes nothing and returns ``422 LISTING_COPY_INVALID`` with
+    ``details.fields`` keyed by input name.
     """
     listing_service.update_product(db, product_id, payload)
     db.commit()

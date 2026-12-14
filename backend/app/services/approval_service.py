@@ -36,7 +36,7 @@ from app.db.enums import PhotoStatus, ProductStatus, StatusActor
 from app.models.ebay import EbayCategory
 from app.models.product import Product, ProductStatusHistory
 from app.schemas.product import TITLE_MAX_CHARS
-from app.services import listing_service
+from app.services import listing_rules, listing_service, settings_service
 from app.services.ebay import mapper, taxonomy
 
 #: The single error code the review UI keys on to render inline field errors.
@@ -112,6 +112,22 @@ def validate_for_approval(
 
     if listing_photo_count(db, product) < 1:
         errors["photos"] = MSG_PHOTOS_MISSING
+
+    # Copy rules run last so they cannot hide a more fundamental missing field. They are the
+    # same deterministic rules the generator enforces, applied here to whatever reached the row
+    # (AI output, a manual patch, or an old draft written before a rule existed).
+    copy_errors = listing_rules.listing_copy_errors(
+        title=title,
+        description=product.description or "",
+        brand=product.brand,
+        item_specifics=product.item_specifics,
+        seo_rules=settings_service.seo_rules(db),
+        notes=product.notes,
+        product_code=product.product_code,
+        require_product_code_footer=True,
+    )
+    for field, message in copy_errors.items():
+        errors.setdefault(field, message)
 
     return errors
 

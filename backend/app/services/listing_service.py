@@ -34,6 +34,7 @@ from app.models.ai import AiGeneration
 from app.models.photo import Photo
 from app.models.product import Product
 from app.schemas.product import ProductUpdate
+from app.services import listing_rules, settings_service
 
 DEFAULT_PAGE_SIZE: Final = 25
 MAX_PAGE_SIZE: Final = 200
@@ -302,11 +303,50 @@ def summarise(db: Session, products: list[Product]) -> list[ProductSummary]:
 # Write: edits
 # --------------------------------------------------------------------------- #
 def update_product(db: Session, product_id: int, patch: ProductUpdate) -> Product:
-    """Apply a partial edit. Absent keys are left alone; explicit ``null`` clears a field."""
+    """Apply a partial edit. Absent keys are left alone; explicit ``null`` clears a field.
+
+    Copy fields are validated *before* they reach the ORM object: a banned term, condition
+    claim, packaging promise or unjustified Condition section is a field-mapped ``422``, not a
+    silent rewrite. The bare product-code footer is the one exception — it is kept in sync
+    automatically because it is derived data, not the operator's prose.
+    """
     product = get_product(db, product_id)
     changes = patch.changes()
     if "item_specifics" in changes:
         changes["item_specifics"] = clean_item_specifics(changes["item_specifics"])
+
+    rules = settings_service.seo_rules(db)
+    errors = listing_rules.listing_copy_errors(
+        title=str(changes["title"] or "") if "title" in changes else (product.title or ""),
+        description=(
+            str(changes["description"] or "")
+            if "description" in changes
+            else (product.description or "")
+        ),
+        brand=changes["brand"] if "brand" in changes else product.brand,
+        item_specifics=changes.get("item_specifics", product.item_specifics),
+        seo_rules=rules,
+        notes=changes["notes"] if "notes" in changes else product.notes,
+    )
+    if errors:
+        raise ValidationAppError(
+            "Fix the highlighted listing copy before saving.",
+            code=listing_rules.LISTING_COPY_INVALID_CODE,
+            details={"product_id": product.id, "fields": errors},
+        )
+
+    if "description" in changes or "product_code" in changes:
+        current = changes["description"] if "description" in changes else product.description
+        body = "" if current is None else str(current)
+        code = changes["product_code"] if "product_code" in changes else product.product_code
+        if body.strip():
+            changes["description"] = listing_rules.sync_product_code(
+                body,
+                product.product_code,
+                code,
+                enabled=bool(rules["append_bare_product_code"]),
+            )
+
     for field, value in changes.items():
         setattr(product, field, value)
     if changes:

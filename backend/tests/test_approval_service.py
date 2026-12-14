@@ -409,3 +409,48 @@ def test_storage_bin_stays_editable_after_publishing(
         assert response.status_code == 200, response.text
         assert response.json()["storage_bin"] == value
         assert response.json()["status"] == "PUBLISHED"
+
+
+# --------------------------------------------------------------------------- #
+# P4 copy guardrails (stored data that bypassed the PATCH handler)
+# --------------------------------------------------------------------------- #
+def test_approval_blocks_banned_copy_and_an_unjustified_condition_section(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox)
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    product.description = "Replica band tee."
+    db_session.commit()
+    errors = approval_service.validate_for_approval(db_session, product)
+    assert "Replica" in errors["description"]
+
+    product.description = "Black tee.\n\nCondition: Excellent\n\nClean throughout."
+    product.notes = "no flaws"
+    db_session.commit()
+    errors = approval_service.validate_for_approval(db_session, product)
+    assert "Condition/Flaw section" in errors["description"]
+
+    with pytest.raises(ValidationAppError) as caught:
+        approval_service.approve_product(db_session, seeded.product_id)
+    assert caught.value.code == approval_service.APPROVAL_ERROR_CODE
+    assert "description" in caught.value.details["fields"]
+    assert _status(client, seeded.product_id) == "DRAFT"
+
+
+def test_approval_requires_the_bare_product_code_footer(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox)
+    product = listing_service.get_product(db_session, seeded.product_id)
+    product.description = "Black cotton tee."
+    product.product_code = "774920"
+    db_session.commit()
+
+    errors = approval_service.validate_for_approval(db_session, product)
+
+    assert 'bare product code "774920"' in errors["description"]
+
+    product.description = "Black cotton tee.\n\n774920"
+    db_session.commit()
+    assert approval_service.validate_for_approval(db_session, product) == {}

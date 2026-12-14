@@ -46,6 +46,19 @@ const EMPTY_COUNTS: InventoryCounts = {
   ended: 0,
   sold: 0,
   not_listed: 0,
+  margin: {
+    currency: "GBP",
+    items: 0,
+    cost_known: 0,
+    cost_missing: 0,
+    net_profit_items: 0,
+    gross_cents: 0,
+    fees_cents: 0,
+    postage_cents: 0,
+    cogs_cents: 0,
+    net_profit_cents: null,
+    margin_percent: null,
+  },
 };
 
 const SORT_OPTIONS: { value: InventorySort; label: string }[] = [

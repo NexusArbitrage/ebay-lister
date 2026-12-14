@@ -24,6 +24,9 @@ DEFAULT_CONDITION = "USED_GOOD"
 #: exactly the "Step 5 must work standalone" case the approval rule has to tolerate.
 DEFAULT_CATEGORY_ID = "15687"
 DEFAULT_BRAND = "Screen Stars"
+#: A short, rule-clean description. Approval now validates copy, so every baseline draft needs
+#: one; individual tests overwrite it when they are exercising a guardrail.
+DEFAULT_DESCRIPTION = "Black cotton band tee with a printed graphic. Measures 21in pit to pit."
 
 PRODUCTS = "/api/v1/products"
 
@@ -37,6 +40,7 @@ def make_product(
     condition_code: str | None = DEFAULT_CONDITION,
     category_id: str | None = DEFAULT_CATEGORY_ID,
     brand: str | None = DEFAULT_BRAND,
+    description: str | None = DEFAULT_DESCRIPTION,
     product_code: str | None = None,
     storage_bin: str | None = None,
     notes: str | None = None,
@@ -58,6 +62,7 @@ def make_product(
         "condition_code": condition_code,
         "category_id": category_id,
         "brand": brand,
+        "description": description,
     }
     if storage_bin is not None:
         body["storage_bin"] = storage_bin

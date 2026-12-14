@@ -18,20 +18,23 @@ import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 
 import { ApiError, api } from "../api/client";
-import { aiApi, ebayApi, settingsApi } from "../api/endpoints";
+import { aiApi, ebayApi, pricingApi, settingsApi } from "../api/endpoints";
 import type {
   AppConfigResponse,
   EbayAuthStatus,
   EbayPolicyListResponse,
+  MarginDefaults,
   SeoRulesResponse,
   StatsResponse,
   StorageTestResponse,
 } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
+import { MoneyInput } from "../components/review/MoneyInput";
 import {
   CONDITION_OPTIONS,
   DEFAULT_POSTAGE_PRESET,
   POSTAGE_PRESET_OPTIONS,
+  formatMoney,
 } from "../components/review/reviewOptions";
 
 type LoadState =
@@ -56,6 +59,7 @@ type Action =
   | "rules"
   | "defaults"
   | "presets"
+  | "margin"
   | null;
 
 function message(error: unknown): string {
@@ -287,6 +291,8 @@ export function SettingsPage() {
     rows: [],
   });
   const [newPresetName, setNewPresetName] = useState("");
+  // The margin assumptions, edited on the card below and saved via `PUT /pricing/defaults`.
+  const [marginDraft, setMarginDraft] = useState<MarginDefaults | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -294,13 +300,14 @@ export function SettingsPage() {
 
     const load = async () => {
       try {
-        const [config, stats, auth, policies, rules, settings] = await Promise.all([
+        const [config, stats, auth, policies, rules, settings, margin] = await Promise.all([
           api.config(),
           api.stats(),
           ebayApi.authStatus(controller.signal),
           ebayApi.policies(),
           aiApi.rules(controller.signal),
           settingsApi.list(),
+          pricingApi.defaults(controller.signal),
         ]);
         if (!active) return;
         const defaultsEntry = settings.items.find((item) => item.key === "listing.defaults");
@@ -316,6 +323,7 @@ export function SettingsPage() {
         );
         setDefaultDraft({ ...defaults });
         setPostageDraft(postageDraftFrom(postageEntry?.value));
+        setMarginDraft(margin);
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") return;
         if (active) setState({ status: "error", message: message(error) });
@@ -372,6 +380,43 @@ export function SettingsPage() {
       const count = Object.keys(document.presets as Record<string, unknown>).length;
       return `Postage presets saved — ${count} classes, default "${String(document.default)}".`;
     });
+
+  const updateMargin = (patch: Partial<MarginDefaults>) =>
+    setMarginDraft((current) => (current ? { ...current, ...patch } : current));
+
+  const updateMarginPostage = (
+    preset: string,
+    patch: Partial<MarginDefaults["postage"][number]>,
+  ) =>
+    setMarginDraft((current) =>
+      current
+        ? {
+            ...current,
+            postage: current.postage.map((row) =>
+              row.preset === preset ? { ...row, ...patch } : row,
+            ),
+          }
+        : current,
+    );
+
+  const saveMarginDefaults = () =>
+    runAction("margin", async () => {
+      if (!marginDraft) return "The margin assumptions have not loaded yet.";
+      const saved = await pricingApi.update({
+        currency: marginDraft.currency,
+        final_value_fee_percent: marginDraft.final_value_fee_percent,
+        fixed_fee_cents: marginDraft.fixed_fee_cents,
+        ad_rate_percent: marginDraft.ad_rate_percent,
+        postage: marginDraft.postage.map((row) => ({
+          preset: row.preset,
+          cost_cents: row.cost_cents,
+          charged_cents: row.charged_cents,
+        })),
+      });
+      setMarginDraft(saved);
+      return `Margin assumptions saved — ${saved.final_value_fee_percent}% final value fee plus ${formatMoney(saved.fixed_fee_cents, saved.currency)} per order.`;
+    });
+
 
   const updatePresetRow = (name: string, patch: Partial<PostagePresetDraftRow>) =>
     setPostageDraft((current) => ({
@@ -636,11 +681,14 @@ export function SettingsPage() {
                   <input
                     type="text"
                     value={bannedWords}
-                    placeholder="rep, replica"
+                    placeholder="replica, fake"
                     onChange={(event) => setBannedWords(event.target.value)}
                     className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-800"
                   />
-                  <span className="text-[11px] text-slate-400">Comma separated.</span>
+                  <span className="text-[11px] text-slate-400">
+                    Comma separated. The hard floor — rep, reps, replica, replicas — always
+                    applies and cannot be removed here.
+                  </span>
                 </label>
               </div>
             </Card>
@@ -816,6 +864,107 @@ export function SettingsPage() {
               </div>
             </div>
           </Card>
+          <Card
+            title="Margin assumptions"
+            description="Starting points for the UK margin calculator — eBay's final value fee varies by category, seller type and any promotion, so tune these to this account. Every amount here is used by the review page, the inventory drawer and the KPI totals; nothing is sent to eBay."
+            actions={
+              <Button
+                label={action === "margin" ? "Saving…" : "Save assumptions"}
+                busy={action === "margin"}
+                tone="primary"
+                disabled={!marginDraft}
+                onClick={() => void saveMarginDefaults()}
+              />
+            }
+          >
+            {marginDraft ? (
+              <div className="grid gap-3">
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <label className="grid gap-1">
+                    <span className="text-xs text-slate-600">Final value fee %</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step={0.1}
+                      value={marginDraft.final_value_fee_percent}
+                      onChange={(event) =>
+                        updateMargin({
+                          final_value_fee_percent: Number(event.target.value),
+                        })
+                      }
+                      className="rounded border border-slate-300 px-2 py-1 text-right text-xs tabular-nums"
+                    />
+                  </label>
+                  <label className="grid gap-1">
+                    <span className="text-xs text-slate-600">Fixed fee per order</span>
+                    <MoneyInput
+                      value={marginDraft.fixed_fee_cents}
+                      currency={marginDraft.currency}
+                      onChange={(cents) => updateMargin({ fixed_fee_cents: cents ?? 0 })}
+                    />
+                  </label>
+                  <label className="grid gap-1">
+                    <span className="text-xs text-slate-600">Ad rate % (optional)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step={0.1}
+                      value={marginDraft.ad_rate_percent}
+                      onChange={(event) =>
+                        updateMargin({ ad_rate_percent: Number(event.target.value) })
+                      }
+                      className="rounded border border-slate-300 px-2 py-1 text-right text-xs tabular-nums"
+                    />
+                  </label>
+                </div>
+
+                <div className="hidden gap-2 text-[11px] font-semibold uppercase tracking-wide text-slate-400 sm:grid sm:grid-cols-[1fr_10rem_10rem]">
+                  <span>Parcel class</span>
+                  <span>Cost to you</span>
+                  <span>Charged to buyer</span>
+                </div>
+                {marginDraft.postage.map((row) => (
+                  <div key={row.preset} className="grid items-center gap-2 sm:grid-cols-[1fr_10rem_10rem]">
+                    <span className="flex items-center gap-2 text-xs text-slate-700">
+                      {row.label}
+                      <span className="font-mono text-[11px] text-slate-400">{row.preset}</span>
+                      {row.is_default ? (
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                          default
+                        </span>
+                      ) : null}
+                    </span>
+                    <MoneyInput
+                      value={row.cost_cents}
+                      currency={marginDraft.currency}
+                      onChange={(cents) =>
+                        updateMarginPostage(row.preset, { cost_cents: cents ?? 0 })
+                      }
+                    />
+                    <MoneyInput
+                      value={row.charged_cents}
+                      currency={marginDraft.currency}
+                      onChange={(cents) =>
+                        updateMarginPostage(row.preset, { charged_cents: cents ?? 0 })
+                      }
+                    />
+                  </div>
+                ))}
+
+                <p className="text-[11px] text-slate-400">
+                  Cost is what the parcel costs you to send; charged is the postage the buyer pays.
+                  An item with no COGS shows no profit at all — never a £0.00 margin — until you
+                  type what it cost.
+                </p>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">Loading the margin assumptions…</p>
+            )}
+          </Card>
+
+
 
           <div className="grid gap-4 md:grid-cols-2">
             <Card title="Environment">

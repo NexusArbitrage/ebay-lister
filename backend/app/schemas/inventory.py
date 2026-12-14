@@ -5,21 +5,23 @@ flattened onto it (``state``, ``offer_status``, ``quantity_sold``, the sync stam
 renders :class:`InventoryItemRead`; the drawer opens :class:`InventoryDetail` (the same row plus
 its photos).
 
-``InventoryUpdate`` is the edit surface the drawer posts. It is deliberately *narrower* than
-``ProductUpdate``: it can only touch what eBay can be told about, plus nothing local that eBay
-would not see. A blank price is refused (eBay requires one) and quantity may be ``0`` (that is
-how a listing is marked sold out).
+``InventoryUpdate`` is the edit surface the drawer posts. It covers what eBay can be told about,
+plus the two money fields eBay never sees (the purchase cost and the owner's postage estimate) —
+a COGS is local data, so saving one must cost no eBay call. A blank price is refused (eBay
+requires one) and quantity may be ``0`` (that is how a listing is marked sold out); a blank cost
+is legal and means "not known yet".
 """
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app.db.enums import OfferStatus, ProductStatus
 from app.schemas.common import UtcDatetime
 from app.schemas.photo import PhotoRead
+from app.schemas.pricing import MarginBreakdownRead, MarginSummaryRead
 from app.schemas.product import (
     ConditionStr,
     IdStr,
@@ -29,6 +31,9 @@ from app.schemas.product import (
     TitleStr,
 )
 
+if TYPE_CHECKING:
+    from app.services.pricing import MarginBreakdown
+
 #: The five states the table filters on (derived, never stored — see ``inventory_state``).
 InventoryState = Literal["LIVE", "OUT_OF_STOCK", "ENDED", "SOLD", "NOT_LISTED"]
 
@@ -37,7 +42,12 @@ BinStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
 
 
 class InventoryCounts(BaseModel):
-    """KPI bar numbers: the whole catalogue, not the current page or filter."""
+    """KPI bar numbers: the whole catalogue, not the current page or filter.
+
+    ``margin`` carries the profit totals the bar's second line shows. It sums only the items
+    that have both a price and a COGS and reports how many that was, so the strip can say
+    "across 18 items · 22 still need a cost" instead of pretending an unknown cost is £0.00.
+    """
 
     total: int = 0
     live: int = 0
@@ -45,6 +55,7 @@ class InventoryCounts(BaseModel):
     ended: int = 0
     sold: int = 0
     not_listed: int = 0
+    margin: MarginSummaryRead = Field(default_factory=MarginSummaryRead)
 
 
 class InventoryItemRead(BaseModel):
@@ -72,6 +83,14 @@ class InventoryItemRead(BaseModel):
     currency: str = "USD"
     quantity: int = 0
     quantity_sold: int = 0
+    #: What the item cost to acquire (local only) and the owner's postage estimate. ``None``
+    #: means "not known yet"; ``margin`` below then reports no profit rather than £0.00.
+    cost_cents: int | None = None
+    postage_cost_cents: int | None = None
+    #: The full breakdown (fees, postage, net, margin %, break-even) for this row under the
+    #: stored assumptions. Computed by the route; never ``None`` — a draft simply has null
+    #: money fields inside it.
+    margin: MarginBreakdownRead
 
     # --- eBay identifiers ------------------------------------------------- #
     storage_bin: str | None = None
@@ -100,10 +119,15 @@ class InventoryItemRead(BaseModel):
         cls,
         row: Any,
         *,
+        margin: MarginBreakdown,
         photo_count: int = 0,
         primary_photo_id: int | None = None,
     ) -> InventoryItemRead:
-        """Flatten a service ``InventoryRow`` (product + optional listing) into one model."""
+        """Flatten a service ``InventoryRow`` (product + optional listing) into one model.
+
+        ``margin`` is computed by the caller (one settings read per page, not per row) so the
+        same breakdown can feed both the table cell and the drawer.
+        """
         product = row.product
         listing = row.listing
         return cls(
@@ -125,6 +149,9 @@ class InventoryItemRead(BaseModel):
             currency=product.currency,
             quantity=int(row.quantity),
             quantity_sold=int(listing.quantity_sold or 0) if listing is not None else 0,
+            cost_cents=product.cost_cents,
+            postage_cost_cents=product.postage_cost_cents,
+            margin=MarginBreakdownRead.model_validate(margin),
             storage_bin=product.storage_bin,
             postage_preset=product.postage_preset,
             fulfillment_policy_id=product.fulfillment_policy_id,
@@ -188,6 +215,12 @@ class InventoryUpdate(BaseModel):
     price_cents: Annotated[int, Field(gt=0)] | None = None
     #: ``0`` is legal: it is how a listing is marked sold out (or restocked from it).
     quantity: Annotated[int, Field(ge=0, le=999_999)] | None = None
+
+    #: Local money, never sent to eBay: what the item cost to acquire and what its parcel costs
+    #: to send. ``null`` clears the value back to "unknown" (it is optional data, not a required
+    #: eBay field, so — unlike a blank price — it is not silently ignored).
+    cost_cents: Annotated[int, Field(ge=0, le=100_000_000)] | None = None
+    postage_cost_cents: Annotated[int, Field(ge=0, le=100_000_000)] | None = None
 
     storage_bin: BinStr | None = None
 

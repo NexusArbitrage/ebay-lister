@@ -22,6 +22,10 @@ export interface ListingForm {
   categoryPath: string;
   conditionCode: string;
   priceCents: number | null;
+  /** What the item cost to acquire (local money eBay never sees); null is "not known yet". */
+  costCents: number | null;
+  /** The owner's outbound postage estimate; null inherits the parcel class's rate. */
+  postageCostCents: number | null;
   /** Parcel class from `ebay.postage_presets`; "" means the account's default postage. */
   postagePreset: string;
   /** A raw policy id pinned to this item; "" means the preset decides. */
@@ -51,6 +55,8 @@ export function formFromProduct(product: ProductDetail): ListingForm {
     categoryPath: product.category_path ?? "",
     conditionCode: product.condition_code ?? "",
     priceCents: product.price_cents,
+    costCents: product.cost_cents,
+    postageCostCents: product.postage_cost_cents,
     postagePreset: product.postage_preset ?? "",
     fulfillmentPolicyId: product.fulfillment_policy_id ?? "",
     storageBin: product.storage_bin ?? "",
@@ -74,6 +80,8 @@ export function payloadFromForm(form: ListingForm): ProductUpdatePayload {
     category_path: emptyToNull(form.categoryPath),
     condition_code: emptyToNull(form.conditionCode),
     price_cents: form.priceCents,
+    cost_cents: form.costCents,
+    postage_cost_cents: form.postageCostCents,
     // A cleared parcel class is `null` (inherit), not "" — the API's two-state field.
     postage_preset: emptyToNull(form.postagePreset),
     fulfillment_policy_id: emptyToNull(form.fulfillmentPolicyId),
@@ -95,6 +103,8 @@ export function isDirty(product: ProductDetail, form: ListingForm): boolean {
   if (saved.categoryPath !== form.categoryPath) return true;
   if (saved.conditionCode !== form.conditionCode) return true;
   if (saved.priceCents !== form.priceCents) return true;
+  if (saved.costCents !== form.costCents) return true;
+  if (saved.postageCostCents !== form.postageCostCents) return true;
   if (saved.postagePreset !== form.postagePreset) return true;
   if (saved.fulfillmentPolicyId !== form.fulfillmentPolicyId) return true;
   if (saved.storageBin !== form.storageBin) return true;

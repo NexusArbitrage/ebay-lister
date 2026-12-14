@@ -17,20 +17,24 @@ Nothing here touches the database, the network or FastAPI.
 from __future__ import annotations
 
 import copy
-import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from app.services.listing_rules import (
+    CONDITION_WORDS,
+    DEFAULT_SEO_RULES,
+    DEFAULT_TITLE_MAX_CHARS,
+    SEO_RULES_KEY,
+    effective_banned_words,
+    normalise_seo_rules,
+    sanitize_listing_copy,
+)
 from app.services.vision.base import (
     ITEM_SPECIFICS_SCHEMA,
-    TITLE_HARD_LIMIT,
     ListingContext,
     VisionResult,
     prepare_response_schema,
 )
-
-#: ``app_settings`` key holding the structured SEO rules.
-SEO_RULES_KEY = "listing.seo_rules"
 
 #: Version stamped on ``ai_generations.prompt_version``; bump when the contract changes
 #: (it is part of the input hash, so a bump invalidates every cached draft).
@@ -44,37 +48,8 @@ MAX_PROMPT_ASPECT_VALUES = 15
 #: ``prompt_templates.name`` of the seeded, active template.
 TEMPLATE_NAME = "ebay_listing"
 
-#: Default title length — eBay's own limit. ``seo_rules.title_max_chars`` may lower it.
-DEFAULT_TITLE_MAX_CHARS = TITLE_HARD_LIMIT
-
-#: Canonical rule set. The migration, the startup seed and the renderer all fall back to
-#: this, so a missing or partial ``listing.seo_rules`` row still yields a sane prompt.
-DEFAULT_SEO_RULES: dict[str, Any] = {
-    "title_max_chars": DEFAULT_TITLE_MAX_CHARS,
-    "seo_optimize": True,
-    "forbid_box_mentions": True,
-    "forbid_condition_words_in_description": True,
-    "omit_condition_section_unless_flawed": True,
-    "banned_words": ["rep", "replica"],
-    "append_bare_product_code": True,
-}
-
-#: Condition words that must stay out of the description prose.
-CONDITION_WORDS = (
-    "brand new",
-    "new with tags",
-    "new without tags",
-    "like new",
-    "pre-owned",
-    "preowned",
-    "pre-loved",
-    "used",
-    "excellent condition",
-    "great condition",
-    "good condition",
-    "mint",
-    "flawless",
-)
+#: Canonical rule set lives in :mod:`app.services.listing_rules`; re-exported here so the
+#: Settings service, the startup seed and older call sites keep importing from one place.
 
 SYSTEM_PROMPT = """\
 You are a meticulous eBay listing specialist for a one-person reselling business. Your
@@ -212,43 +187,8 @@ def build_response_schema() -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
-# Rule normalisation
+# Rule instructions
 # --------------------------------------------------------------------------- #
-_BOOL_RULES = (
-    "seo_optimize",
-    "forbid_box_mentions",
-    "forbid_condition_words_in_description",
-    "omit_condition_section_unless_flawed",
-    "append_bare_product_code",
-)
-
-
-def normalise_seo_rules(value: Any) -> dict[str, Any]:
-    """Merge a stored ``listing.seo_rules`` value over :data:`DEFAULT_SEO_RULES`.
-
-    Stored JSON is user-editable, so every field is coerced defensively: a missing or
-    malformed key falls back to its default instead of breaking a generation.
-    """
-    rules = dict(DEFAULT_SEO_RULES)
-    if not isinstance(value, dict):
-        return rules
-
-    title_max = value.get("title_max_chars", rules["title_max_chars"])
-    if isinstance(title_max, int) and not isinstance(title_max, bool):
-        rules["title_max_chars"] = max(20, min(title_max, TITLE_HARD_LIMIT))
-
-    for key in _BOOL_RULES:
-        raw = value.get(key)
-        if isinstance(raw, bool):
-            rules[key] = raw
-
-    banned = value.get("banned_words")
-    if isinstance(banned, list):
-        rules["banned_words"] = [str(word).strip().lower() for word in banned if str(word).strip()]
-
-    return rules
-
-
 def render_rule_instructions(seo_rules: dict[str, Any]) -> str:
     """Turn the rule flags into the bullet list embedded in the user prompt."""
     rules = normalise_seo_rules(seo_rules)
@@ -286,7 +226,7 @@ def render_rule_instructions(seo_rules: dict[str, Any]) -> str:
             "shows a real flaw, and then describe only that flaw."
         )
 
-    banned_words = rules["banned_words"]
+    banned_words = effective_banned_words(rules)
     if banned_words:
         lines.append(
             "- Banned words: never use "
@@ -431,92 +371,44 @@ def render_prompt(template: PromptTemplateLike | None, context: ListingContext) 
 # --------------------------------------------------------------------------- #
 # Deterministic post-processing
 # --------------------------------------------------------------------------- #
-#: ``Product code: 774920`` / ``MPN - 774920`` — the labelled forms we strip before
-#: appending the bare code ourselves (only when the rule asks for it).
-_CODE_LABEL_RE = re.compile(
-    r"(?im)^[^\n]*\b(?:product|item|model|mpn|part)\s*(?:code|number|no\.?)\b[^\n]*$"
-)
-
-_SPACE_TIDY_RE = re.compile(r"[ \t]{2,}")
-_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
-_MULTI_BLANK_RE = re.compile(r"\n{3,}")
-
-
-def _banned_pattern(banned_words: list[str]) -> re.Pattern[str] | None:
-    words = [word for word in banned_words if word]
-    if not words:
-        return None
-    alternation = "|".join(re.escape(word) for word in sorted(words, key=len, reverse=True))
-    return re.compile(rf"\b(?:{alternation})\b", re.IGNORECASE)
-
-
-def _strip_banned(text: str, pattern: re.Pattern[str] | None) -> str:
-    """Remove whole-word matches, then repair the whitespace the removal left behind."""
-    if not pattern or not text:
-        return text
-    cleaned = pattern.sub("", text)
-    cleaned = _SPACE_TIDY_RE.sub(" ", cleaned)
-    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
-    return cleaned.strip()
-
-
-def _clamp_title(title: str, limit: int) -> str:
-    """Trim to ``limit`` on a word boundary so the title never ends mid-word."""
-    collapsed = " ".join(title.split())
-    if len(collapsed) <= limit:
-        return collapsed
-    cut = collapsed[:limit]
-    if " " in cut:
-        cut = cut[: cut.rfind(" ")]
-    return cut.rstrip(" -,:;.!?")
-
-
-def _append_product_code(description: str, code: str) -> str:
-    """Drop any labelled mention of the code, then append it bare at the bottom."""
-    body = _CODE_LABEL_RE.sub("", description)
-    body = _MULTI_BLANK_RE.sub("\n\n", body).strip()
-
-    lines = [line for line in body.splitlines() if line.strip()]
-    if lines and lines[-1].strip().lower() == code.lower():
-        lines.pop()
-    body = "\n".join(lines).strip()
-
-    return f"{body}\n\n{code}" if body else code
+#: Deterministic enforcement lives in :mod:`app.services.listing_rules`; this module only
+#: adapts a :class:`VisionResult` to it.
 
 
 def enforce_listing_rules(
-    result: VisionResult, seo_rules: dict[str, Any], product_code: str | None = None
+    result: VisionResult,
+    seo_rules: dict[str, Any],
+    product_code: str | None = None,
+    *,
+    notes: str | None = None,
+    previous_code: str | None = None,
 ) -> VisionResult:
     """Apply the rules that must hold regardless of what the model produced.
 
     * ``title_max_chars`` — titles are clamped on a word boundary.
-    * ``banned_words`` — removed whole-word, case-insensitively, from title, description
-      and brand.
-    * ``append_bare_product_code`` — the code ends the description with no label; a code
-      the model already wrote itself is removed first so it appears exactly once.
+    * ``banned_words`` — removed whole-word from title, description, brand and item specifics;
+      the legal floor (:data:`HARD_BANNED_WORDS`) is always included.
+    * condition claims and packaging promises — removed from the description.
+    * a Condition/Flaw section — removed unless :func:`notes_report_flaw` is true.
+    * ``append_bare_product_code`` — the code ends the description with no label exactly once.
     """
-    rules = normalise_seo_rules(seo_rules)
-    pattern = _banned_pattern(rules["banned_words"])
-
-    raw_title = result.title
-    title = _clamp_title(_strip_banned(raw_title, pattern), rules["title_max_chars"]) or raw_title
-    description = _strip_banned(result.description, pattern) or result.description.strip()
-
-    code = (product_code or "").strip()
-    if code and rules["append_bare_product_code"]:
-        description = _append_product_code(description, code)
-
-    brand = result.brand
-    if brand is not None:
-        stripped_brand = _strip_banned(brand, pattern).strip(" -,")
-        brand = stripped_brand or None
-
+    cleaned = sanitize_listing_copy(
+        title=result.title,
+        description=result.description,
+        brand=result.brand,
+        item_specifics=result.item_specifics,
+        seo_rules=seo_rules,
+        notes=notes,
+        product_code=product_code,
+        previous_code=previous_code,
+    )
     return VisionResult.model_validate(
         {
             **result.model_dump(),
-            "title": title,
-            "description": description,
-            "brand": brand,
+            "title": cleaned.title,
+            "description": cleaned.description,
+            "brand": cleaned.brand,
+            "item_specifics": cleaned.item_specifics,
         }
     )
 

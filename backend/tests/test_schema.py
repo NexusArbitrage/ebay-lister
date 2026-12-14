@@ -36,6 +36,7 @@ EXPECTED_SETTING_KEYS = {
     "ebay.marketplace",
     "ebay.default_policies",
     "ebay.postage_presets",
+    "pricing.margin_defaults",
     "labels.defaults",
     "ingest.photos",
 }
@@ -146,6 +147,54 @@ def test_seeded_postage_presets_are_readable(engine) -> None:
     assert row.value["default"] == "small_parcel"
     # Every id is blank, so a fresh install ships under the account default.
     assert [preset.inherits_default for preset in postage.presets(row.value)] == [True] * 4
+
+
+def test_seeded_margin_defaults_are_readable(engine) -> None:
+    """The P5 seed must be exactly the document the calculator falls back to (0 network calls)."""
+    from app.db.base import get_session_factory
+    from app.models.settings import AppSetting
+    from app.services import pricing
+    from app.services.ebay import postage
+    from sqlalchemy import select
+
+    with get_session_factory()() as session:
+        row = session.execute(
+            select(AppSetting).where(AppSetting.key == "pricing.margin_defaults")
+        ).scalar_one()
+
+    assert isinstance(row.value, dict)
+    # The migration literal, the module's defaults and the API default are one contract...
+    assert pricing.normalise_margin_defaults(row.value) == pricing.default_margin_defaults()
+    # ...and every parcel class P3 names has a postage assumption to look up.
+    assert sorted(row.value["postage"]) == sorted(
+        name for name, _label in postage.DEFAULT_PRESET_LABELS
+    )
+
+
+def test_cost_columns_are_guarded_against_negative_pence(engine) -> None:
+    """A typo must not store a negative COGS and inflate every margin report.
+
+    Exercised through raw SQL so the guard is the ``CHECK`` constraint, not the API schema: a
+    future code path that writes the column directly still cannot persist ``-1``.
+    """
+    from app.db.base import session_scope
+    from app.models.product import Product
+    from app.models.sku import Sku
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    with session_scope() as db:
+        sku = Sku(code="SKU-COGS", prefix="SKU", sequence_number=990001)
+        db.add(sku)
+        db.flush()
+        db.add(Product(sku_id=sku.id, sku_code="SKU-COGS"))
+
+    for column in ("cost_cents", "postage_cost_cents"):
+        with pytest.raises(IntegrityError):
+            with session_scope() as db:
+                db.execute(
+                    text(f"UPDATE products SET {column} = -1 WHERE sku_code = 'SKU-COGS'")
+                )
 
 
 def test_migration_seed_is_idempotent(engine, alembic_cfg) -> None:

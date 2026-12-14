@@ -58,6 +58,13 @@ class Product(Base):
     condition_code: Mapped[str | None] = mapped_column(sa.String(64))
     condition_description: Mapped[str | None] = mapped_column(sa.Text)
     price_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    #: What the item cost to acquire (COGS), in the same minor unit as ``price_cents``.
+    #: Local-only and nullable on purpose: ``NULL`` is "not known yet", and no total may read
+    #: it as £0.00 (see ``app.services.pricing``).
+    cost_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    #: The owner's outbound postage *cost* estimate. ``NULL`` inherits the parcel class's
+    #: ``cost_cents`` from ``app_settings['pricing.margin_defaults']``.
+    postage_cost_cents: Mapped[int | None] = mapped_column(sa.Integer)
     currency: Mapped[str] = mapped_column(
         sa.String(3), nullable=False, default="USD", server_default="USD"
     )
@@ -128,6 +135,16 @@ class Product(Base):
         sa.CheckConstraint(
             "price_cents IS NULL OR price_cents >= 0",
             name="ck_products_price_cents_non_negative",
+        ),
+        #: A cost is money too: a negative COGS is a typo, and a stored negative would inflate
+        #: every margin report. ``NULL`` stays legal — that is "unknown".
+        sa.CheckConstraint(
+            "cost_cents IS NULL OR cost_cents >= 0",
+            name="ck_products_cost_cents_non_negative",
+        ),
+        sa.CheckConstraint(
+            "postage_cost_cents IS NULL OR postage_cost_cents >= 0",
+            name="ck_products_postage_cost_cents_non_negative",
         ),
         #: Sold-out is a storable state (0), not an invalid one: eBay reports a depleted
         #: inventory item and the inventory tab must be able to record it. "Never publish a

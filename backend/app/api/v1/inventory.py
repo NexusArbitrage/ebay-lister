@@ -26,7 +26,6 @@ from app.schemas.inventory import (
     DispatchPickList,
     DispatchPickRead,
     DispatchPickResponse,
-    InventoryCounts,
     InventoryDetail,
     InventoryEditResponse,
     InventoryEndResponse,
@@ -62,13 +61,15 @@ def _primary_photo_id(photos: list[Photo]) -> int | None:
 
 
 def _detail(db: DbSession, product_id: int, settings: Any) -> InventoryDetail:
-    """One row plus its listing photos, in two reads."""
+    """One row plus its listing photos and its margin, in three reads."""
     row = inventory_service.get_inventory_row(
         db, product_id, marketplace_id=settings.ebay_marketplace_id
     )
+    margin = inventory_service.margin_breakdowns(db, [row])[0]
     detail = listing_service.get_product_detail(db, product_id)
     item = InventoryItemRead.from_row(
         row,
+        margin=margin,
         photo_count=detail.active_photo_count,
         primary_photo_id=_primary_photo_id(detail.photos),
     )
@@ -144,7 +145,7 @@ def list_inventory(
     page_size: PageSizeQuery = inventory_service.DEFAULT_PAGE_SIZE,
 ) -> InventoryPage:
     """Searchable, filterable stock table plus the KPI counts (which ignore the filters)."""
-    rows, total, counts = inventory_service.list_inventory(
+    page_rows = inventory_service.list_inventory(
         db,
         q=q,
         state=state,
@@ -154,21 +155,24 @@ def list_inventory(
         marketplace_id=settings.ebay_marketplace_id,
     )
 
-    summaries = listing_service.summarise(db, [row.product for row in rows])
+    summaries = listing_service.summarise(db, [row.product for row in page_rows.rows])
     items = [
         InventoryItemRead.from_row(
             row,
+            margin=margin,
             photo_count=summary.active_photo_count,
             primary_photo_id=summary.primary_photo_id,
         )
-        for row, summary in zip(rows, summaries, strict=True)
+        for row, margin, summary in zip(
+            page_rows.rows, page_rows.margins, summaries, strict=True
+        )
     ]
     return InventoryPage(
         items=items,
-        total=total,
+        total=page_rows.total,
         page=page,
         page_size=page_size,
-        counts=InventoryCounts.model_validate(counts),
+        counts=page_rows.counts,
     )
 
 
@@ -243,7 +247,11 @@ def get_inventory_item(
     summary="Edit a listing (1 call for price/quantity, 2 for copy)",
     responses={
         404: {"description": "No such product"},
-        422: {"description": "Invalid field value, or no changes at all"},
+        422: {
+            "description": (
+                "Invalid field value, copy that breaks the listing guardrails, or no changes"
+            )
+        },
         502: {"description": "eBay rejected the write; its errors are in details.errors"},
     },
 )
