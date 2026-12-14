@@ -80,7 +80,7 @@ class InventoryItemRead(BaseModel):
 
     # --- Stock / price ---------------------------------------------------- #
     price_cents: int | None = None
-    currency: str = "USD"
+    currency: str = "GBP"
     quantity: int = 0
     quantity_sold: int = 0
     #: What the item cost to acquire (local only) and the owner's postage estimate. ``None``

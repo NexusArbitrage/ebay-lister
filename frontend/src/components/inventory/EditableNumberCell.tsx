@@ -50,7 +50,7 @@ export function EditableNumberCell({
   value,
   onCommit,
   mode,
-  currency = "USD",
+  currency = "GBP",
   disabled = false,
   label,
 }: EditableNumberCellProps) {

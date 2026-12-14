@@ -141,7 +141,7 @@ class ProductListing(Base):
     )
     price_cents: Mapped[int | None] = mapped_column(sa.Integer)
     currency: Mapped[str] = mapped_column(
-        sa.String(3), nullable=False, default="USD", server_default="USD"
+        sa.String(3), nullable=False, default="GBP", server_default="GBP"
     )
     listed_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     sold_at: Mapped[datetime | None] = mapped_column(sa.DateTime)

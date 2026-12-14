@@ -180,7 +180,7 @@ export function conditionOptionsWithSelection(
 }
 
 /** `2450, "USD"` → `"$24.50"`; falls back to a plain pair for unusual currencies. */
-export function formatMoney(cents: number | null, currency = "USD"): string {
+export function formatMoney(cents: number | null, currency = "GBP"): string {
   if (cents === null || cents === undefined) return "—";
   const amount = cents / 100;
   try {

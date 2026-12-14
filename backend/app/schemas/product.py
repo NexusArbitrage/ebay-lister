@@ -69,7 +69,7 @@ class ProductRead(BaseModel):
     #: "not known yet" — the margin report says so rather than reading it as £0.00.
     cost_cents: int | None = None
     postage_cost_cents: int | None = None
-    currency: str = "USD"
+    currency: str = "GBP"
     quantity: int = 1
 
     # --- Physical storage / eBay identifiers -----------------------------
@@ -154,7 +154,7 @@ class ProductListItem(BaseModel):
     category_name: str | None = None
     condition_code: str | None = None
     price_cents: int | None = None
-    currency: str = "USD"
+    currency: str = "GBP"
     storage_bin: str | None = None
 
     photo_count: int = 0

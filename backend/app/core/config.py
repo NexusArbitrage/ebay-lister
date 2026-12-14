@@ -185,7 +185,7 @@ class Settings(BaseSettings):
     ebay_category_tree_id: str = "0"
     ebay_listing_format: str = "fixed_price"
     ebay_default_condition: str = "USED_GOOD"
-    ebay_default_currency: str = "USD"
+    ebay_default_currency: str = "GBP"
     ebay_bulk_chunk_size: int = 25
     ebay_client_id: str = ""
     ebay_client_secret: str = ""

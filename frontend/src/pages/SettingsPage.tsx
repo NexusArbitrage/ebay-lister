@@ -709,7 +709,7 @@ export function SettingsPage() {
                   <span className="text-xs text-slate-600">Currency</span>
                   <input
                     type="text"
-                    value={String(defaultDraft.currency ?? "USD")}
+                    value={String(defaultDraft.currency ?? "GBP")}
                     maxLength={3}
                     onChange={(event) =>
                       setDefaultDraft((current) => ({

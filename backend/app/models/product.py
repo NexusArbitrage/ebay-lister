@@ -66,7 +66,7 @@ class Product(Base):
     #: ``cost_cents`` from ``app_settings['pricing.margin_defaults']``.
     postage_cost_cents: Mapped[int | None] = mapped_column(sa.Integer)
     currency: Mapped[str] = mapped_column(
-        sa.String(3), nullable=False, default="USD", server_default="USD"
+        sa.String(3), nullable=False, default="GBP", server_default="GBP"
     )
     quantity: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=1, server_default=sa.text("1")
