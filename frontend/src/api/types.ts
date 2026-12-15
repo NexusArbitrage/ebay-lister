@@ -464,6 +464,21 @@ export interface ProductUpdatePayload {
   notes?: string | null;
 }
 
+/** Body for `POST /products/bins/assign`: bulk put-away (local only, 0 eBay calls). */
+export interface BinAssignPayload {
+  product_ids: number[];
+  /** Send `null` to clear; the key is required so an omission can never clear by accident. */
+  storage_bin: string | null;
+}
+
+export interface BinAssignResponse {
+  /** Canonical bin the products now hold (`null` = cleared). */
+  storage_bin: string | null;
+  updated_ids: number[];
+  /** Ids that already held that canonical bin and kept their timestamp. */
+  unchanged_ids: number[];
+}
+
 export type AiGenerationStatus = "PENDING" | "RUNNING" | "SUCCESS" | "ERROR";
 export type AiTrigger = "PIPELINE" | "MANUAL" | "BULK" | "RETRY";
 
@@ -1078,7 +1093,8 @@ export type InventorySort =
   | "title"
   | "price"
   | "quantity"
-  | "sku";
+  | "sku"
+  | "bin";
 
 
 /** KPI bar numbers: the whole catalogue, not the current page or filter. */

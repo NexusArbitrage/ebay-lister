@@ -9,6 +9,8 @@ import { API_BASE_URL, request } from "./client";
 import type {
   AiGeneration,
   AiJob,
+  BinAssignPayload,
+  BinAssignResponse,
   DispatchPickList,
   DispatchPickResponse,
   GenerateResponse,
@@ -227,6 +229,7 @@ export interface ProductListQuery extends PageQuery {
   status?: ProductStatus | "ALL";
   q?: string;
   storageBin?: string;
+  hasBin?: boolean;
   hasAi?: boolean;
   sort?: "oldest" | "newest" | "updated" | "title" | "price";
 }
@@ -239,6 +242,7 @@ export const productApi = {
     status = "ALL",
     q,
     storageBin,
+    hasBin,
     hasAi,
     sort = "oldest",
   }: ProductListQuery = {}): Promise<ProductPage> =>
@@ -249,10 +253,18 @@ export const productApi = {
         status: status === "ALL" ? undefined : status,
         q,
         storage_bin: storageBin,
+        has_bin: hasBin === undefined ? undefined : String(hasBin),
         has_ai: hasAi === undefined ? undefined : String(hasAi),
         sort,
       })}`,
     ),
+
+  /** Distinct storage bins in natural shelf order (local read, 0 eBay calls). */
+  bins: (): Promise<string[]> => request<string[]>("/products/bins"),
+
+  /** Bulk put-away/relocation: set (or clear with `null`) the bin on many products. */
+  assignBins: (payload: BinAssignPayload): Promise<BinAssignResponse> =>
+    request<BinAssignResponse>("/products/bins/assign", { method: "POST", body: payload }),
 
   /** Full draft: every column, ordered photos, excluded photos, latest AI attempt. */
   get: (productId: number): Promise<ProductDetail> =>
@@ -375,6 +387,8 @@ const INVENTORY_SYNC_TIMEOUT_MS = 180_000;
 export interface InventoryListQuery extends PageQuery {
   q?: string;
   state?: InventoryState | "ALL";
+  storageBin?: string;
+  hasBin?: boolean;
   sort?: InventorySort;
 }
 
@@ -391,6 +405,8 @@ export const inventoryApi = {
     pageSize = 25,
     q,
     state = "ALL",
+    storageBin,
+    hasBin,
     sort = "updated",
   }: InventoryListQuery = {}): Promise<InventoryPage> =>
     request<InventoryPage>(
@@ -399,6 +415,8 @@ export const inventoryApi = {
         page_size: pageSize,
         q,
         state: state === "ALL" ? undefined : state,
+        storage_bin: storageBin,
+        has_bin: hasBin === undefined ? undefined : String(hasBin),
         sort,
       })}`,
     ),

@@ -28,6 +28,10 @@ interface QueueSidebarProps {
   statusFilter: StatusFilter;
   search: string;
   storageBin: string;
+  /** `has_bin=false`: only items with no bin yet ("not put away"). */
+  unassignedOnly: boolean;
+  /** Known bins for the Bin input's autocomplete (owned by the page, 0 eBay calls). */
+  binOptions: string[];
   selectedId: number | null;
   loading: boolean;
   busy: boolean;
@@ -35,6 +39,7 @@ interface QueueSidebarProps {
   onStatusFilterChange: (status: StatusFilter) => void;
   onSearchChange: (value: string) => void;
   onStorageBinChange: (value: string) => void;
+  onUnassignedOnlyChange: (value: boolean) => void;
   onSelect: (productId: number) => void;
   onPageChange: (page: number) => void;
   onBulkGenerate: () => void;
@@ -49,6 +54,8 @@ export function QueueSidebar({
   statusFilter,
   search,
   storageBin,
+  unassignedOnly,
+  binOptions,
   selectedId,
   loading,
   busy,
@@ -56,6 +63,7 @@ export function QueueSidebar({
   onStatusFilterChange,
   onSearchChange,
   onStorageBinChange,
+  onUnassignedOnlyChange,
   onSelect,
   onPageChange,
   onBulkGenerate,
@@ -113,12 +121,30 @@ export function QueueSidebar({
             <input
               type="text"
               value={storageBin}
+              list="queue-bin-options"
+              maxLength={64}
+              disabled={unassignedOnly}
               placeholder="BIN-A3"
               onChange={(event) => onStorageBinChange(event.target.value)}
-              className="rounded-lg border border-slate-300 px-2 py-1.5 text-sm text-slate-800 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
+              className="rounded-lg border border-slate-300 px-2 py-1.5 text-sm uppercase text-slate-800 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100 disabled:bg-slate-50 disabled:text-slate-400"
             />
+            <datalist id="queue-bin-options">
+              {binOptions.map((bin) => (
+                <option key={bin} value={bin} />
+              ))}
+            </datalist>
           </label>
         </div>
+
+        <label className="flex items-center gap-2 text-xs font-medium text-slate-600">
+          <input
+            type="checkbox"
+            checked={unassignedOnly}
+            onChange={(event) => onUnassignedOnlyChange(event.target.checked)}
+          />
+          Unassigned only
+          <span className="font-normal text-slate-400">(no bin yet)</span>
+        </label>
       </div>
 
       <button

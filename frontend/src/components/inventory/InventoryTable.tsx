@@ -1,17 +1,22 @@
 /**
  * The inventory table.
  *
- * One row per tracked product, with the two things an operator changes most often — price and
- * quantity — editable in place. Everything else is a read: the state pill (derived, never
- * stored), the offer ids the row is keyed by, and when eBay last agreed with us.
+ * One row per tracked product, with the things an operator changes most often editable in
+ * place: price and quantity (1 eBay call each) and the storage bin (local, 0 calls). Everything
+ * else is a read: the state pill (derived, never stored), the offer ids the row is keyed by,
+ * and when eBay last agreed with us.
  *
  * Inline edits commit one field at a time on purpose: `PATCH /inventory/{id}` with only
  * `price_cents`/`quantity` costs exactly one eBay call, while the drawer's full save costs two.
+ * A bin edit goes through `PATCH /products/{id}` and never touches eBay.
+ *
+ * The checkbox column drives the page-scoped bulk put-away bar above the table.
  */
 
 import { productApi } from "../../api/endpoints";
 import type { InventoryItem, InventoryUpdatePayload } from "../../api/types";
 import { formatMoney } from "../review/reviewOptions";
+import { EditableBinCell } from "./EditableBinCell";
 import { EditableNumberCell } from "./EditableNumberCell";
 import { STATE_LABELS, STATE_TONES } from "./stateStyles";
 
@@ -77,25 +82,48 @@ function endable(item: InventoryItem): boolean {
 interface InventoryTableProps {
   items: InventoryItem[];
   busyProductId: number | null;
+  /** Product ids ticked on this page (page-scoped bulk put-away). */
+  selectedIds: ReadonlySet<number>;
+  /** Id of the page's `<datalist>` of known bins. */
+  binListId: string;
+  onToggleSelect: (productId: number, selected: boolean) => void;
+  onToggleSelectAll: (selected: boolean) => void;
   onOpen: (item: InventoryItem) => void;
   onInlineUpdate: (item: InventoryItem, patch: InventoryUpdatePayload) => void;
+  onInlineBinUpdate: (item: InventoryItem, storageBin: string | null) => void;
   onEnd: (item: InventoryItem) => void;
 }
 
 export function InventoryTable({
   items,
   busyProductId,
+  selectedIds,
+  binListId,
+  onToggleSelect,
+  onToggleSelectAll,
   onOpen,
   onInlineUpdate,
+  onInlineBinUpdate,
   onEnd,
 }: InventoryTableProps) {
+  const allSelected =
+    items.length > 0 && items.every((item) => selectedIds.has(item.product_id));
   return (
     <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-sm">
-      <table className="w-full min-w-[960px] text-sm">
+      <table className="w-full min-w-[1040px] text-sm">
         <thead className="bg-slate-50 text-left text-[11px] uppercase tracking-wide text-slate-500">
           <tr>
+            <th className="w-8 px-2 py-2">
+              <input
+                type="checkbox"
+                aria-label="Select all rows on this page"
+                checked={allSelected}
+                onChange={(event) => onToggleSelectAll(event.target.checked)}
+              />
+            </th>
             <th className="px-3 py-2 font-medium">Item</th>
             <th className="px-3 py-2 font-medium">State</th>
+            <th className="px-3 py-2 font-medium">Bin</th>
             <th className="px-3 py-2 text-right font-medium">Price</th>
             <th className="px-3 py-2 text-right font-medium">Qty</th>
             <th className="px-3 py-2 text-right font-medium">Margin</th>
@@ -109,13 +137,22 @@ export function InventoryTable({
           {items.map((item) => {
             const busy = busyProductId === item.product_id;
             const editable = item.state !== "NOT_LISTED";
+            const selected = selectedIds.has(item.product_id);
             return (
               <tr
                 key={item.product_id}
                 className={`border-t border-slate-100 ${
-                  busy ? "opacity-60" : "hover:bg-slate-50"
+                  busy ? "opacity-60" : selected ? "bg-brand-50/40" : "hover:bg-slate-50"
                 }`}
               >
+                <td className="px-2 py-2">
+                  <input
+                    type="checkbox"
+                    aria-label={`Select ${item.sku_code}`}
+                    checked={selected}
+                    onChange={(event) => onToggleSelect(item.product_id, event.target.checked)}
+                  />
+                </td>
                 <td className="max-w-[280px] px-3 py-2">
                   <div className="flex items-center gap-2">
                     {item.primary_photo_id ? (
@@ -141,7 +178,6 @@ export function InventoryTable({
                       </button>
                       <p className="truncate font-mono text-[11px] text-slate-400">
                         {item.sku_code}
-                        {item.storage_bin ? ` · bin ${item.storage_bin}` : ""}
                       </p>
                     </div>
                   </div>
@@ -152,6 +188,15 @@ export function InventoryTable({
                   >
                     {STATE_LABELS[item.state]}
                   </span>
+                </td>
+                <td className="w-28 px-2 py-2">
+                  <EditableBinCell
+                    value={item.storage_bin}
+                    disabled={busy}
+                    label={`Storage bin for ${item.sku_code}`}
+                    listId={binListId}
+                    onCommit={(storageBin) => onInlineBinUpdate(item, storageBin)}
+                  />
                 </td>
 
                 <td className="w-28 px-2 py-2">
@@ -231,9 +276,10 @@ export function InventoryTable({
         </tbody>
       </table>
       <p className="border-t border-slate-100 px-3 py-2 text-[11px] text-slate-400">
-        Price and quantity cells save in one eBay call. Everything else is edited in the drawer,
-        which costs two: the inventory item is replaced, then the offer. A purchase cost is local
-        money — saving one alone costs nothing.
+        Price and quantity cells save in one eBay call. The bin cell is local data — moving or
+        clearing a shelf label costs nothing and works in every status. Everything else is edited
+        in the drawer, which costs two: the inventory item is replaced, then the offer. A
+        purchase cost is local money — saving one alone costs nothing.
       </p>
     </div>
   );

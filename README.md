@@ -166,9 +166,11 @@ data/
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/api/v1/products` | filter `status`, `q`, `storage_bin`, `has_ai`, `sort`, paginate (archived hidden unless asked for) |
+| GET | `/api/v1/products` | filter `status`, `q`, `storage_bin` (exact, trimmed/upper-cased), `has_bin` (`false` = unassigned), `has_ai`, `sort`, paginate (archived hidden unless asked for) |
 | GET | `/api/v1/products/{product_id}` | full draft: every column + ordered photos + excluded photos + latest AI attempt |
 | PATCH | `/api/v1/products/{product_id}` | partial edit (`title`, `description`, `brand`, `product_code`, taxonomy, `item_specifics`, price, condition, `storage_bin`, `notes`) |
+| GET | `/api/v1/products/bins` | distinct storage bins, canonicalised (`UPPER(TRIM(storage_bin))`) and in natural shelf order (`A-2` before `A-10`) |
+| POST | `/api/v1/products/bins/assign` | `{product_ids (1–500), storage_bin}` (`null` clears) → bulk put-away/relocation; all-or-nothing (`404` with `details.missing_ids`), 0 eBay calls, any status |
 | PUT | `/api/v1/products/{product_id}/photos/order` | `{photo_ids}` → new `sort_index`; index 0 becomes primary |
 | POST | `/api/v1/products/{product_id}/photos/{photo_id}/exclude` | drop a photo, promoting the next one when the primary goes |
 | POST | `/api/v1/products/{product_id}/photos/{photo_id}/restore` | put it back at the end (the QR label photo is refused) |
@@ -219,13 +221,13 @@ data/
 
 | Method | Path | Purpose | eBay calls |
 |---|---|---|---|
-| GET | `/api/v1/inventory` | `?q=&state=&sort=&page=&page_size=` → rows + KPI counts for every derived state | 0 |
+| GET | `/api/v1/inventory` | `?q=&state=&storage_bin=&has_bin=&sort=&page=&page_size=` → rows + KPI counts for every derived state (`sort=bin` = natural shelf order, unassigned last) | 0 |
 | GET | `/api/v1/inventory/{product_id}` | one row plus its listing photos (the drawer) | 0 |
-| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → inventory item + offer; `cost_cents`/`postage_cost_cents` are local money → nothing sent | 1, 2 or 0 |
+| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → inventory item + offer; `storage_bin`/`cost_cents`/`postage_cost_cents` are local data → nothing sent | 1, 2 or 0 |
 | POST | `/api/v1/inventory/{product_id}/end` | withdraw the offer; product → `ENDED` with an audit row (`409` when already ended/sold) | 1 |
 | POST | `/api/v1/inventory/sync` | reconcile every listing: item pages, one offer lookup per SKU, order pages | `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` |
 | POST | `/api/v1/inventory/{product_id}/sync` | reconcile one listing | 3 |
-| GET | `/api/v1/inventory/dispatch` | the open picks (one row per order and SKU, oldest parcel first) + `total`/`units`/`orders`/`short` | 0 |
+| GET | `/api/v1/inventory/dispatch` | the open picks (one row per order and SKU, shelf-walk order: natural bin order, unassigned last, oldest parcel first inside a bin) + `total`/`units`/`orders`/`short` | 0 |
 | POST | `/api/v1/inventory/dispatch/{unit_id}/pick` | stamp `picked_at`; idempotent (`already_picked`) and reports `remaining` | 0 |
 
 **Settings (Step 6)**
@@ -543,6 +545,15 @@ inventory tab pulls eBay's state back and lets you edit a live listing without l
 **Reads are free.** The table, the KPI bar and the drawer are one scan of `products` +
 `product_listings` — 0 eBay calls, so search, filter and re-open as often as you like.
 
+**Bins are local, free and editable in every status.** `storage_bin` is normalised on every
+write (`" bin-a3 "` → `"BIN-A3"`, blank/whitespace clears it to `NULL`), and the same rule
+drives the exact-bin and `has_bin=false` ("Unassigned") filters. The table has an inline bin
+cell, a page-scoped checkbox column with a bulk **Put away / Clear bin** bar (one
+`POST /products/bins/assign` call), a bin filter, and `Bin (shelf order)` sorting: natural
+order (`A-2` before `A-10`, mixed numeric/alpha schemes compared by tagged tokens) with
+unassigned last. Every bin write is 0 eBay calls and never changes status or writes history.
+The review queue's sidebar has the same bin autocomplete plus an **Unassigned only** filter.
+
 **Writes are priced, and the response says so.**
 
 | Action | eBay calls | What happens |
@@ -560,8 +571,10 @@ inventory tab pulls eBay's state back and lets you edit a live listing without l
 **The dispatch pick list answers a different question.** `quantity_sold` says *that* units sold;
 `dispatch_units` says *which parcel is still on the shelf*. One row per `(eBay order, SKU)` — eBay
 sometimes splits the same SKU across two line items, and the picker still walks to the bin once, so
-they are summed. `GET /inventory/dispatch` returns the unpicked rows oldest-parcel-first with the
-SKU, the title, `storage_bin`, `to_pick` and `available`; `POST .../pick` stamps the row and is
+they are summed. `GET /inventory/dispatch` returns the unpicked rows in shelf-walk order — natural
+bin order, unassigned (including whitespace-only labels) last, oldest parcel first inside a bin —
+with the SKU, the title, `storage_bin`, `to_pick` and `available`; the pick list adds a heading
+each time the bin changes; `POST .../pick` stamps the row and is
 idempotent (a double tap on a phone with no signal keeps the first moment). `picked_at` is a stamp,
 not a delete, so a later sync can never put a pulled unit back on the list, and `available` is read
 from the product's current quantity at request time — never stored — so this table and the stock
@@ -792,8 +805,11 @@ before the first label from the orphan tray on `/ingest`.
 - Listings are **fixed-price, quantity 1** (unique physical items).
 - Category comes from the cached category tree; item aspects and the category's allowed
   condition grades are fetched on demand (once per category).
-- `storage_bin` is optional and **local only** — it is never sent to eBay. The same is true of
-  `cost_cents` and `postage_cost_cents`: they price a sale and never reach a listing.
+- `storage_bin` is optional and **local only** — it is never sent to eBay. It is normalised to
+  uppercase (whitespace-only counts as unassigned), capped at 64 characters, editable in every
+  status (including sold/archived), and ordered naturally (`A-2` before `A-10`) with unassigned
+  last. The same is true of `cost_cents` and `postage_cost_cents`: they price a sale and never
+  reach a listing.
 - Comps are free for sold data (a browser link to eBay UK's completed search) and one Browse call
   for active asking prices — Browse is Limited Release, so it may simply be unavailable.
 

@@ -15,18 +15,20 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app.db.enums import AiGenerationStatus, AiTrigger, ProductStatus, StatusActor
-from app.schemas.common import UtcDatetime
+from app.schemas.common import BinStr, UtcDatetime
 from app.schemas.photo import PhotoRead
 
 #: eBay caps a listing title at 80 characters — reject longer drafts at the door.
 TITLE_MAX_CHARS = 80
+
+#: Largest bulk put-away a single request may name (the UI selects page-scoped, so far less).
+MAX_BIN_ASSIGN_BATCH = 500
 
 #: Reusable constrained strings (kept as aliases so the field list stays readable).
 TitleStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=TITLE_MAX_CHARS)]
 ShortStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]
 IdStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=32)]
 ConditionStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
-BinStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
 #: A postage preset name (``small_parcel``). Lower-cased so a capitalised form still matches
 #: the ``app_settings['ebay.postage_presets']`` keys instead of reading as "unknown preset".
 PresetStr = Annotated[
@@ -205,6 +207,27 @@ class ProductPage(BaseModel):
     total: int
     page: int
     page_size: int
+
+
+class BinAssignRequest(BaseModel):
+    """Body for ``POST /api/v1/products/bins/assign`` — bulk put-away/relocation.
+
+    ``storage_bin`` is required (send ``null`` to clear): an omitted key must not silently
+    clear every selected shelf label. Duplicate ids are de-duplicated by the service.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    product_ids: list[int] = Field(min_length=1, max_length=MAX_BIN_ASSIGN_BATCH)
+    storage_bin: BinStr
+
+
+class BinAssignResponse(BaseModel):
+    """What the bulk put-away changed: the canonical bin plus the ids on either side."""
+
+    storage_bin: str | None = None
+    updated_ids: list[int] = Field(default_factory=list)
+    unchanged_ids: list[int] = Field(default_factory=list)
 
 
 class AiGenerationSummary(BaseModel):

@@ -16,10 +16,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.db.enums import OfferStatus, ProductStatus
-from app.schemas.common import UtcDatetime
+from app.schemas.common import BinStr, UtcDatetime
 from app.schemas.photo import PhotoRead
 from app.schemas.pricing import MarginBreakdownRead, MarginSummaryRead
 from app.schemas.product import (
@@ -36,9 +36,6 @@ if TYPE_CHECKING:
 
 #: The five states the table filters on (derived, never stored — see ``inventory_state``).
 InventoryState = Literal["LIVE", "OUT_OF_STOCK", "ENDED", "SOLD", "NOT_LISTED"]
-
-#: A storage bin / shelf label is local only, so it stays editable but never reaches eBay.
-BinStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
 
 
 class InventoryCounts(BaseModel):

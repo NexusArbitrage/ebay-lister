@@ -37,7 +37,10 @@ import { useConditionOptions } from "../review/useConditionOptions";
 import { usePostagePresets } from "../review/usePostagePresets";
 import { CompsPanel } from "../pricing/CompsPanel";
 import { MarginPanel } from "../pricing/MarginPanel";
+import { useStorageBins } from "../../hooks/useStorageBins";
 import { STATE_LABELS, STATE_TONES } from "./stateStyles";
+
+const BIN_LIST_ID = "drawer-bin-options";
 
 interface FormState {
   title: string;
@@ -58,6 +61,8 @@ interface FormState {
   postagePreset: string;
   /** A raw policy id pinned to this item; "" means the parcel class decides. */
   fulfillmentPolicyId: string;
+  /** Local shelf label (never sent to eBay); "" clears it. */
+  storageBin: string;
 }
 
 const EMPTY_FORM: FormState = {
@@ -75,6 +80,7 @@ const EMPTY_FORM: FormState = {
   postageCostCents: null,
   postagePreset: "",
   fulfillmentPolicyId: "",
+  storageBin: "",
 };
 
 /** Field messages the API put in `details.fields` (its per-input 422 map), if any. */
@@ -123,6 +129,7 @@ function toForm(item: InventoryDetail): FormState {
     postageCostCents: item.postage_cost_cents,
     postagePreset: item.postage_preset ?? "",
     fulfillmentPolicyId: item.fulfillment_policy_id ?? "",
+    storageBin: item.storage_bin ?? "",
   };
 }
 
@@ -172,6 +179,11 @@ function buildPatch(form: FormState, item: InventoryDetail): InventoryUpdatePayl
   const policyId = emptyToNull(form.fulfillmentPolicyId);
   if (policyId !== (item.fulfillment_policy_id ?? null)) patch.fulfillment_policy_id = policyId;
 
+  // Local shelf label: normalised like the API does (trim → upper-case → blank clears) and
+  // costing 0 eBay calls, so a typo-cased re-entry of the stored label is not a change.
+  const storageBin = emptyToNull(form.storageBin.trim().toUpperCase());
+  if (storageBin !== (item.storage_bin ?? null)) patch.storage_bin = storageBin;
+
   return patch;
 }
 
@@ -213,6 +225,7 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
   const [busy, setBusy] = useState<Busy>(null);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const { bins, refresh: refreshBins } = useStorageBins();
 
   const load = useCallback(async (id: number) => {
     setLoading(true);
@@ -298,6 +311,7 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
       if (response.details_updated) parts.push("Inventory item and offer replaced.");
       if (response.price_quantity_updated) parts.push("Price/quantity updated.");
       setMessage({ tone: "ok", text: [...parts, ...response.warnings].join(" ") });
+      if (patch.storage_bin !== undefined) refreshBins();
       onSaved(response.item, response.ebay_calls);
     } catch (error) {
       setMessage({ tone: "error", text: errorMessage(error) });
@@ -498,6 +512,27 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
                     onChange={(event) => update("categoryPath", event.target.value)}
                     className={INPUT_CLASS}
                   />
+                </Field>
+
+                <Field
+                  label="Storage bin"
+                  hint="Local only — never sent to eBay, editable in every status. Uppercase; blank clears."
+                >
+                  <>
+                    <input
+                      value={form.storageBin}
+                      list={BIN_LIST_ID}
+                      maxLength={64}
+                      placeholder="BIN-A3"
+                      onChange={(event) => update("storageBin", event.target.value)}
+                      className={`${INPUT_CLASS} uppercase`}
+                    />
+                    <datalist id={BIN_LIST_ID}>
+                      {bins.map((bin) => (
+                        <option key={bin} value={bin} />
+                      ))}
+                    </datalist>
+                  </>
                 </Field>
 
                 <div className="grid gap-3 sm:grid-cols-2">

@@ -32,6 +32,8 @@ interface ListingEditorProps {
   fieldErrors: Record<string, string>;
   history: StatusHistoryEntry[];
   generations: AiGeneration[];
+  /** Known bins for the Storage bin input's autocomplete (owned by the page). */
+  binOptions: string[];
   busy: boolean;
   saving: boolean;
   generating: boolean;
@@ -62,6 +64,7 @@ export function ListingEditor({
   fieldErrors,
   history,
   generations,
+  binOptions,
   busy,
   saving,
   generating,
@@ -465,13 +468,24 @@ export function ListingEditor({
             <input
               type="text"
               value={form.storageBin}
+              list="review-bin-options"
+              maxLength={64}
               disabled={busy}
               placeholder="BIN-A3"
               onChange={(event) => onFormChange({ storageBin: event.target.value })}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
+              onBlur={(event) =>
+                onFormChange({ storageBin: event.target.value.trim().toUpperCase() })
+              }
+              className="rounded-lg border border-slate-300 px-3 py-2 text-sm uppercase text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
             />
+            <datalist id="review-bin-options">
+              {binOptions.map((bin) => (
+                <option key={bin} value={bin} />
+              ))}
+            </datalist>
             <span className="text-[11px] font-normal text-slate-400">
-              Never blocks approval — set or clear it whenever the item moves.
+              Never blocks approval — set or clear it whenever the item moves. Local only
+              (0 eBay calls).
             </span>
           </label>
 

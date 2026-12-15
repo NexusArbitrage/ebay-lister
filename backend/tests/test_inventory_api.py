@@ -248,6 +248,81 @@ def test_patch_is_rejected_by_ebay_without_touching_the_row(client, inbox, ebay)
     assert _item(client, product_id)["quantity"] != 9
 
 
+def test_bin_only_patch_is_local_and_spends_no_ebay_call(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    published = _published(client, inbox, 1)
+    product_id = published[0].product_id
+    before = len(fake.requests)
+
+    response = client.patch(f"{INVENTORY}/{product_id}", json={"storage_bin": "  bin-a3 "})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ebay_calls"] == 0
+    assert body["price_quantity_updated"] is False
+    assert body["details_updated"] is False
+    assert body["item"]["storage_bin"] == "BIN-A3"
+    assert body["item"]["state"] == "LIVE"
+    assert len(fake.requests) == before
+
+
+def test_bin_edit_on_published_product_keeps_status_and_writes_no_history(
+    client, inbox, ebay
+) -> None:
+    fake, _ = ebay
+    published = _published(client, inbox, 1)
+    product_id = published[0].product_id
+    before_requests = len(fake.requests)
+    history_before = client.get(f"{PRODUCTS}/{product_id}/history").json()
+
+    response = client.patch(f"{PRODUCTS}/{product_id}", json={"storage_bin": "bin-b2"})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["storage_bin"] == "BIN-B2"
+    assert body["status"] == "PUBLISHED"
+    assert client.get(f"{PRODUCTS}/{product_id}/history").json() == history_before
+    assert len(fake.requests) == before_requests
+
+
+def test_inventory_filters_by_bin_and_sorts_in_shelf_order(client, inbox, ebay) -> None:
+    published = _published(client, inbox, 2)
+    draft = make_product(client, inbox, title="Unbinned draft")
+
+    assigned = client.post(
+        f"{PRODUCTS}/bins/assign",
+        json={"product_ids": [published[0].product_id], "storage_bin": "BIN-A10"},
+    )
+    assert assigned.status_code == 200, assigned.text
+    assigned = client.post(
+        f"{PRODUCTS}/bins/assign",
+        json={"product_ids": [published[1].product_id], "storage_bin": "BIN-A2"},
+    )
+    assert assigned.status_code == 200, assigned.text
+
+    exact = client.get(INVENTORY, params={"storage_bin": " bin-a2 "}).json()
+    assert [row["product_id"] for row in exact["items"]] == [published[1].product_id]
+
+    binned = client.get(INVENTORY, params={"has_bin": "true", "sort": "bin"}).json()
+    assert [row["product_id"] for row in binned["items"]] == [
+        published[1].product_id,
+        published[0].product_id,
+    ]
+
+    unassigned = client.get(INVENTORY, params={"has_bin": "false", "sort": "bin"}).json()
+    assert [row["product_id"] for row in unassigned["items"]] == [draft.product_id]
+
+    # 'sort=bin' puts the unassigned row last and orders A-2 before A-10.
+    everything = client.get(INVENTORY, params={"sort": "bin"}).json()
+    assert [row["product_id"] for row in everything["items"]] == [
+        published[1].product_id,
+        published[0].product_id,
+        draft.product_id,
+    ]
+    # Filters never change the KPI bar's catalogue-wide counts.
+    assert everything["counts"]["total"] == 3
+
+
 # --------------------------------------------------------------------------- #
 # Full listing details (2 eBay calls: inventory item + offer)
 # --------------------------------------------------------------------------- #

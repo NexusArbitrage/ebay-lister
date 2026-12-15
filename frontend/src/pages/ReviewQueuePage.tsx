@@ -33,6 +33,7 @@ import type {
 } from "../api/types";
 import { EmptyState } from "../components/EmptyState";
 import { PageHeader } from "../components/PageHeader";
+import { useStorageBins } from "../hooks/useStorageBins";
 import { ListingEditor } from "../components/review/ListingEditor";
 import { PhotoCarousel } from "../components/review/PhotoCarousel";
 import { QueueSidebar, type StatusFilter } from "../components/review/QueueSidebar";
@@ -51,9 +52,15 @@ interface Filters {
   status: StatusFilter;
   q: string;
   storageBin: string;
+  unassignedOnly: boolean;
 }
 
-const INITIAL_FILTERS: Filters = { status: "DRAFT", q: "", storageBin: "" };
+const INITIAL_FILTERS: Filters = {
+  status: "DRAFT",
+  q: "",
+  storageBin: "",
+  unassignedOnly: false,
+};
 
 /** Mirrors the backend's `LOCKED_PHOTO_STATUSES`: the photo set is frozen once published. */
 const LOCKED_PHOTO_STATUSES = new Set<ProductStatus>([
@@ -116,6 +123,10 @@ export function ReviewQueuePage() {
   //: Bumped after a mutation so the detail effect re-reads whatever is selected now.
   const [detailVersion, setDetailVersion] = useState(0);
 
+  //: Known shelves for both bin inputs (one local read, 0 eBay calls), shared by the
+  //: sidebar filter and the editor so a newly typed label becomes a suggestion everywhere.
+  const { bins: storageBins, refresh: refreshBins } = useStorageBins();
+
   const reloadDetail = useCallback(() => setDetailVersion((version) => version + 1), []);
 
   const loadList = useCallback(async (nextPage: number, nextFilters: Filters) => {
@@ -127,7 +138,8 @@ export function ReviewQueuePage() {
           pageSize: PAGE_SIZE,
           status: nextFilters.status,
           q: nextFilters.q,
-          storageBin: nextFilters.storageBin,
+          storageBin: nextFilters.unassignedOnly ? undefined : nextFilters.storageBin,
+          hasBin: nextFilters.unassignedOnly ? false : undefined,
         }),
         productApi.reviewQueue({ page: 1, pageSize: 1 }),
       ]);
@@ -237,6 +249,7 @@ export function ReviewQueuePage() {
       setFieldErrors({});
       setNotice("Draft saved.");
       await refreshList();
+      refreshBins();
       return updated;
     } catch (caught) {
       setFieldErrors(fieldErrorsFrom(caught));
@@ -245,7 +258,7 @@ export function ReviewQueuePage() {
     } finally {
       setSaving(false);
     }
-  }, [detail, form, refreshList]);
+  }, [detail, form, refreshBins, refreshList]);
 
   const approve = useCallback(async () => {
     if (!detail) return;
@@ -608,6 +621,8 @@ export function ReviewQueuePage() {
           statusFilter={filters.status}
           search={searchInput}
           storageBin={filters.storageBin}
+          unassignedOnly={filters.unassignedOnly}
+          binOptions={storageBins}
           selectedId={selectedId}
           loading={listLoading}
           busy={busy || generating}
@@ -620,6 +635,15 @@ export function ReviewQueuePage() {
           onStorageBinChange={(storageBin) => {
             setPageNumber(1);
             setFilters((current) => ({ ...current, storageBin }));
+          }}
+          onUnassignedOnlyChange={(unassignedOnly) => {
+            setPageNumber(1);
+            setFilters((current) => ({
+              ...current,
+              unassignedOnly,
+              // The two filters are alternatives; ticking the box clears the text box.
+              storageBin: unassignedOnly ? "" : current.storageBin,
+            }));
           }}
           onSelect={setSelectedId}
           onPageChange={setPageNumber}
@@ -684,6 +708,7 @@ export function ReviewQueuePage() {
                 fieldErrors={fieldErrors}
                 history={history}
                 generations={generations}
+                binOptions={storageBins}
                 busy={busy || generating}
                 saving={saving}
                 generating={generating}

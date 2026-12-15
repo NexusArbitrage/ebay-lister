@@ -73,6 +73,121 @@ def test_has_ai_filter_reflects_generated_copy(client, inbox: Path) -> None:
     assert [row["id"] for row in without_ai["items"]] == [pending.product_id]
 
 
+# --------------------------------------------------------------------------- #
+# Storage bins: normalisation, filters, autocomplete and bulk put-away (0 eBay calls)
+# --------------------------------------------------------------------------- #
+def test_bin_is_normalised_cleared_and_not_too_long(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox, title="Bin normalisation")
+
+    saved = client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"storage_bin": "  bin-a3  "})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["storage_bin"] == "BIN-A3"
+
+    # Whitespace-only is "no bin", not a bin named spaces.
+    cleared = client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"storage_bin": "   "})
+    assert cleared.status_code == 200
+    assert cleared.json()["storage_bin"] is None
+
+    too_long = client.patch(f"{PRODUCTS}/{seeded.product_id}", json={"storage_bin": "x" * 65})
+    assert too_long.status_code == 422
+    assert detail(client, seeded.product_id)["storage_bin"] is None
+
+
+def test_has_bin_filter_and_bin_autocomplete(client, inbox: Path) -> None:
+    binned = make_product(client, inbox, title="Shelf one", storage_bin=" bin-10 ")
+    other = make_product(client, inbox, title="Shelf two", storage_bin="BIN-2")
+    loose = make_product(client, inbox, title="No shelf")
+    assert detail(client, binned.product_id)["storage_bin"] == "BIN-10"
+
+    with_bin = client.get(f"{PRODUCTS}?has_bin=true").json()
+    assert [row["id"] for row in with_bin["items"]] == [binned.product_id, other.product_id]
+    without_bin = client.get(f"{PRODUCTS}?has_bin=false").json()
+    assert [row["id"] for row in without_bin["items"]] == [loose.product_id]
+
+    # The exact-bin filter trims and upper-cases both sides.
+    matched = client.get(f"{PRODUCTS}?storage_bin=%20bin-2%20").json()
+    assert [row["id"] for row in matched["items"]] == [other.product_id]
+
+    bins = client.get(f"{PRODUCTS}/bins")
+    assert bins.status_code == 200
+    assert bins.json() == ["BIN-2", "BIN-10"]
+
+
+def test_bulk_bin_assign_moves_clears_and_dedupes(client, inbox: Path) -> None:
+    first = make_product(client, inbox, title="Batch one", storage_bin="BIN-OLD")
+    second = make_product(client, inbox, title="Batch two")
+    third = make_product(client, inbox, title="Batch three")
+
+    response = client.post(
+        f"{PRODUCTS}/bins/assign",
+        json={
+            "product_ids": [first.product_id, second.product_id, first.product_id],
+            "storage_bin": " bin-new ",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["storage_bin"] == "BIN-NEW"
+    assert body["updated_ids"] == [first.product_id, second.product_id]
+    assert body["unchanged_ids"] == []
+    assert detail(client, first.product_id)["storage_bin"] == "BIN-NEW"
+    assert detail(client, second.product_id)["storage_bin"] == "BIN-NEW"
+
+    repeat = client.post(
+        f"{PRODUCTS}/bins/assign",
+        json={
+            "product_ids": [first.product_id, second.product_id, third.product_id],
+            "storage_bin": "BIN-NEW",
+        },
+    ).json()
+    assert repeat["updated_ids"] == [third.product_id]
+    assert repeat["unchanged_ids"] == [first.product_id, second.product_id]
+
+    cleared = client.post(
+        f"{PRODUCTS}/bins/assign",
+        json={"product_ids": [first.product_id, second.product_id], "storage_bin": None},
+    ).json()
+    assert cleared["storage_bin"] is None
+    assert cleared["updated_ids"] == [first.product_id, second.product_id]
+    assert detail(client, first.product_id)["storage_bin"] is None
+
+
+def test_bulk_bin_assign_with_unknown_id_changes_nothing(client, inbox: Path) -> None:
+    product = make_product(client, inbox, title="Untouched", storage_bin="BIN-1")
+
+    response = client.post(
+        f"{PRODUCTS}/bins/assign",
+        json={"product_ids": [product.product_id, 999_999], "storage_bin": "BIN-9"},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["details"]["missing_ids"] == [999_999]
+    assert detail(client, product.product_id)["storage_bin"] == "BIN-1"
+
+
+def test_bulk_bin_assign_validates_the_payload(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox)
+
+    empty = client.post(f"{PRODUCTS}/bins/assign", json={"product_ids": [], "storage_bin": "BIN-1"})
+    assert empty.status_code == 422
+    too_many = client.post(
+        f"{PRODUCTS}/bins/assign",
+        json={"product_ids": list(range(1, 502)), "storage_bin": "BIN-1"},
+    )
+    assert too_many.status_code == 422
+    # An omitted bin key must not silently clear every label.
+    omitted = client.post(
+        f"{PRODUCTS}/bins/assign", json={"product_ids": [seeded.product_id]}
+    )
+    assert omitted.status_code == 422
+    too_long = client.post(
+        f"{PRODUCTS}/bins/assign",
+        json={"product_ids": [seeded.product_id], "storage_bin": "x" * 65},
+    )
+    assert too_long.status_code == 422
+    assert detail(client, seeded.product_id)["storage_bin"] is None
+
+
 def test_invalid_sort_and_status_are_rejected(client) -> None:
     bad_sort = client.get(f"{PRODUCTS}?sort=sideways")
     assert bad_sort.status_code == 422

@@ -178,6 +178,7 @@ def list_products(
     status: ProductStatus | None = None,
     q: str | None = None,
     storage_bin: str | None = None,
+    has_bin: bool | None = None,
     has_ai: bool | None = None,
     sort: str = DEFAULT_SORT,
     page: int = 1,
@@ -197,7 +198,15 @@ def list_products(
     else:
         conditions.append(Product.status == status)
     if storage_bin and storage_bin.strip():
-        conditions.append(func.lower(Product.storage_bin) == storage_bin.strip().lower())
+        # Normalise both sides in SQL so legacy rows (" bin-1 ") still match "BIN-1".
+        conditions.append(
+            func.upper(func.trim(Product.storage_bin)) == storage_bin.strip().upper()
+        )
+    if has_bin is True:
+        conditions.append(func.trim(func.coalesce(Product.storage_bin, "")) != "")
+    elif has_bin is False:
+        # Whitespace-only labels count as unassigned, matching the bin normaliser.
+        conditions.append(func.trim(func.coalesce(Product.storage_bin, "")) == "")
     if has_ai is True:
         conditions.append(Product.ai_generated_at.is_not(None))
     elif has_ai is False:

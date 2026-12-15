@@ -34,6 +34,7 @@ from app.core.logging import get_logger
 from app.db.base import utcnow
 from app.models.dispatch import DispatchUnit
 from app.models.product import Product
+from app.services import bin_service
 from app.services.ebay.fulfillment import OrderLine, sold_line_items
 
 logger = get_logger("dispatch")
@@ -77,7 +78,10 @@ class PickRow:
 
     @property
     def storage_bin(self) -> str | None:
-        return self.product.storage_bin if self.product is not None else None
+        """The canonical bin label (whitespace-only legacy values read as unassigned)."""
+        if self.product is None:
+            return None
+        return bin_service.normalise_bin_value(self.product.storage_bin)
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,21 +253,37 @@ def _existing_units(
 # Work → the list
 # --------------------------------------------------------------------------- #
 def open_picks(db: Session, *, limit: int = MAX_PICK_ROWS) -> PickList:
-    """Every unpicked row, oldest order first (undated orders last), with its product."""
-    rows = db.scalars(
-        select(DispatchUnit)
-        .where(DispatchUnit.picked_at.is_(None))
-        .options(selectinload(DispatchUnit.product))
-        .order_by(
-            # ``ordered_at IS NULL`` sorts 0 before 1, so dated parcels come first.
-            DispatchUnit.ordered_at.is_(None),
-            DispatchUnit.ordered_at,
-            DispatchUnit.ebay_order_id,
-            DispatchUnit.sku_code,
+    """Every unpicked row in shelf-walk order, with its product.
+
+    Rows are sorted in Python because the bin ordering is *natural* ("A-2" before "A-10")
+    and unassigned items must come last — neither is expressible as a portable SQL
+    ``ORDER BY`` on SQLite. Within one bin the oldest parcel goes first (undated orders
+    last), then order id and SKU break ties, so the walk is deterministic. The limit is
+    applied after sorting, so a capped list is still the first rows of the walk.
+    """
+    rows = list(
+        db.scalars(
+            select(DispatchUnit)
+            .where(DispatchUnit.picked_at.is_(None))
+            .options(selectinload(DispatchUnit.product))
         )
-        .limit(max(1, int(limit)))
     )
-    return PickList(rows=tuple(PickRow(unit=unit, product=unit.product) for unit in rows))
+    picks = [PickRow(unit=unit, product=unit.product) for unit in rows]
+    picks.sort(key=_pick_sort_key)
+    return PickList(rows=tuple(picks[: max(1, int(limit))]))
+
+
+def _pick_sort_key(row: PickRow) -> tuple[Any, ...]:
+    """Shelf walk: natural bin order, unassigned last; oldest order first inside a bin."""
+    ordered_at = row.unit.ordered_at
+    return (
+        bin_service.bin_sort_key(row.storage_bin),
+        # ``False < True``, so dated parcels come before the undated ones.
+        ordered_at is None,
+        ordered_at,
+        row.unit.ebay_order_id,
+        row.unit.sku_code,
+    )
 
 
 def mark_picked(db: Session, unit_id: int, *, now: datetime | None = None) -> PickedUnit:

@@ -20,6 +20,8 @@ from app.db.enums import ProductStatus
 from app.schemas.photo import PhotoRead
 from app.schemas.product import (
     AiGenerationSummary,
+    BinAssignRequest,
+    BinAssignResponse,
     PhotoCropRequest,
     PhotoDeleteResponse,
     PhotoMutationResponse,
@@ -36,7 +38,7 @@ from app.schemas.product import (
     ReviewQueueResponse,
     StatusHistoryRead,
 )
-from app.services import approval_service, listing_service
+from app.services import approval_service, bin_service, listing_service
 
 router = APIRouter(tags=["products"])
 
@@ -46,7 +48,10 @@ StatusQuery = Annotated[
     Query(description="Omit for everything except ARCHIVED"),
 ]
 SearchQuery = Annotated[str | None, Query(description="Search SKU, title, brand or product code")]
-BinQuery = Annotated[str | None, Query(description="Exact storage bin (case-insensitive)")]
+BinQuery = Annotated[
+    str | None, Query(description="Exact storage bin (trimmed, case-insensitive)")
+]
+HasBinQuery = Annotated[bool | None, Query(description="true=has a bin, false=unassigned")]
 HasAiQuery = Annotated[bool | None, Query(description="true=has AI copy, false=missing it")]
 SortQuery = Annotated[str, Query(description="oldest | newest | updated | title | price")]
 PageQuery = Annotated[int, Query(ge=1)]
@@ -132,6 +137,7 @@ def list_products(
     status: StatusQuery = None,
     q: SearchQuery = None,
     storage_bin: BinQuery = None,
+    has_bin: HasBinQuery = None,
     has_ai: HasAiQuery = None,
     sort: SortQuery = listing_service.DEFAULT_SORT,
     page: PageQuery = 1,
@@ -147,6 +153,7 @@ def list_products(
         status=status,
         q=q,
         storage_bin=storage_bin,
+        has_bin=has_bin,
         has_ai=has_ai,
         sort=sort,
         page=page,
@@ -157,6 +164,42 @@ def list_products(
         total=total,
         page=page,
         page_size=page_size,
+    )
+
+
+# Literal bin routes are declared above ``/products/{product_id}`` so "bins" is never parsed
+# as a product id (same reason ``/inventory/sync`` precedes ``/inventory/{product_id}``).
+@router.get(
+    "/products/bins",
+    response_model=list[str],
+    summary="Distinct storage bins in natural shelf order (0 eBay calls)",
+)
+def list_storage_bins(db: DbSession) -> list[str]:
+    """The autocomplete/filter list: every stored bin, canonicalised and naturally sorted."""
+    return bin_service.list_bins(db)
+
+
+@router.post(
+    "/products/bins/assign",
+    response_model=BinAssignResponse,
+    summary="Bulk put-away: move many products to one bin (0 eBay calls)",
+    responses={
+        404: {"description": "At least one product id does not exist (details.missing_ids)"},
+        422: {"description": "Empty id list, more than 500 ids, or a bin over 64 characters"},
+    },
+)
+def assign_storage_bins(payload: BinAssignRequest, db: DbSession) -> BinAssignResponse:
+    """Set (or clear with ``null``) the bin on every named product, all-or-nothing.
+
+    Local data only: no eBay call, no status change and no audit row — a shelf position
+    changes without the listing changing. Works in every status, including sold/archived.
+    """
+    outcome = bin_service.assign_bin(db, payload.product_ids, payload.storage_bin)
+    db.commit()
+    return BinAssignResponse(
+        storage_bin=outcome.storage_bin,
+        updated_ids=list(outcome.updated_ids),
+        unchanged_ids=list(outcome.unchanged_ids),
     )
 
 

@@ -19,7 +19,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { ApiError } from "../api/client";
-import { inventoryApi } from "../api/endpoints";
+import { inventoryApi, productApi } from "../api/endpoints";
 import type {
   InventoryCounts,
   InventoryDetail,
@@ -35,9 +35,13 @@ import { DispatchPickList } from "../components/inventory/DispatchPickList";
 import { EndListingDialog } from "../components/inventory/EndListingDialog";
 import { InventoryKpiBar } from "../components/inventory/InventoryKpiBar";
 import { InventoryTable } from "../components/inventory/InventoryTable";
+import { useStorageBins } from "../hooks/useStorageBins";
 
 const PAGE_SIZE = 25;
 const SEARCH_DEBOUNCE_MS = 300;
+//: The bin filter's sentinel for "has no bin", so the dropdown needs no second control.
+const UNASSIGNED_FILTER = "__UNASSIGNED__";
+const BIN_LIST_ID = "inventory-bin-options";
 
 const EMPTY_COUNTS: InventoryCounts = {
   total: 0,
@@ -69,6 +73,7 @@ const SORT_OPTIONS: { value: InventorySort; label: string }[] = [
   { value: "price", label: "Price low→high" },
   { value: "quantity", label: "Stock low→high" },
   { value: "sku", label: "SKU" },
+  { value: "bin", label: "Bin (shelf order)" },
 ];
 
 const STATE_OPTIONS: { value: InventoryState | "ALL"; label: string }[] = [
@@ -94,6 +99,7 @@ export function InventoryPage() {
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
   const [state, setState] = useState<InventoryState | "ALL">("ALL");
+  const [binFilter, setBinFilter] = useState<string>("");
   const [sort, setSort] = useState<InventorySort>("updated");
 
   const [busyId, setBusyId] = useState<number | null>(null);
@@ -101,6 +107,12 @@ export function InventoryPage() {
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+
+  // Page-scoped bulk put-away: tick rows, type or pick a bin, move them all in one local write.
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [bulkBin, setBulkBin] = useState("");
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const { bins, refresh: refreshBins } = useStorageBins();
 
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [endTarget, setEndTarget] = useState<InventoryItem | null>(null);
@@ -122,12 +134,26 @@ export function InventoryPage() {
     let active = true;
     setLoading(true);
     inventoryApi
-      .list({ page, pageSize: PAGE_SIZE, q: search, state, sort })
+      .list({
+        page,
+        pageSize: PAGE_SIZE,
+        q: search,
+        state,
+        storageBin: binFilter && binFilter !== UNASSIGNED_FILTER ? binFilter : undefined,
+        hasBin: binFilter === UNASSIGNED_FILTER ? false : undefined,
+        sort,
+      })
       .then((result) => {
         if (!active) return;
         setItems(result.items);
         setCounts(result.counts);
         setTotal(result.total);
+        // Selection is page-scoped: drop ids that are no longer in view.
+        const visible = new Set(result.items.map((item) => item.product_id));
+        setSelectedIds((current) => {
+          const next = new Set([...current].filter((id) => visible.has(id)));
+          return next.size === current.size ? current : next;
+        });
       })
       .catch((error: unknown) => {
         if (active) setMessage({ tone: "error", text: errorMessage(error) });
@@ -138,7 +164,7 @@ export function InventoryPage() {
     return () => {
       active = false;
     };
-  }, [page, search, state, sort, reloadToken]);
+  }, [page, search, state, binFilter, sort, reloadToken]);
 
   const inlineUpdate = async (item: InventoryItem, patch: InventoryUpdatePayload) => {
     setBusyId(item.product_id);
@@ -156,6 +182,69 @@ export function InventoryPage() {
       setBusyId(null);
     }
   };
+
+  // A bin edit is local data: it goes through `PATCH /products/{id}` and costs 0 eBay calls,
+  // and it works in every status (sold/ended stock still sits on a shelf).
+  const inlineBinUpdate = async (item: InventoryItem, storageBin: string | null) => {
+    setBusyId(item.product_id);
+    setMessage(null);
+    try {
+      await productApi.update(item.product_id, { storage_bin: storageBin });
+      setMessage({
+        tone: "ok",
+        text: `${item.sku_code}: bin ${
+          storageBin ? `set to ${storageBin}` : "cleared"
+        } (local, 0 eBay calls).`,
+      });
+      refreshBins();
+      reload();
+    } catch (error) {
+      setMessage({ tone: "error", text: `${item.sku_code}: ${errorMessage(error)}` });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const bulkAssign = async (storageBin: string | null) => {
+    if (selectedIds.size === 0) return;
+    setBulkBusy(true);
+    setMessage(null);
+    try {
+      const outcome = await productApi.assignBins({
+        product_ids: [...selectedIds],
+        storage_bin: storageBin,
+      });
+      const alreadyThere =
+        outcome.unchanged_ids.length > 0
+          ? ` · ${outcome.unchanged_ids.length} already there`
+          : "";
+      setMessage({
+        tone: "ok",
+        text: `${outcome.updated_ids.length} item(s) moved to ${
+          outcome.storage_bin ?? "no bin"
+        }${alreadyThere} (local, 0 eBay calls).`,
+      });
+      setBulkBin("");
+      setSelectedIds(new Set());
+      refreshBins();
+      reload();
+    } catch (error) {
+      setMessage({ tone: "error", text: errorMessage(error) });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const toggleSelect = (productId: number, selected: boolean) =>
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (selected) next.add(productId);
+      else next.delete(productId);
+      return next;
+    });
+
+  const toggleSelectAll = (selected: boolean) =>
+    setSelectedIds(selected ? new Set(items.map((item) => item.product_id)) : new Set());
 
   const syncAll = async () => {
     setSyncing(true);
@@ -276,6 +365,23 @@ export function InventoryPage() {
           ))}
         </select>
         <select
+          value={binFilter}
+          onChange={(event) => {
+            setBinFilter(event.target.value);
+            setPage(1);
+          }}
+          aria-label="Filter by bin"
+          className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-700"
+        >
+          <option value="">All bins</option>
+          <option value={UNASSIGNED_FILTER}>Unassigned</option>
+          {bins.map((bin) => (
+            <option key={bin} value={bin}>
+              {bin}
+            </option>
+          ))}
+        </select>
+        <select
           value={sort}
           onChange={(event) => {
             setSort(event.target.value as InventorySort);
@@ -291,6 +397,56 @@ export function InventoryPage() {
           ))}
         </select>
       </section>
+
+      {/* One options list shared by the bulk bar and every inline bin cell in the table. */}
+      <datalist id={BIN_LIST_ID}>
+        {bins.map((bin) => (
+          <option key={bin} value={bin} />
+        ))}
+      </datalist>
+
+      {selectedIds.size > 0 ? (
+        <section className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-brand-200 bg-brand-50 px-3 py-2">
+          <span className="text-xs font-medium text-brand-800">
+            {selectedIds.size} selected on this page
+          </span>
+          <input
+            type="text"
+            value={bulkBin}
+            list={BIN_LIST_ID}
+            maxLength={64}
+            placeholder="Bin label, e.g. BIN-A3"
+            aria-label="Bin for the selected items"
+            onChange={(event) => setBulkBin(event.target.value)}
+            className="w-44 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs uppercase text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
+          />
+          <button
+            type="button"
+            disabled={bulkBusy || bulkBin.trim() === ""}
+            onClick={() => void bulkAssign(bulkBin)}
+            title="Put the selected items away in this bin (local, 0 eBay calls)"
+            className="rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {bulkBusy ? "Moving…" : "Put away"}
+          </button>
+          <button
+            type="button"
+            disabled={bulkBusy}
+            onClick={() => void bulkAssign(null)}
+            title="Clear the bin on the selected items (local, 0 eBay calls)"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            Clear bin
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedIds(new Set())}
+            className="ml-auto rounded-lg px-2 py-1 text-xs font-medium text-slate-500 hover:text-slate-800"
+          >
+            Clear selection
+          </button>
+        </section>
+      ) : null}
 
       {message ? (
         <p
@@ -325,8 +481,13 @@ export function InventoryPage() {
           <InventoryTable
             items={items}
             busyProductId={busyId}
+            selectedIds={selectedIds}
+            binListId={BIN_LIST_ID}
+            onToggleSelect={toggleSelect}
+            onToggleSelectAll={toggleSelectAll}
             onOpen={(item) => setSelectedId(item.product_id)}
             onInlineUpdate={(item, patch) => void inlineUpdate(item, patch)}
+            onInlineBinUpdate={(item, storageBin) => void inlineBinUpdate(item, storageBin)}
             onEnd={(item) => {
               setEndError(null);
               setEndTarget(item);

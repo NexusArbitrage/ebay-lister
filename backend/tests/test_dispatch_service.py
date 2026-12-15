@@ -217,6 +217,54 @@ def test_open_picks_puts_the_oldest_parcel_first(db_session) -> None:
     assert [row.unit.ebay_order_id for row in picks.rows] == ["O-OLD", "O-NEW", "O-NODATE"]
 
 
+def test_open_picks_walks_in_natural_bin_order_with_unassigned_last(db_session) -> None:
+    _product(db_session, sku="SKU-0001", quantity=10, sequence=1, storage_bin="B-10")
+    _product(db_session, sku="SKU-0002", quantity=10, sequence=2, storage_bin="B-2")
+    _product(db_session, sku="SKU-0003", quantity=10, sequence=3, storage_bin="A-1")
+    _product(db_session, sku="SKU-0004", quantity=10, sequence=4, storage_bin=None)
+    _product(db_session, sku="SKU-0005", quantity=10, sequence=5, storage_bin="   ")
+    dispatch_service.record_units(
+        db_session,
+        [
+            _order("O-1", ("SKU-0001", 1)),
+            _order("O-2", ("SKU-0002", 1)),
+            _order("O-3", ("SKU-0003", 1)),
+            _order("O-4", ("SKU-0004", 1)),
+            _order("O-5", ("SKU-0005", 1)),
+        ],
+        marketplace_id=MARKETPLACE,
+    )
+
+    picks = dispatch_service.open_picks(db_session)
+
+    assert [row.unit.sku_code for row in picks.rows] == [
+        "SKU-0003",  # A-1
+        "SKU-0002",  # B-2 (natural order: before B-10)
+        "SKU-0001",  # B-10
+        "SKU-0004",  # no bin
+        "SKU-0005",  # whitespace-only reads as unassigned, so it also comes last
+    ]
+    assert picks.rows[4].storage_bin is None
+
+
+def test_open_picks_keeps_the_oldest_parcel_first_within_a_bin(db_session) -> None:
+    _product(db_session, sku="SKU-0001", quantity=10, storage_bin="A-1")
+    dispatch_service.record_units(
+        db_session,
+        [
+            # "O-NEW" sorts before "O-OLD" by order id, so only the order date can put
+            # the older parcel first.
+            _order("O-NEW", ("SKU-0001", 1), created=ORDERED_AT + timedelta(days=1)),
+            _order("O-OLD", ("SKU-0001", 1), created=ORDERED_AT),
+        ],
+        marketplace_id=MARKETPLACE,
+    )
+
+    picks = dispatch_service.open_picks(db_session)
+
+    assert [row.unit.ebay_order_id for row in picks.rows] == ["O-OLD", "O-NEW"]
+
+
 def test_open_picks_caps_the_number_of_rows(db_session) -> None:
     _product(db_session, sku="SKU-0001", quantity=50)
     dispatch_service.record_units(

@@ -47,6 +47,7 @@ from app.schemas.inventory import InventoryCounts, InventoryUpdate
 from app.schemas.pricing import MarginSummaryRead
 from app.services import (
     approval_service,
+    bin_service,
     listing_rules,
     listing_service,
     pricing,
@@ -109,7 +110,7 @@ PRICING_FIELDS: Final = ("price_cents", "quantity")
 LOCAL_FIELDS: Final = ("storage_bin", "cost_cents", "postage_cost_cents")
 
 #: Accepted ``sort`` values for ``GET /api/v1/inventory``.
-SORT_KEYS: Final = ("updated", "newest", "oldest", "title", "price", "quantity", "sku")
+SORT_KEYS: Final = ("updated", "newest", "oldest", "title", "price", "quantity", "sku", "bin")
 DEFAULT_SORT: Final = "updated"
 
 NO_CHANGES_CODE = "INVENTORY_NO_CHANGES"
@@ -228,6 +229,8 @@ def list_inventory(
     *,
     q: str | None = None,
     state: str | None = None,
+    storage_bin: str | None = None,
+    has_bin: bool | None = None,
     sort: str = DEFAULT_SORT,
     page: int = 1,
     page_size: int = DEFAULT_PAGE_SIZE,
@@ -238,7 +241,11 @@ def list_inventory(
     rows = _scan(db, _marketplace(marketplace_id))
     margins = margin_breakdowns(db, rows)
     counts = _counts(rows, margin=pricing.summarise_margins(margins))
-    matching = [row for row in rows if _matches(row, q=q, state=state)]
+    matching = [
+        row
+        for row in rows
+        if _matches(row, q=q, state=state, storage_bin=storage_bin, has_bin=has_bin)
+    ]
     ordered = _sorted(matching, sort)
     start = (page - 1) * page_size
     window = ordered[start : start + page_size]
@@ -334,9 +341,26 @@ def _counts(rows: list[InventoryRow], *, margin: pricing.MarginSummary) -> Inven
     )
 
 
-def _matches(row: InventoryRow, *, q: str | None, state: str | None) -> bool:
-    """State filter plus a case-insensitive search over the fields an operator scans."""
+def _matches(
+    row: InventoryRow,
+    *,
+    q: str | None,
+    state: str | None,
+    storage_bin: str | None = None,
+    has_bin: bool | None = None,
+) -> bool:
+    """State/bin filters plus a case-insensitive search over the fields an operator scans."""
     if state and state != "ALL" and row.state != state:
+        return False
+    # Normalise both sides: legacy rows (" bin-1 ") equal a "BIN-1" filter, and a
+    # whitespace-only label counts as unassigned (same rule as the schema normaliser).
+    row_bin = bin_service.normalise_bin_value(row.product.storage_bin)
+    target_bin = bin_service.normalise_bin_value(storage_bin)
+    if target_bin is not None and row_bin != target_bin:
+        return False
+    if has_bin is True and row_bin is None:
+        return False
+    if has_bin is False and row_bin is not None:
         return False
     needle = (q or "").strip().lower()
     if not needle:
@@ -390,6 +414,8 @@ _SORT_KEYS: dict[str, tuple[Callable[[InventoryRow], Any], bool]] = {
     "price": (_price_sort, False),
     "quantity": (_quantity_sort, False),
     "sku": (lambda row: row.product.sku_code, False),
+    # Natural shelf order: "A-2" before "A-10", with unassigned bins last.
+    "bin": (lambda row: bin_service.bin_sort_key(row.product.storage_bin), False),
 }
 
 

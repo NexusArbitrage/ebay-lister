@@ -43,6 +43,10 @@ router = APIRouter(tags=["inventory"])
 SearchQuery = Annotated[
     str | None, Query(description="Search SKU, title, brand, MPN, bin, category or offer id")
 ]
+BinQuery = Annotated[
+    str | None, Query(description="Exact storage bin (trimmed, case-insensitive)")
+]
+HasBinQuery = Annotated[bool | None, Query(description="true=has a bin, false=unassigned")]
 StateFilter = Literal["ALL", "LIVE", "OUT_OF_STOCK", "ENDED", "SOLD", "NOT_LISTED"]
 StateQuery = Annotated[StateFilter | None, Query(description="Derived listing state")]
 SortQuery = Annotated[str, Query(description=" | ".join(inventory_service.SORT_KEYS))]
@@ -140,6 +144,8 @@ def list_inventory(
     settings: SettingsDep,
     q: SearchQuery = None,
     state: StateQuery = None,
+    storage_bin: BinQuery = None,
+    has_bin: HasBinQuery = None,
     sort: SortQuery = inventory_service.DEFAULT_SORT,
     page: PageQuery = 1,
     page_size: PageSizeQuery = inventory_service.DEFAULT_PAGE_SIZE,
@@ -149,6 +155,8 @@ def list_inventory(
         db,
         q=q,
         state=state,
+        storage_bin=storage_bin,
+        has_bin=has_bin,
         sort=sort,
         page=page,
         page_size=page_size,
