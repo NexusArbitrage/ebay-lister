@@ -199,3 +199,17 @@ class OrphanAssignResponse(BaseModel):
     sku_code: str
     is_primary: bool
     product_created: bool
+
+
+class OrphanBulkDeleteRequest(BaseModel):
+    """Payload for ``POST /api/v1/ingest/orphans/bulk-delete``."""
+
+    photo_ids: list[int] = Field(..., min_length=1, max_length=500)
+
+
+class OrphanDeleteResponse(BaseModel):
+    """Result of deleting one, some or all parked orphans."""
+
+    deleted_ids: list[int]
+    deleted_count: int
+    remaining_count: int

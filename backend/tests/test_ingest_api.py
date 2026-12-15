@@ -10,13 +10,16 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
+import pytest
 from app.core.config import get_settings
 from app.core.paths import get_data_paths
 from app.db.base import get_session_factory
+from app.db.enums import PhotoStatus
 from app.models.photo import Photo
 from app.services import image_service, ingest_service
 from PIL import Image
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from photo_factory import write_photo
 
@@ -353,3 +356,231 @@ def test_watcher_can_be_started_and_stopped_over_http(client) -> None:
     assert stopped.json()["running"] is False
     assert stopped.json()["started_at"] is None
     assert client.get("/api/v1/ingest/status").json()["watcher"]["running"] is False
+
+
+# --------------------------------------------------------------------------- #
+# Orphan deletion
+# --------------------------------------------------------------------------- #
+def artifact_paths(photo: Photo) -> tuple[Path, Path, Path]:
+    """The archive copy, thumbnail and vision copy a deleted photo must stop leaving behind."""
+    paths = get_data_paths()
+    return (
+        paths.processed / photo.stored_path,
+        image_service.thumbnail_file(paths, photo.id),
+        image_service.ai_file(paths, photo.id),
+    )
+
+
+def test_delete_orphan_removes_row_and_files(client, inbox: Path) -> None:
+    write_photo(inbox / "IMG_0001.jpg", captured_at="2026:08:12 09:00:00")
+    write_photo(inbox / "IMG_0002.jpg", captured_at="2026:08:12 09:00:04", tint=-8)
+    scan(client)
+    doomed, survivor = photo_rows()
+    gone = artifact_paths(doomed)
+    kept = artifact_paths(survivor)
+    assert all(path.is_file() for path in gone + kept)
+
+    response = client.delete(f"/api/v1/ingest/orphans/{doomed.id}")
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "deleted_ids": [doomed.id],
+        "deleted_count": 1,
+        "remaining_count": 1,
+    }
+    assert not any(path.exists() for path in gone)
+    assert all(path.is_file() for path in kept)
+    assert [photo.id for photo in photo_rows()] == [survivor.id]
+    tray = client.get("/api/v1/ingest/orphans").json()
+    assert tray["total"] == 1
+    assert [item["id"] for item in tray["items"]] == [survivor.id]
+    assert client.get("/api/v1/ingest/status").json()["orphan_count"] == 1
+    assert client.get("/api/v1/stats").json()["orphan_photos"] == 1
+    assert client.get(f"/api/v1/media/photos/{doomed.id}").status_code == 404
+
+
+def test_deleting_the_last_orphan_removes_the_unassigned_folder(client, inbox: Path) -> None:
+    write_photo(inbox / "IMG_0001.jpg", captured_at="2026:08:12 09:00:00")
+    scan(client)
+    (orphan,) = photo_rows()
+    paths = get_data_paths()
+    assert paths.unassigned_photos.is_dir()
+
+    response = client.delete(f"/api/v1/ingest/orphans/{orphan.id}")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["remaining_count"] == 0
+    assert not paths.unassigned_photos.exists()
+    assert client.get("/api/v1/ingest/orphans").json() == {"items": [], "total": 0}
+    assert client.get("/api/v1/ingest/status").json()["orphan_count"] == 0
+    assert client.get("/api/v1/stats").json()["orphan_photos"] == 0
+
+
+def test_delete_orphan_rejects_attached_label_and_unknown_photos(client, inbox: Path) -> None:
+    (first,) = issue_codes(client, count=1)
+    write_photo(inbox / "IMG_0001.jpg", qr_code=first, captured_at="2026:08:12 10:00:00")
+    write_photo(inbox / "IMG_0002.jpg", captured_at="2026:08:12 10:00:04", tint=-8)
+    scan(client)
+    label, attached = photo_rows()
+    assert label.status is PhotoStatus.EXCLUDED
+    assert attached.status is PhotoStatus.INGESTED
+
+    for photo in (label, attached):
+        before = artifact_paths(photo)
+        response = client.delete(f"/api/v1/ingest/orphans/{photo.id}")
+        assert response.status_code == 409, response.text
+        error = response.json()["error"]
+        assert error["code"] == "PHOTO_NOT_AN_ORPHAN"
+        assert error["details"]["photo_id"] == photo.id
+        assert error["details"]["status"] == photo.status.value
+        assert all(path.is_file() for path in before)
+
+    assert [photo.id for photo in photo_rows()] == [label.id, attached.id]
+    assert client.get("/api/v1/ingest/orphans").json()["total"] == 0
+
+    unknown = client.delete("/api/v1/ingest/orphans/9999")
+    assert unknown.status_code == 404
+    assert unknown.json()["error"]["code"] == "PHOTO_NOT_FOUND"
+
+
+
+def test_bulk_delete_orphans(client, inbox: Path) -> None:
+    write_photo(inbox / "IMG_0001.jpg", captured_at="2026:08:12 09:00:00")
+    write_photo(inbox / "IMG_0002.jpg", captured_at="2026:08:12 09:00:04", tint=-8)
+    write_photo(inbox / "IMG_0003.jpg", captured_at="2026:08:12 09:00:08", tint=8)
+    scan(client)
+    orphans = photo_rows()
+    assert len(orphans) == 3
+
+    (first,) = issue_codes(client, count=1)
+    write_photo(inbox / "IMG_0004.jpg", qr_code=first, captured_at="2026:08:13 10:00:00")
+    write_photo(inbox / "IMG_0005.jpg", captured_at="2026:08:13 10:00:04", tint=-8)
+    scan(client)
+    product_photos = [photo for photo in photo_rows() if photo.product_id is not None]
+    assert len(product_photos) == 2
+
+    chosen = orphans[:2]
+    survivor = orphans[2]
+    gone = [artifact_paths(photo) for photo in chosen]
+    kept = [artifact_paths(photo) for photo in (survivor, *product_photos)]
+    assert all(path.is_file() for group in gone for path in group)
+
+    response = client.post(
+        "/api/v1/ingest/orphans/bulk-delete",
+        json={"photo_ids": [photo.id for photo in chosen]},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert sorted(body["deleted_ids"]) == sorted(photo.id for photo in chosen)
+    assert body["deleted_count"] == 2
+    assert body["remaining_count"] == 1
+    assert not any(path.exists() for group in gone for path in group)
+    assert all(path.is_file() for group in kept for path in group)
+    assert {photo.id for photo in photo_rows()} == {
+        survivor.id,
+        *(photo.id for photo in product_photos),
+    }
+    tray = client.get("/api/v1/ingest/orphans").json()
+    assert tray["total"] == 1
+    assert [item["id"] for item in tray["items"]] == [survivor.id]
+    assert client.get("/api/v1/ingest/status").json()["orphan_count"] == 1
+
+
+def test_bulk_delete_is_all_or_nothing(client, inbox: Path) -> None:
+    write_photo(inbox / "IMG_0001.jpg", captured_at="2026:08:12 09:00:00")
+    scan(client)
+    (orphan,) = photo_rows()
+
+    (first,) = issue_codes(client, count=1)
+    write_photo(inbox / "IMG_0002.jpg", qr_code=first, captured_at="2026:08:13 10:00:00")
+    scan(client)
+    attached = next(photo for photo in photo_rows() if photo.product_id is not None)
+    orphan_files = artifact_paths(orphan)
+    attached_files = artifact_paths(attached)
+    assert orphan.product_id is None and attached.product_id is not None
+
+    mixed = client.post(
+        "/api/v1/ingest/orphans/bulk-delete",
+        json={"photo_ids": [orphan.id, attached.id]},
+    )
+    assert mixed.status_code == 409, mixed.text
+    error = mixed.json()["error"]
+    assert error["code"] == "PHOTO_NOT_AN_ORPHAN"
+    assert error["details"]["photo_ids"] == [attached.id]
+    assert all(path.is_file() for path in orphan_files + attached_files)
+    assert {photo.id for photo in photo_rows()} == {orphan.id, attached.id}
+
+    missing = client.post(
+        "/api/v1/ingest/orphans/bulk-delete",
+        json={"photo_ids": [orphan.id, 9999]},
+    )
+    assert missing.status_code == 404, missing.text
+    error = missing.json()["error"]
+    assert error["code"] == "PHOTO_NOT_FOUND"
+    assert error["details"]["missing_ids"] == [9999]
+    assert all(path.is_file() for path in orphan_files)
+
+    empty = client.post("/api/v1/ingest/orphans/bulk-delete", json={"photo_ids": []})
+    assert empty.status_code == 422
+    assert empty.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert client.get("/api/v1/ingest/orphans").json()["total"] == 1
+
+
+
+def test_clear_all_orphans(client, inbox: Path) -> None:
+    write_photo(inbox / "IMG_0001.jpg", captured_at="2026:08:12 09:00:00")
+    write_photo(inbox / "IMG_0002.jpg", captured_at="2026:08:12 09:00:04", tint=-8)
+    scan(client)
+    orphans = photo_rows()
+    assert len(orphans) == 2
+
+    (first,) = issue_codes(client, count=1)
+    write_photo(inbox / "IMG_0003.jpg", qr_code=first, captured_at="2026:08:13 10:00:00")
+    write_photo(inbox / "IMG_0004.jpg", captured_at="2026:08:13 10:00:04", tint=-8)
+    scan(client)
+    product_photos = [photo for photo in photo_rows() if photo.product_id is not None]
+    assert len(product_photos) == 2
+
+    paths = get_data_paths()
+    gone = [artifact_paths(photo) for photo in orphans]
+    kept = [artifact_paths(photo) for photo in product_photos]
+
+    response = client.delete("/api/v1/ingest/orphans")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert sorted(body["deleted_ids"]) == sorted(photo.id for photo in orphans)
+    assert body["deleted_count"] == 2
+    assert body["remaining_count"] == 0
+    assert not any(path.exists() for group in gone for path in group)
+    assert all(path.is_file() for group in kept for path in group)
+    assert not paths.unassigned_photos.exists()
+    assert {photo.id for photo in photo_rows()} == {photo.id for photo in product_photos}
+    assert client.get("/api/v1/ingest/orphans").json() == {"items": [], "total": 0}
+    assert client.get("/api/v1/ingest/status").json()["orphan_count"] == 0
+    assert client.get("/api/v1/stats").json()["orphan_photos"] == 0
+
+    again = client.delete("/api/v1/ingest/orphans")
+    assert again.status_code == 200
+    assert again.json() == {"deleted_ids": [], "deleted_count": 0, "remaining_count": 0}
+
+
+def test_orphan_files_survive_a_failed_commit(client, inbox: Path, monkeypatch) -> None:
+    write_photo(inbox / "IMG_0001.jpg", captured_at="2026:08:12 09:00:00")
+    scan(client)
+    (orphan,) = photo_rows()
+    files = artifact_paths(orphan)
+
+    def boom(self) -> None:
+        raise RuntimeError("commit failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "commit", boom)
+        with pytest.raises(RuntimeError, match="commit failed"):
+            client.delete(f"/api/v1/ingest/orphans/{orphan.id}")
+
+    assert all(path.is_file() for path in files)
+    assert [photo.id for photo in photo_rows()] == [orphan.id]
+    assert client.get("/api/v1/ingest/status").json()["orphan_count"] == 1
+

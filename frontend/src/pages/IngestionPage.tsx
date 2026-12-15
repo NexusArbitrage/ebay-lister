@@ -5,6 +5,7 @@ import { ingestApi } from "../api/endpoints";
 import type { IngestStatusResponse, IngestionRun, Photo, ScanResponse } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { IngestStatusCard } from "../components/ingest/IngestStatusCard";
+import { OrphanDeleteDialog } from "../components/ingest/OrphanDeleteDialog";
 import { OrphanTray } from "../components/ingest/OrphanTray";
 import { RunTable } from "../components/ingest/RunTable";
 import { ShootingOrderCard } from "../components/ingest/ShootingOrderCard";
@@ -12,6 +13,12 @@ import { ShootingOrderCard } from "../components/ingest/ShootingOrderCard";
 const RUN_PAGE_SIZE = 10;
 const ORPHAN_LIMIT = 60;
 const STATUS_POLL_MS = 5_000;
+
+/** A delete waiting for confirmation: `clearAll` wipes the whole tray, otherwise only `photoIds`. */
+interface PendingOrphanDelete {
+  photoIds: number[];
+  clearAll: boolean;
+}
 
 function describeError(error: unknown): string {
   if (error instanceof ApiError) {
@@ -64,6 +71,9 @@ export function IngestionPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [orphanDelete, setOrphanDelete] = useState<PendingOrphanDelete | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const latestRunRef = useRef<number | null>(null);
 
@@ -196,6 +206,45 @@ export function IngestionPage() {
     }
   };
 
+  const requestOrphanDelete = (photoIds: number[], clearAll: boolean) => {
+    setDeleteError(null);
+    setOrphanDelete({ photoIds, clearAll });
+  };
+
+  const confirmOrphanDelete = async () => {
+    if (!orphanDelete) return;
+    const { photoIds, clearAll } = orphanDelete;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = clearAll
+        ? await ingestApi.clearOrphans()
+        : photoIds.length === 1
+          ? await ingestApi.deleteOrphan(photoIds[0])
+          : await ingestApi.bulkDeleteOrphans(photoIds);
+      const removed = new Set(result.deleted_ids);
+      setOrphanDelete(null);
+      // Optimistic local trim so the tray and both counters settle before refreshOverview lands.
+      setStatus((previous) =>
+        previous ? { ...previous, orphan_count: result.remaining_count } : previous,
+      );
+      setOrphanTotal(result.remaining_count);
+      setOrphans((previous) => previous.filter((photo) => !removed.has(photo.id)));
+      setNotice(
+        result.deleted_count === 0
+          ? "No orphan photos were waiting."
+          : `Deleted ${result.deleted_count} orphan photo(s); ${result.remaining_count} still waiting.`,
+      );
+      await refreshOverview();
+    } catch (caught) {
+      setDeleteError(describeError(caught));
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   const toggleRunDetail = async (runId: number) => {
     if (expandedRunId === runId) {
       setExpandedRunId(null);
@@ -213,6 +262,8 @@ export function IngestionPage() {
       setDetailLoading(false);
     }
   };
+
+  const orphanCount = status?.orphan_count ?? orphanTotal;
 
   return (
     <>
@@ -275,13 +326,31 @@ export function IngestionPage() {
 
         <OrphanTray
           photos={orphans}
-          total={status?.orphan_count ?? orphanTotal}
-          busy={busy}
+          total={orphanCount}
+          busy={busy || deleteBusy}
           onAssign={(photoId, skuCode) => {
             void assignOrphan(photoId, skuCode);
           }}
+          onRequestDelete={requestOrphanDelete}
         />
       </div>
+
+      {orphanDelete ? (
+        <OrphanDeleteDialog
+          count={orphanDelete.clearAll ? orphanCount : orphanDelete.photoIds.length}
+          clearAll={orphanDelete.clearAll}
+          busy={deleteBusy}
+          error={deleteError}
+          onCancel={() => {
+            if (deleteBusy) return;
+            setOrphanDelete(null);
+            setDeleteError(null);
+          }}
+          onConfirm={() => {
+            void confirmOrphanDelete();
+          }}
+        />
+      ) : null}
     </>
   );
 }

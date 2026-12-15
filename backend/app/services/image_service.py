@@ -353,15 +353,15 @@ def transform_processed_photo(
     )
 
 
-def remove_photo_files(photo: Photo, *, paths: DataPaths | None = None) -> None:
-    """Best-effort delete of a removed photo's archive copy and both derivatives.
+def remove_photo_artifacts(paths: DataPaths, *, photo_id: int, stored_path: str) -> None:
+    """Best-effort delete of one photo's archive copy, thumbnail and vision copy.
 
     Local files only — a photo already uploaded to R2 keeps its remote object (the bucket is
-    left untouched on delete); callers only lose the row that referenced it.
+    left untouched on delete); callers only lose the row that referenced it. Takes primitives
+    rather than a :class:`Photo` so it can run after the ORM row is committed away.
     """
-    paths = paths or get_data_paths()
-    archive = processed_file(paths, photo.stored_path)
-    for candidate in (archive, thumbnail_file(paths, photo.id), ai_file(paths, photo.id)):
+    archive = processed_file(paths, stored_path)
+    for candidate in (archive, thumbnail_file(paths, photo_id), ai_file(paths, photo_id)):
         try:
             candidate.unlink()
         except FileNotFoundError:
@@ -370,6 +370,13 @@ def remove_photo_files(photo: Photo, *, paths: DataPaths | None = None) -> None:
             logger.warning("Could not remove photo file %s", candidate)
     if archive.parent != paths.processed and archive.parent.name == UNASSIGNED_FOLDER:
         _drop_empty_parent(archive, paths)
+
+
+def remove_photo_files(photo: Photo, *, paths: DataPaths | None = None) -> None:
+    """Best-effort delete of a removed photo's archive copy and both derivatives."""
+    remove_photo_artifacts(
+        paths or get_data_paths(), photo_id=photo.id, stored_path=photo.stored_path
+    )
 
 
 def process_and_store_photo(

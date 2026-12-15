@@ -20,6 +20,8 @@ from app.schemas.ingest import (
     IngestStatusResponse,
     OrphanAssignRequest,
     OrphanAssignResponse,
+    OrphanBulkDeleteRequest,
+    OrphanDeleteResponse,
     OrphanListResponse,
     ScanRequest,
     ScanResponse,
@@ -135,3 +137,71 @@ def assign_orphan(
         is_primary=result.is_primary,
         product_created=result.product_created,
     )
+
+
+def _delete_response(deletion: ingest_service.OrphanDeletion) -> OrphanDeleteResponse:
+    deleted_ids = [entry.photo_id for entry in deletion.files]
+    return OrphanDeleteResponse(
+        deleted_ids=deleted_ids,
+        deleted_count=len(deleted_ids),
+        remaining_count=deletion.remaining_count,
+    )
+
+
+@router.delete(
+    "/orphans/{photo_id}",
+    response_model=OrphanDeleteResponse,
+    summary="Delete one parked orphan",
+    responses={
+        404: {"description": "No such photo"},
+        409: {"description": "The photo is not a parked orphan"},
+    },
+)
+def delete_orphan(photo_id: int, db: DbSession) -> OrphanDeleteResponse:
+    """Delete an orphan's row, then its archive copy, thumbnail and vision copy.
+
+    Files are unlinked only after the commit succeeds. An attached photo, label shot or any
+    row not in ``ORPHAN`` status is rejected with ``409`` and left untouched.
+    """
+    deletion = ingest_service.delete_orphan_photo(db, photo_id)
+    db.commit()
+    ingest_service.remove_deleted_orphan_files(deletion.files)
+    return _delete_response(deletion)
+
+
+@router.post(
+    "/orphans/bulk-delete",
+    response_model=OrphanDeleteResponse,
+    summary="Delete selected orphans",
+    responses={
+        404: {"description": "One or more photo ids do not exist"},
+        409: {"description": "One or more photos are not parked orphans; nothing was deleted"},
+    },
+)
+def bulk_delete_orphans(payload: OrphanBulkDeleteRequest, db: DbSession) -> OrphanDeleteResponse:
+    """Delete the selected orphans all-or-nothing, then tidy their files.
+
+    One unknown id (``404``) or one non-orphan id (``409``) rejects the whole batch, so nothing
+    is deleted and nothing is unlinked. Files go only after the commit succeeds.
+    """
+    deletion = ingest_service.delete_orphan_photos(db, payload.photo_ids)
+    db.commit()
+    ingest_service.remove_deleted_orphan_files(deletion.files)
+    return _delete_response(deletion)
+
+
+@router.delete(
+    "/orphans",
+    response_model=OrphanDeleteResponse,
+    summary="Delete every parked orphan",
+)
+def clear_orphans(db: DbSession) -> OrphanDeleteResponse:
+    """Delete every orphan in the tray (not just the visible page), then tidy their files.
+
+    Uses the same strict orphan filter as the single-row guard, so attached photos and label
+    shots are never touched. Files go only after the commit succeeds.
+    """
+    deletion = ingest_service.delete_all_orphans(db)
+    db.commit()
+    ingest_service.remove_deleted_orphan_files(deletion.files)
+    return _delete_response(deletion)

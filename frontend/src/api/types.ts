@@ -352,6 +352,13 @@ export interface OrphanAssignResponse {
   product_created: boolean;
 }
 
+/** Result of deleting one, some or every parked orphan (row plus its local files). */
+export interface OrphanDeleteResponse {
+  deleted_ids: number[];
+  deleted_count: number;
+  remaining_count: number;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Review queue (Step 5) — mirrors app/schemas/product.py                      */
 /* ------------------------------------------------------------------------- */

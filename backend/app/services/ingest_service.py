@@ -146,6 +146,22 @@ class AssignmentResult:
     product_created: bool
 
 
+@dataclass(frozen=True, slots=True)
+class DeletedPhotoFile:
+    """The disk locations of a deleted photo, snapshotted before the row goes away."""
+
+    photo_id: int
+    stored_path: str
+
+
+@dataclass(slots=True)
+class OrphanDeletion:
+    """Outcome of a delete: the files to tidy up once the commit succeeded, plus the backlog."""
+
+    files: list[DeletedPhotoFile]
+    remaining_count: int
+
+
 # --------------------------------------------------------------------------- #
 # Inbox discovery
 # --------------------------------------------------------------------------- #
@@ -768,3 +784,125 @@ def assign_orphan_photo(
         is_primary=is_primary,
         product_created=created,
     )
+
+
+# --------------------------------------------------------------------------- #
+# Orphan deletion
+# --------------------------------------------------------------------------- #
+def _is_orphan(photo: Photo) -> bool:
+    """The strict three-part orphan test shared by every delete path."""
+    return (
+        photo.status is PhotoStatus.ORPHAN
+        and photo.product_id is None
+        and not photo.is_qr_boundary
+    )
+
+
+def _require_orphan(photo: Photo) -> None:
+    """Reject anything that is not a parked orphan (attached, label shot, other status)."""
+    if _is_orphan(photo):
+        return
+    raise ConflictError(
+        f"Photo {photo.id} is not a parked orphan and cannot be deleted from the tray.",
+        code="PHOTO_NOT_AN_ORPHAN",
+        details={
+            "photo_id": photo.id,
+            "status": photo.status.value,
+            "product_id": photo.product_id,
+        },
+    )
+
+
+def _snapshot_files(photo: Photo) -> DeletedPhotoFile:
+    """Capture what cleanup needs while the row still exists."""
+    return DeletedPhotoFile(photo_id=photo.id, stored_path=photo.stored_path)
+
+
+def delete_orphan_photo(db: Session, photo_id: int) -> OrphanDeletion:
+    """Delete one parked orphan's row and return its files for post-commit cleanup.
+
+    The caller owns the transaction: nothing is unlinked here, so a failed commit leaves every
+    file in place. The guard is strict — attached photos, label shots and any status other
+    than ``ORPHAN`` are a :class:`ConflictError` (``409``).
+    """
+    photo = db.get(Photo, photo_id)
+    if photo is None:
+        raise NotFoundError(f"Photo {photo_id} does not exist.", code="PHOTO_NOT_FOUND")
+    _require_orphan(photo)
+    files = [_snapshot_files(photo)]
+    db.delete(photo)
+    db.flush()
+    return OrphanDeletion(files=files, remaining_count=orphan_count(db))
+
+
+def delete_orphan_photos(db: Session, photo_ids: Sequence[int]) -> OrphanDeletion:
+    """Delete the chosen orphans atomically: one unknown or attached id rejects the batch."""
+    wanted = list(dict.fromkeys(int(photo_id) for photo_id in photo_ids))
+    if not wanted:
+        raise ValidationAppError("Provide at least one photo id.", code="ORPHAN_IDS_REQUIRED")
+
+    photos = list(db.scalars(select(Photo).where(Photo.id.in_(wanted)).order_by(Photo.id)))
+    found = {photo.id for photo in photos}
+    missing = [photo_id for photo_id in wanted if photo_id not in found]
+    if missing:
+        raise NotFoundError(
+            f"Photo(s) not found: {', '.join(str(photo_id) for photo_id in missing)}.",
+            code="PHOTO_NOT_FOUND",
+            details={"missing_ids": missing},
+        )
+
+    invalid = [photo for photo in photos if not _is_orphan(photo)]
+    if invalid:
+        raise ConflictError(
+            "Some of the selected photos are not parked orphans; nothing was deleted.",
+            code="PHOTO_NOT_AN_ORPHAN",
+            details={"photo_ids": [photo.id for photo in invalid]},
+        )
+
+    files = [_snapshot_files(photo) for photo in photos]
+    for photo in photos:
+        db.delete(photo)
+    db.flush()
+    return OrphanDeletion(files=files, remaining_count=orphan_count(db))
+
+
+def delete_all_orphans(db: Session) -> OrphanDeletion:
+    """Delete every parked orphan (server-side, not just the visible tray page)."""
+    stmt = (
+        select(Photo)
+        .where(
+            Photo.status == PhotoStatus.ORPHAN,
+            Photo.product_id.is_(None),
+            Photo.is_qr_boundary.is_(False),
+        )
+        .order_by(Photo.id)
+    )
+    photos = list(db.scalars(stmt))
+    files = [_snapshot_files(photo) for photo in photos]
+    for photo in photos:
+        db.delete(photo)
+    db.flush()
+    return OrphanDeletion(files=files, remaining_count=orphan_count(db))
+
+
+def remove_deleted_orphan_files(
+    files: Sequence[DeletedPhotoFile], *, paths: DataPaths | None = None
+) -> int:
+    """Best-effort unlink of the files behind committed deletes; returns the failure count.
+
+    Only ever called *after* the transaction committed: a rolled-back delete keeps its archive
+    copy, thumbnail and vision copy on disk.
+    """
+    resolved = paths or get_data_paths()
+    failed = 0
+    for entry in files:
+        try:
+            image_service.remove_photo_artifacts(
+                resolved, photo_id=entry.photo_id, stored_path=entry.stored_path
+            )
+        except Exception:  # noqa: BLE001 - cleanup must never fail the request
+            failed += 1
+            logger.warning(
+                "Could not remove local files for deleted photo %s", entry.photo_id, exc_info=True
+            )
+    return failed

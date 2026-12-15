@@ -144,6 +144,9 @@ data/
 | GET | `/api/v1/ingest/runs/{run_id}` | one run plus its per-file detail rows |
 | GET | `/api/v1/ingest/orphans` | photos parked in `processed/_unassigned/` (`?limit=`) |
 | POST | `/api/v1/ingest/orphans/{photo_id}/assign` | `{sku_code}` or `{product_id}` → creates the product when needed |
+| DELETE | `/api/v1/ingest/orphans/{photo_id}` | delete one parked orphan: row + archive copy, thumbnail and vision copy |
+| POST | `/api/v1/ingest/orphans/bulk-delete` | `{photo_ids}` → all-or-nothing delete of the selected orphans |
+| DELETE | `/api/v1/ingest/orphans` | delete every parked orphan (the whole tray, not just the loaded page) |
 | GET | `/api/v1/media/photos/{photo_id}` | image bytes, `?size=thumb` (400 px) or `?size=full` |
 
 **Vision AI listing engine (Step 4)**
@@ -295,6 +298,19 @@ Per file the pipeline is:
 6. **Assign orphans** — `POST /ingest/orphans/{id}/assign` with `{sku_code}` (or
    `{product_id}`) moves the photo into the product folder. A `GENERATED` code gets a new
    DRAFT product automatically; the first photo of a product becomes its `is_primary` image.
+   Orphans you do not need can be deleted instead: `DELETE /ingest/orphans/{id}`,
+   `POST /ingest/orphans/bulk-delete` with `{photo_ids}`, or `DELETE /ingest/orphans` for the
+   whole tray. Each returns `{deleted_ids, deleted_count, remaining_count}`.
+7. **Delete orphans safely** — the guard is strict: a photo must be in `ORPHAN` status with no
+   product and not be a QR label shot, otherwise the request fails with
+   `409 PHOTO_NOT_AN_ORPHAN` (bulk delete is all-or-nothing, so one bad id rejects the batch;
+   an unknown id is `404 PHOTO_NOT_FOUND` with `missing_ids`). The transaction commits before
+   any file is unlinked; only then are `processed/_unassigned/…`, `derived/thumbs/{id}.jpg` and
+   `derived/ai/{id}.jpg` removed, and the empty `_unassigned/` folder is dropped with the last
+   orphan. The inbox is never touched (a same-named file may have arrived there since) and
+   nothing re-scans `_unassigned/`, so a deleted orphan cannot come back — re-dropping the
+   same photo into the inbox simply ingests a new orphan with a new id. There is no undo or
+   trash: deletion is permanent.
 
 `GET /media/photos/{id}?size=thumb|full` streams the derived thumbnail or the stored
 original, so the browser never needs access to `data/`.
@@ -717,7 +733,7 @@ Step 2 coverage:
 - **void rules** — `GENERATED` → `VOID` succeeds and numbers never rewind, `ASSIGNED` →
   `409 SKU_ASSIGNED`, batch void skips assigned codes.
 
-Step 3 coverage (**113 tests in total**, 31 of them for ingestion):
+Step 3 coverage (**629 tests in total**, 38 of them for ingestion):
 
 - **scan pipeline** — the 8-photo fixture set (`label-1, 3 photos, label-2, 3 photos`) yields
   two products with three photos each, `sort_index` 1…3, files renamed `01.jpg…` in
@@ -727,6 +743,11 @@ Step 3 coverage (**113 tests in total**, 31 of them for ingestion):
 - **dry run** — counts are reported but nothing is moved and no run row is written;
 - **orphans** — assigning to a `GENERATED` code creates the DRAFT product, the first photo
   becomes `is_primary`, assigning to an existing product appends the next `sort_index`;
+- **orphan deletion** — single, bulk and clear-all all drop the row and the archive copy,
+  thumbnail and vision copy, leaving product photos and their files alone; the last orphan
+  takes `_unassigned/` with it; attached photos and label shots get `409 PHOTO_NOT_AN_ORPHAN`
+  and an unknown id `404`; bulk delete is all-or-nothing, clear-all is idempotent, and a
+  failed commit leaves every file in place;
 - **watcher** — a file dropped after `start` is ingested by the debounced scan and the run is
   tagged `WATCH`, while Syncthing's `*.tmp` partials are ignored;
 - **API contract** — every ingest/media endpoint's status codes and envelope, including

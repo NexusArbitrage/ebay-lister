@@ -19,6 +19,7 @@ import type {
   LocationSyncResponse,
   OrphanAssignRequest,
   OrphanAssignResponse,
+  OrphanDeleteResponse,
   OrphanListResponse,
   Photo,
   PhotoCropBox,
@@ -200,6 +201,21 @@ export const ingestApi = {
       method: "POST",
       body: payload,
     }),
+
+  /** Delete one parked orphan: its row plus archive copy, thumbnail and vision copy. */
+  deleteOrphan: (photoId: number): Promise<OrphanDeleteResponse> =>
+    request<OrphanDeleteResponse>(`/ingest/orphans/${photoId}`, { method: "DELETE" }),
+
+  /** Delete the selected orphans all-or-nothing: one non-orphan id rejects the whole batch. */
+  bulkDeleteOrphans: (photoIds: number[]): Promise<OrphanDeleteResponse> =>
+    request<OrphanDeleteResponse>("/ingest/orphans/bulk-delete", {
+      method: "POST",
+      body: { photo_ids: photoIds },
+    }),
+
+  /** Delete every parked orphan (the whole tray, not just the loaded page). */
+  clearOrphans: (): Promise<OrphanDeleteResponse> =>
+    request<OrphanDeleteResponse>("/ingest/orphans", { method: "DELETE" }),
 
   /** Absolute `<img src>` for a photo row (thumbnail, or the full archive copy). */
   photoUrl: (photo: Photo, size: PhotoSize = "thumb"): string =>
