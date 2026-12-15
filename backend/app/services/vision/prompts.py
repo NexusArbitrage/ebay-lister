@@ -31,6 +31,7 @@ from app.services.listing_rules import (
 )
 from app.services.vision.base import (
     ITEM_SPECIFICS_SCHEMA,
+    AspectHint,
     ListingContext,
     VisionResult,
     prepare_response_schema,
@@ -179,6 +180,49 @@ RESPONSE_SCHEMA: dict[str, Any] = {
 }
 
 
+#: Version stamped on the aspect-fill ``VisionRequest`` (it is a separate contract from the
+#: listing prompt, so it carries its own version rather than bumping ``PROMPT_VERSION``).
+ASPECT_FILL_PROMPT_VERSION = "v1"
+
+#: System prompt for the text-only aspect-fill call (no photos, missing aspects only).
+ASPECT_FILL_SYSTEM_PROMPT = """\
+You fill in missing eBay item specifics for a listing in the United Kingdom.
+Rules that always apply:
+- Use only the listing copy, the product details and the seller's notes supplied below.
+  Never invent a brand, model, size, material, measurement or defect.
+- Answer with each aspect's exact name, as given in the request.
+- Where an aspect lists accepted values, use one of them verbatim.
+- If an aspect truly cannot be known, answer "Does not apply" rather than guessing.
+- British English spelling throughout.
+- Return exactly one JSON object that matches the response schema. No markdown fences, no
+  prose before or after it.
+"""
+
+#: User prompt for the aspect-fill call. ``{aspect_lines}`` lists the missing aspects.
+ASPECT_FILL_USER_PROMPT_TEMPLATE = """\
+Listing title: {title}
+{details_block}
+Listing description:
+{description}
+
+Item specifics already known:
+{known_block}
+
+Answer ONLY these missing eBay item specifics, under their exact names:
+{aspect_lines}
+
+Return the JSON object now.
+"""
+
+#: JSON schema for the aspect-fill call — the same list-of-pairs contract as the listing
+#: prompt, without title/description so the second call can never rewrite the copy.
+ASPECT_FILL_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["item_specifics"],
+    "properties": {"item_specifics": ITEM_SPECIFICS_SCHEMA},
+}
+
+
 class PromptTemplateLike(Protocol):
     """The columns of ``prompt_templates`` that rendering needs (avoids a DB import).
 
@@ -211,9 +255,77 @@ class RenderedPrompt:
     provider: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class AspectFillPrompt:
+    """What the text-only aspect-fill request sends (no template row involved)."""
+
+    system_prompt: str
+    user_prompt: str
+    response_schema: dict[str, Any]
+    prompt_version: str = ASPECT_FILL_PROMPT_VERSION
+
+
 def build_response_schema() -> dict[str, Any]:
     """A fresh copy of :data:`RESPONSE_SCHEMA`, so callers cannot mutate the constant."""
     return copy.deepcopy(RESPONSE_SCHEMA)
+
+
+def render_aspect_fill_prompt(
+    *,
+    title: str,
+    description: str | None = None,
+    brand: str | None = None,
+    product_code: str | None = None,
+    item_specifics: dict[str, Any] | None = None,
+    aspect_hints: tuple[AspectHint, ...] = (),
+) -> AspectFillPrompt:
+    """Render the missing-aspects request for one product (bounded by the same caps).
+
+    ``aspect_hints`` are the category's *unanswered* aspects, required first (the order
+    :func:`app.services.ebay.taxonomy.constraints_for` returns). Only the first
+    :data:`MAX_PROMPT_ASPECTS` are sent, and selection-only lists are capped at
+    :data:`MAX_PROMPT_ASPECT_VALUES` values each, so the call stays small.
+    """
+    hints = [hint for hint in aspect_hints if hint.name][:MAX_PROMPT_ASPECTS]
+    aspect_lines = []
+    for hint in hints:
+        detail = "required" if hint.is_required else "optional"
+        if hint.selection_only and hint.allowed_values:
+            values = ", ".join(hint.allowed_values[:MAX_PROMPT_ASPECT_VALUES])
+            detail += f"; use one of: {values}"
+        aspect_lines.append(f"- {hint.name} ({detail})")
+    if not aspect_lines:
+        aspect_lines.append("- (none)")
+
+    known_lines = [
+        f"- {name}: {value}"
+        for name, value in (item_specifics or {}).items()
+        if str(name).strip() and str(value).strip()
+    ]
+    details_lines = []
+    brand_text = (brand or "").strip()
+    if brand_text:
+        details_lines.append(f"Brand: {brand_text}")
+    code_text = (product_code or "").strip()
+    if code_text:
+        details_lines.append(f"Product code (MPN): {code_text}")
+    details_block = "\n".join(details_lines) + ("\n" if details_lines else "")
+
+    user_prompt = _safe_format(
+        ASPECT_FILL_USER_PROMPT_TEMPLATE,
+        {
+            "title": " ".join(str(title or "").split()),
+            "details_block": details_block,
+            "description": (description or "").strip() or "(no description yet)",
+            "known_block": "\n".join(known_lines) if known_lines else "- (none)",
+            "aspect_lines": "\n".join(aspect_lines),
+        },
+    ).strip()
+    return AspectFillPrompt(
+        system_prompt=ASPECT_FILL_SYSTEM_PROMPT.strip(),
+        user_prompt=user_prompt,
+        response_schema=copy.deepcopy(ASPECT_FILL_RESPONSE_SCHEMA),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -451,6 +563,10 @@ def enforce_listing_rules(
 
 
 __all__ = [
+    "ASPECT_FILL_PROMPT_VERSION",
+    "ASPECT_FILL_RESPONSE_SCHEMA",
+    "ASPECT_FILL_SYSTEM_PROMPT",
+    "ASPECT_FILL_USER_PROMPT_TEMPLATE",
     "CONDITION_WORDS",
     "DEFAULT_SEO_RULES",
     "DEFAULT_TITLE_MAX_CHARS",
@@ -459,6 +575,7 @@ __all__ = [
     "MAX_PROMPT_ASPECT_VALUES",
     "PROMPT_VERSION",
     "RESPONSE_SCHEMA",
+    "AspectFillPrompt",
     "RenderedPrompt",
     "SEO_RULES_KEY",
     "SYSTEM_PROMPT",
@@ -467,6 +584,7 @@ __all__ = [
     "build_response_schema",
     "enforce_listing_rules",
     "normalise_seo_rules",
+    "render_aspect_fill_prompt",
     "render_prompt",
     "render_rule_instructions",
 ]

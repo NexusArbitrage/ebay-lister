@@ -14,6 +14,8 @@ Public surface, so callers do not have to know the module layout::
 from __future__ import annotations
 
 from app.services.vision.base import (
+    AspectFillResponse,
+    AspectFillResult,
     AspectHint,
     ImageInput,
     ItemSpecific,
@@ -25,6 +27,7 @@ from app.services.vision.base import (
     VisionResponse,
     VisionResult,
     VisionSchemaError,
+    parse_aspect_fill_result,
     parse_vision_result,
     prepare_response_schema,
     run_with_retries,
@@ -37,19 +40,26 @@ from app.services.vision.factory import (
     reset_vision_provider,
 )
 from app.services.vision.prompts import (
+    ASPECT_FILL_PROMPT_VERSION,
     DEFAULT_SEO_RULES,
     PROMPT_VERSION,
     SEO_RULES_KEY,
+    AspectFillPrompt,
     RenderedPrompt,
     build_response_schema,
     enforce_listing_rules,
     normalise_seo_rules,
+    render_aspect_fill_prompt,
     render_prompt,
     render_rule_instructions,
 )
 
 __all__ = [
+    "ASPECT_FILL_PROMPT_VERSION",
     "DEFAULT_SEO_RULES",
+    "AspectFillPrompt",
+    "AspectFillResponse",
+    "AspectFillResult",
     "AspectHint",
     "ImageInput",
     "ItemSpecific",
@@ -69,8 +79,10 @@ __all__ = [
     "enforce_listing_rules",
     "get_vision_provider",
     "normalise_seo_rules",
+    "parse_aspect_fill_result",
     "parse_vision_result",
     "prepare_response_schema",
+    "render_aspect_fill_prompt",
     "render_prompt",
     "render_rule_instructions",
     "reset_vision_provider",

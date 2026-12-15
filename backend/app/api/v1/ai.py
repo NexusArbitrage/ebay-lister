@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, BackgroundTasks, Query, status
 
-from app.api.deps import DbSession, SettingsDep
+from app.api.deps import DbSession, EbayClientDep, SettingsDep
 from app.core.exceptions import ValidationAppError
 from app.schemas.ai import (
     AiApplyResponse,
@@ -56,6 +56,7 @@ def generate_listing(
     product_id: int,
     db: DbSession,
     settings: SettingsDep,
+    client: EbayClientDep,
     payload: GenerateRequest | None = None,
     force: bool = Query(
         False, description="Bypass the input-hash cache (same as the JSON body's force)"
@@ -68,6 +69,10 @@ def generate_listing(
     ``ai_generations`` row is committed with ``status=ERROR`` and returned with
     ``succeeded=false``, which is the same shape the bulk job reports per product.
 
+    A fresh generation also grounds the category via eBay Taxonomy suggestions and fills
+    missing required aspects; non-fatal problems come back in ``warnings`` and the draft still
+    succeeds (Session B).
+
     ``force`` is accepted in the query string as well as the body (PLAN.md §4.5 writes it as
     ``?force=true``), so the review page's Regenerate button can be a plain URL.
     """
@@ -77,6 +82,7 @@ def generate_listing(
         product,
         force=force or bool(payload and payload.force),
         settings=settings,
+        ebay_client=client,
     )
     db.commit()
     return GenerateResponse.from_outcome(outcome)

@@ -13,9 +13,10 @@ need?" without an eBay call, so:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, or_, select
@@ -26,7 +27,7 @@ from app.core.exceptions import ValidationAppError
 from app.core.logging import get_logger
 from app.db.base import utcnow
 from app.db.enums import AspectCardinality, AspectMode
-from app.models.ebay import EbayCategory, EbayCategoryAspect
+from app.models.ebay import EbayCategory, EbayCategoryAspect, EbayCategorySuggestion
 from app.services.ebay.auth import OAUTH_SCOPES
 from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import EbayApiError
@@ -39,6 +40,9 @@ COMMERCE_SCOPE = OAUTH_SCOPES[0]
 DEFAULT_TREE_PATH = "/commerce/taxonomy/v1/get_default_category_tree_id"
 CATEGORY_TREE_PATH = "/commerce/taxonomy/v1/category_tree/{tree_id}"
 ITEM_ASPECTS_PATH = "/commerce/taxonomy/v1/category_tree/{tree_id}/get_item_aspects_for_category"
+CATEGORY_SUGGESTIONS_PATH = (
+    "/commerce/taxonomy/v1/category_tree/{tree_id}/get_category_suggestions"
+)
 
 #: eBay accepts at most 10 category ids per aspect request (PLAN.md §10.4).
 MAX_ASPECT_CATEGORIES = 10
@@ -46,6 +50,24 @@ MAX_ASPECT_CATEGORIES = 10
 #: Default page size for the category picker, and its hard ceiling.
 DEFAULT_SEARCH_LIMIT = 25
 MAX_SEARCH_LIMIT = 100
+
+#: How many runner-up suggestions are kept on ``products.category_candidates`` (3–5 chips).
+MAX_CATEGORY_CANDIDATES = 5
+
+#: Longest fallback query (significant title words) when the full title returns nothing.
+MAX_FALLBACK_WORDS = 6
+
+#: Warning when eBay answered but the local tree is empty: the user must sync in Settings.
+MSG_CATEGORY_TREE_NOT_SYNCED = (
+    "eBay returned category suggestions but the local category tree has no rows for tree "
+    "{tree_id} — run “Sync Categories” on the Settings page so leaf categories can be verified."
+)
+
+#: Aspect names kept on a category change even when the leaf does not list them (mirrors the
+#: mapper's Brand/MPN pairing, so the dedicated columns are never dropped).
+PRESERVED_ASPECT_NAMES = frozenset({"brand", "mpn", "manufacturer part number"})
+
+_WORD_RE = re.compile(r"[0-9A-Za-z\u00C0-\u024F]+(?:-[0-9A-Za-z\u00C0-\u024F]+)*")
 
 
 @dataclass(slots=True)
@@ -68,6 +90,51 @@ class AspectSyncResult:
     categories: list[str] = field(default_factory=list)
     aspects: int = 0
     per_category: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryCandidate:
+    """One suggested eBay leaf category in the shape stored on ``products.category_candidates``.
+
+    ``selectable`` is ``True`` for a leaf the local ``ebay_categories`` row says can hold an
+    offer, and ``False`` for a parent category (the review UI renders those as disabled chips).
+    ``source`` records which query produced it: ``"ebay_suggestions"`` for the full title or
+    ``"ebay_suggestions_fallback"`` for the shortened retry query.
+    """
+
+    category_id: str
+    category_name: str
+    category_path: str
+    relevancy: float | None = None
+    selectable: bool = True
+    source: str = "ebay_suggestions"
+
+    def as_dict(self) -> dict[str, Any]:
+        """JSON-safe shape persisted to ``products.category_candidates``."""
+        return {
+            "category_id": self.category_id,
+            "category_name": self.category_name,
+            "category_path": self.category_path,
+            "relevancy": self.relevancy,
+            "selectable": self.selectable,
+            "source": self.source,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> CategoryCandidate | None:
+        """Rebuild a candidate from stored JSON (``None`` for a nameless entry)."""
+        category_id = str(raw.get("category_id") or "").strip()
+        if not category_id:
+            return None
+        name = str(raw.get("category_name") or "").strip()
+        return cls(
+            category_id=category_id,
+            category_name=name,
+            category_path=str(raw.get("category_path") or name).strip(),
+            relevancy=_float_or_none(raw.get("relevancy")),
+            selectable=bool(raw.get("selectable", True)),
+            source=str(raw.get("source") or "ebay_suggestions"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,18 +168,21 @@ def _taxonomy_json(
     path: str,
     *,
     params: dict[str, Any] | None = None,
-    body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """One Taxonomy call; a 403 becomes the instruction the owner can actually act on.
+    """One Taxonomy **GET** with query parameters; a 403 becomes the instruction the owner can
+    actually act on.
+
+    Every Commerce Taxonomy endpoint this app calls (``get_default_category_tree_id``,
+    ``category_tree/{id}``, ``get_item_aspects_for_category``, ``getCategorySuggestions``) is a
+    read served only over ``GET`` with query parameters — eBay answers a ``POST`` (or a JSON
+    body) with ``400 2004: Invalid request``. There is deliberately no ``POST`` branch here.
 
     Taxonomy is the only part of the app that needs eBay's bare ``api_scope`` grant, so a refresh
     token minted before that scope was added fails here while the publisher keeps working — which
     is exactly the moment a vague "HTTP 403" costs an hour.
     """
     try:
-        if body is None:
-            return client.get_json(path, params=params)
-        return client.post_json(path, body)
+        return client.get_json(path, params=params)
     except EbayApiError as exc:
         if exc.http_status != 403:
             raise
@@ -280,7 +350,7 @@ def sync_category_aspects(
         payload = _taxonomy_json(
             client,
             ITEM_ASPECTS_PATH.format(tree_id=effective_tree),
-            body={"category_id": category_id},
+            params={"category_id": category_id},
         )
         aspects = payload.get("aspects")
         entries = (
@@ -428,8 +498,345 @@ def get_category(db: Session, category_id: str) -> EbayCategory | None:
     )
 
 
+def parse_category_suggestions(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """``getCategorySuggestions`` → the small parsed list the cache stores.
+
+    Reads ``categorySuggestions[].category{categoryId,categoryName}``, the ancestor path
+    (``categoryTreeNodeAncestors[]``, root/eBay labels dropped) and ``relevancy``. Entries
+    without an id or name — and duplicates — are skipped, and the API's own ranking order is
+    preserved.
+    """
+    entries = payload.get("categorySuggestions")
+    parsed: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, Mapping):
+            continue
+        category = entry.get("category")
+        if not isinstance(category, Mapping):
+            continue
+        category_id = str(category.get("categoryId") or "").strip()
+        name = str(category.get("categoryName") or "").strip()
+        if not category_id or not name or category_id in seen:
+            continue
+
+        ordered_ancestors: list[tuple[int, int, dict[str, str]]] = []
+        raw_ancestors = entry.get("categoryTreeNodeAncestors")
+        if isinstance(raw_ancestors, list):
+            for index, ancestor in enumerate(raw_ancestors):
+                if not isinstance(ancestor, Mapping):
+                    continue
+                ancestor_category = ancestor.get("category")
+                if not isinstance(ancestor_category, Mapping):
+                    continue
+                ancestor_name = str(ancestor_category.get("categoryName") or "").strip()
+                if not ancestor_name or ancestor_name.lower() in {"root", "ebay"}:
+                    continue
+                try:
+                    sort_level = int(str(ancestor.get("categoryTreeNodeLevel")))
+                except (TypeError, ValueError):
+                    sort_level = index
+                ordered_ancestors.append(
+                    (
+                        sort_level,
+                        index,
+                        {
+                            "category_id": str(ancestor_category.get("categoryId") or "").strip(),
+                            "category_name": ancestor_name,
+                        },
+                    )
+                )
+        ordered_ancestors.sort(key=lambda item: (item[0], item[1]))
+
+        parsed.append(
+            {
+                "category_id": category_id,
+                "category_name": name,
+                "ancestors": [item[2] for item in ordered_ancestors],
+                "relevancy": _float_or_none(entry.get("relevancy")),
+            }
+        )
+        seen.add(category_id)
+    return parsed
+
+
+def get_cached_suggestions(
+    db: Session,
+    tree_id: str,
+    query: str,
+    *,
+    settings: Settings | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]] | None:
+    """The cached parsed suggestions for one query, or ``None`` when missing/stale."""
+    resolved = settings or get_settings()
+    key = _suggestion_query_key(query)
+    if not key:
+        return None
+    row = db.scalar(
+        select(EbayCategorySuggestion).where(
+            EbayCategorySuggestion.category_tree_id == str(tree_id),
+            EbayCategorySuggestion.query_key == key,
+        )
+    )
+    if row is None:
+        return None
+    current = now or utcnow()
+    if not _is_fresh(
+        row.fetched_at,
+        ttl_days=int(resolved.ebay_category_suggestion_ttl_days),
+        now=current,
+    ):
+        return None
+    payload = row.payload if isinstance(row.payload, Mapping) else {}
+    suggestions = payload.get("suggestions")
+    return list(suggestions) if isinstance(suggestions, list) else []
+
+
+def _store_suggestions(
+    db: Session,
+    *,
+    tree_id: str,
+    marketplace_id: str,
+    query: str,
+    suggestions: list[dict[str, Any]],
+) -> EbayCategorySuggestion:
+    """Upsert one cached suggestion answer (an empty list is cached too — it is an answer)."""
+    key = _suggestion_query_key(query)
+    row = db.scalar(
+        select(EbayCategorySuggestion).where(
+            EbayCategorySuggestion.category_tree_id == str(tree_id),
+            EbayCategorySuggestion.query_key == key,
+        )
+    )
+    if row is None:
+        row = EbayCategorySuggestion(
+            category_tree_id=str(tree_id), query_key=key, marketplace_id=marketplace_id
+        )
+        db.add(row)
+    row.marketplace_id = marketplace_id
+    row.payload = {"query": normalise_suggestion_query(query), "suggestions": suggestions}
+    row.fetched_at = utcnow()
+    return row
+
+
+def suggest_categories(
+    db: Session,
+    client: EbayClient,
+    query: str,
+    *,
+    tree_id: str | None = None,
+    settings: Settings | None = None,
+    refresh: bool = False,
+) -> list[dict[str, Any]]:
+    """eBay Taxonomy's ``getCategorySuggestions`` for one title, cached per query.
+
+    One metered call per distinct query inside the TTL; a cache hit costs 0 calls. The tree
+    id is resolved once (an explicit setting — ``3`` for eBay UK — skips the lookup call).
+    """
+    text = normalise_suggestion_query(query)
+    if not text:
+        return []
+    resolved = settings or get_settings()
+    effective_tree = (tree_id or "").strip() or (resolved.ebay_category_tree_id or "").strip()
+    if not effective_tree or effective_tree == "0":
+        effective_tree = resolve_tree_id(db, client, settings=resolved)
+
+    if not refresh:
+        cached = get_cached_suggestions(db, effective_tree, text, settings=resolved)
+        if cached is not None:
+            return cached
+
+    payload = _taxonomy_json(
+        client,
+        CATEGORY_SUGGESTIONS_PATH.format(tree_id=effective_tree),
+        params={"q": text},
+    )
+    suggestions = parse_category_suggestions(payload)
+    _store_suggestions(
+        db,
+        tree_id=effective_tree,
+        marketplace_id=resolved.ebay_marketplace_id,
+        query=text,
+        suggestions=suggestions,
+    )
+    db.flush()
+    logger.info(
+        "getCategorySuggestions(%r, tree %s) → %s suggestion(s)",
+        text,
+        effective_tree,
+        len(suggestions),
+    )
+    return suggestions
+
+
+def resolve_suggestions(
+    db: Session,
+    suggestions: Sequence[Mapping[str, Any]],
+    *,
+    tree_id: str,
+    source: str = "ebay_suggestions",
+    limit: int = MAX_CATEGORY_CANDIDATES,
+    warnings: list[str] | None = None,
+) -> list[CategoryCandidate]:
+    """Normalise parsed suggestions against the cached tree → runner-up candidates.
+
+    The cached ``ebay_categories`` row is the authority on the breadcrumb and the leaf flag: a
+    suggestion whose row is a parent is kept (the UI shows it disabled) but never picked. When
+    the local tree has no rows at all, the ancestor names from eBay's payload build the path
+    and a clear warning tells the owner to sync the tree in Settings.
+    """
+    tree = str(tree_id or "").strip()
+    if suggestions and tree and cached_category_count(db, tree) == 0 and warnings is not None:
+        message = MSG_CATEGORY_TREE_NOT_SYNCED.format(tree_id=tree)
+        if message not in warnings:
+            warnings.append(message)
+
+    candidates: list[CategoryCandidate] = []
+    seen: set[str] = set()
+    for raw in suggestions:
+        if not isinstance(raw, Mapping):
+            continue
+        category_id = str(raw.get("category_id") or "").strip()
+        name = str(raw.get("category_name") or "").strip()
+        if not category_id or not name or category_id in seen:
+            continue
+        row = get_category_in_tree(db, tree, category_id) if tree else None
+        if row is not None:
+            display_name = row.name or name
+            path = row.full_path or display_name
+            selectable = bool(row.is_leaf)
+        else:
+            ancestors = [
+                str(ancestor.get("category_name") or "").strip()
+                for ancestor in raw.get("ancestors") or []
+                if isinstance(ancestor, Mapping)
+            ]
+            path = " > ".join([*(part for part in ancestors if part), name])
+            display_name = name
+            selectable = True
+        candidates.append(
+            CategoryCandidate(
+                category_id=category_id,
+                category_name=display_name,
+                category_path=path,
+                relevancy=_float_or_none(raw.get("relevancy")),
+                selectable=selectable,
+                source=source,
+            )
+        )
+        seen.add(category_id)
+
+    if any(candidate.relevancy is not None for candidate in candidates):
+        # Stable sort: eBay's own ranking still decides ties and missing relevancy.
+        candidates.sort(key=lambda candidate: -(candidate.relevancy or 0.0))
+    return candidates[: max(1, limit)]
+
+
+def pick_candidate(candidates: Sequence[CategoryCandidate]) -> CategoryCandidate | None:
+    """The top-ranked **selectable leaf** candidate, or ``None`` when only parents remain."""
+    for candidate in candidates:
+        if candidate.selectable:
+            return candidate
+    return None
+
+
+def filter_specifics_to_category(
+    constraints: Sequence[AspectConstraint], specifics: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Keep only the aspects the new leaf lists, plus Brand/MPN.
+
+    A draft written before the category was known carries aspects for *some* category; once
+    grounding picks the real leaf, the unrelated ones are dropped so the reviewer sees the new
+    category's vocabulary. An empty constraint list (aspects not cached yet) is "nothing to
+    filter by" and leaves the draft untouched.
+    """
+    if not constraints:
+        return dict(specifics)
+    known = {constraint.name.strip().lower() for constraint in constraints}
+    allowed = known | PRESERVED_ASPECT_NAMES
+    return {
+        key: value for key, value in specifics.items() if str(key).strip().lower() in allowed
+    }
+
+
 # --------------------------------------------------------------------------- #
 # Aspect constraints (required / selection-only rules, 0 eBay calls)
+def get_category_in_tree(db: Session, tree_id: str, category_id: str) -> EbayCategory | None:
+    """One cached category inside a specific tree (the suggestion resolver's lookup)."""
+    return db.scalar(
+        select(EbayCategory)
+        .where(
+            EbayCategory.category_tree_id == str(tree_id),
+            EbayCategory.category_id == str(category_id),
+        )
+        .limit(1)
+    )
+
+
+def cached_category_count(db: Session, tree_id: str) -> int:
+    """How many ``ebay_categories`` rows exist for one tree (0 = never synced)."""
+    return int(
+        db.scalar(
+            select(func.count())
+            .select_from(EbayCategory)
+            .where(EbayCategory.category_tree_id == str(tree_id))
+        )
+        or 0
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Category suggestions (eBay Taxonomy getCategorySuggestions, cached per query)
+# --------------------------------------------------------------------------- #
+def _float_or_none(raw: object) -> float | None:
+    """Parse eBay's ``relevancy`` (often a string) to a float, else ``None``."""
+    if raw is None:
+        return None
+    try:
+        return float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def normalise_suggestion_query(text: str | None) -> str:
+    """Collapse whitespace so ``"Mens  Tee "`` and ``"Mens Tee"`` share one cache entry."""
+    return " ".join(str(text or "").split()).strip()
+
+
+def _suggestion_query_key(text: str) -> str:
+    """Cache key: the normalised, lower-cased query, capped at the column width."""
+    return normalise_suggestion_query(text).lower()[:255]
+
+
+def suggestion_queries(title: str | None) -> list[str]:
+    """The queries to try for one listing title: the full title, then one short fallback.
+
+    The full 72–80 character title is what eBay's relevance engine wants, but a title stuffed
+    with size/colour/MPN tail words can return zero suggestions — so one shorter query of the
+    first :data:`MAX_FALLBACK_WORDS` significant words is tried before giving up.
+    """
+    full = normalise_suggestion_query(title)
+    if not full:
+        return []
+    queries = [full]
+    words = _WORD_RE.findall(full)
+    if len(words) >= 3:
+        cut = min(MAX_FALLBACK_WORDS, len(words) - 1)
+        short = " ".join(words[:cut])
+        if short and short.lower() != full.lower():
+            queries.append(short)
+    return queries
+
+
+def _is_fresh(fetched_at: datetime, *, ttl_days: int, now: datetime) -> bool:
+    """``True`` when ``fetched_at`` is inside the configured TTL (``ttl_days <= 0`` = never)."""
+    if ttl_days <= 0:
+        return False
+    return fetched_at >= now - timedelta(days=ttl_days)
+
+
+
 # --------------------------------------------------------------------------- #
 def constraints_for(db: Session, category_id: str) -> list[AspectConstraint]:
     """The cached aspects of one category as immutable constraints.
@@ -583,6 +990,19 @@ def _aspect_values(
     return values
 
 
+def missing_aspects(
+    constraints: Sequence[AspectConstraint],
+    specifics: Mapping[str, Any],
+    *,
+    extra_aspects: Mapping[str, str] | None = None,
+) -> list[AspectConstraint]:
+    """Every aspect nobody has answered yet (input order, which is required-first)."""
+    extras = extra_aspects or {}
+    return [
+        aspect for aspect in constraints if not _aspect_values(aspect, specifics, extras)
+    ]
+
+
 def missing_required(
     constraints: Sequence[AspectConstraint],
     specifics: Mapping[str, Any],
@@ -590,11 +1010,10 @@ def missing_required(
     extra_aspects: Mapping[str, str] | None = None,
 ) -> list[AspectConstraint]:
     """Required aspects nobody has answered yet (input order, which is required-first)."""
-    extras = extra_aspects or {}
     return [
         aspect
-        for aspect in constraints
-        if aspect.is_required and not _aspect_values(aspect, specifics, extras)
+        for aspect in missing_aspects(constraints, specifics, extra_aspects=extra_aspects)
+        if aspect.is_required
     ]
 
 
@@ -628,26 +1047,43 @@ def category_cache_stats(db: Session) -> tuple[int, datetime | None]:
 
 
 __all__ = [
+    "CATEGORY_SUGGESTIONS_PATH",
     "CATEGORY_TREE_PATH",
     "DEFAULT_SEARCH_LIMIT",
     "DEFAULT_TREE_PATH",
     "ITEM_ASPECTS_PATH",
     "MAX_ASPECT_CATEGORIES",
+    "MAX_CATEGORY_CANDIDATES",
+    "MAX_FALLBACK_WORDS",
     "MAX_SEARCH_LIMIT",
+    "MSG_CATEGORY_TREE_NOT_SYNCED",
+    "PRESERVED_ASPECT_NAMES",
     "AspectConstraint",
     "AspectSyncResult",
+    "CategoryCandidate",
     "CategorySyncResult",
+    "cached_category_count",
     "canonical_value",
     "canonicalise_specifics",
     "canonicalise_values",
     "category_cache_stats",
     "constraints_for",
+    "filter_specifics_to_category",
     "get_cached_aspects",
+    "get_cached_suggestions",
     "get_category",
+    "get_category_in_tree",
     "invalid_selection",
+    "missing_aspects",
     "missing_required",
+    "normalise_suggestion_query",
+    "parse_category_suggestions",
+    "pick_candidate",
+    "resolve_suggestions",
     "resolve_tree_id",
     "search_categories",
+    "suggest_categories",
+    "suggestion_queries",
     "sync_categories",
     "sync_category_aspects",
 ]

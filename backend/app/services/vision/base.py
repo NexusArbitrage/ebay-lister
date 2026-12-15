@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -101,6 +101,51 @@ class ItemSpecific(BaseModel):
     value: str
 
 
+def _flatten_item_specifics(value: Any) -> dict[str, str]:
+    """Flatten either wire shape into ``{aspect: string}`` pairs.
+
+    The response schema asks for ``[{"name": "Size", "value": "L"}]``; a template stored
+    before that contract changed — or a model that ignores the guidance — may answer with a
+    plain object instead. Both are accepted, because either one is a usable listing and the
+    only unacceptable outcome is throwing the whole answer away over formatting.
+    """
+    pairs: list[tuple[Any, Any]] = []
+    if isinstance(value, dict):
+        pairs = list(value.items())
+    elif isinstance(value, (list, tuple)):
+        for entry in value:
+            if not isinstance(entry, dict):
+                continue  # not a pair at all: skip it rather than sink the draft
+            name = entry.get("name")
+            if isinstance(entry.get("value"), (list, tuple)) and str(name or "").strip():
+                # eBay aspects are often multi-valued; the join below renders the parts.
+                pairs.append((name, entry["value"]))
+                continue
+            try:
+                specific = ItemSpecific.model_validate(entry)
+            except ValidationError:
+                continue  # a pair without a name or a value
+            pairs.append((specific.name, specific.value))
+    else:
+        return {}
+
+    specifics: dict[str, str] = {}
+    for raw_key, raw_value in pairs:
+        key = " ".join(str(raw_key).split())
+        if not key:
+            continue
+        if isinstance(raw_value, (list, tuple)):
+            rendered = ", ".join(
+                " ".join(str(item).split()) for item in raw_value if str(item).strip()
+            )
+        else:
+            rendered = " ".join(str(raw_value).split())
+        if not rendered:
+            continue
+        specifics[key[:64]] = rendered[:255]
+    return dict(list(specifics.items())[:ITEM_SPECIFICS_LIMIT])
+
+
 class VisionResult(BaseModel):
     """One listing draft as the model must return it.
 
@@ -150,53 +195,31 @@ class VisionResult(BaseModel):
     @field_validator("item_specifics", mode="before")
     @classmethod
     def _normalise_specifics(cls, value: Any) -> dict[str, str]:
-        """Flatten either wire shape into ``{aspect: string}`` pairs.
-
-        The response schema asks for ``[{"name": "Size", "value": "L"}]``; a template stored
-        before that contract changed — or a model that ignores the guidance — may answer with a
-        plain object instead. Both are accepted, because either one is a usable listing and the
-        only unacceptable outcome is throwing the whole answer away over formatting.
-        """
-        pairs: list[tuple[Any, Any]] = []
-        if isinstance(value, dict):
-            pairs = list(value.items())
-        elif isinstance(value, (list, tuple)):
-            for entry in value:
-                if not isinstance(entry, dict):
-                    continue  # not a pair at all: skip it rather than sink the draft
-                name = entry.get("name")
-                if isinstance(entry.get("value"), (list, tuple)) and str(name or "").strip():
-                    # eBay aspects are often multi-valued; the join below renders the parts.
-                    pairs.append((name, entry["value"]))
-                    continue
-                try:
-                    specific = ItemSpecific.model_validate(entry)
-                except ValidationError:
-                    continue  # a pair without a name or a value
-                pairs.append((specific.name, specific.value))
-        else:
-            return {}
-
-        specifics: dict[str, str] = {}
-        for raw_key, raw_value in pairs:
-            key = " ".join(str(raw_key).split())
-            if not key:
-                continue
-            if isinstance(raw_value, (list, tuple)):
-                rendered = ", ".join(
-                    " ".join(str(item).split()) for item in raw_value if str(item).strip()
-                )
-            else:
-                rendered = " ".join(str(raw_value).split())
-            if not rendered:
-                continue
-            specifics[key[:64]] = rendered[:255]
-        return dict(list(specifics.items())[:ITEM_SPECIFICS_LIMIT])
+        """Flatten either wire shape into ``{aspect: string}`` pairs (see the helper)."""
+        return _flatten_item_specifics(value)
 
     @field_validator("confidence")
     @classmethod
     def _clamp_confidence(cls, value: float) -> float:
         return min(max(float(value), 0.0), 1.0)
+
+
+class AspectFillResult(BaseModel):
+    """The text-only aspect-fill call's answer: just an ``{aspect: value}`` map.
+
+    Deliberately not a :class:`VisionResult`: the second call has no photos and must not be
+    allowed to rewrite the title or description — it may only answer the missing aspects the
+    prompt listed.
+    """
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    item_specifics: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("item_specifics", mode="before")
+    @classmethod
+    def _normalise_specifics(cls, value: Any) -> dict[str, str]:
+        return _flatten_item_specifics(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -365,6 +388,20 @@ class VisionResponse:
     attempts: int = 1
 
 
+@dataclass(frozen=True, slots=True)
+class AspectFillResponse:
+    """A validated aspect-fill answer plus the telemetry the budget needs."""
+
+    result: AspectFillResult
+    raw_response: str
+    latency_ms: int
+    model: str
+    provider: str
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    attempts: int = 1
+
+
 class VisionProvider(Protocol):
     """What ``ai_service`` needs from any provider (Gemini, the fake, a future model)."""
 
@@ -375,6 +412,10 @@ class VisionProvider(Protocol):
         ...
 
     def generate(self, request: VisionRequest) -> VisionResponse:  # pragma: no cover
+        ...
+
+    def generate_aspects(self, request: VisionRequest) -> AspectFillResponse:  # pragma: no cover
+        """Text-only call that answers missing item specifics (``images=()``)."""
         ...
 
 
@@ -405,13 +446,38 @@ def parse_vision_result(raw: str) -> VisionResult:
         ) from exc
 
 
+def parse_aspect_fill_result(raw: str) -> AspectFillResult:
+    """Turn the aspect-fill call's raw text into an :class:`AspectFillResult` or raise."""
+    if not raw or not raw.strip():
+        raise VisionSchemaError("The model returned an empty response.")
+    payload = strip_code_fence(raw)
+    try:
+        decoded = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise VisionSchemaError(f"The model returned invalid JSON: {exc.msg}") from exc
+    if not isinstance(decoded, dict):
+        raise VisionSchemaError("The model returned JSON that is not an object.")
+    try:
+        return AspectFillResult.model_validate(decoded)
+    except ValidationError as exc:
+        errors = exc.errors()
+        first = errors[0] if errors else {"msg": "invalid payload", "loc": ()}
+        location = ".".join(str(part) for part in first.get("loc", ())) or "result"
+        raise VisionSchemaError(
+            f"The model response does not match the schema ({location}: {first.get('msg')})."
+        ) from exc
+
+
+ResponseT = TypeVar("ResponseT", VisionResponse, AspectFillResponse)
+
+
 def run_with_retries(
-    attempt: Callable[[], VisionResponse],
+    attempt: Callable[[], ResponseT],
     *,
     max_retries: int,
     sleep: Callable[[float], None] = time.sleep,
     backoff_seconds: float = 0.5,
-) -> VisionResponse:
+) -> ResponseT:
     """Call ``attempt`` until it yields a validated response.
 
     ``attempt`` is expected to raise :class:`VisionSchemaError` (unusable answer) or
@@ -449,6 +515,8 @@ __all__ = [
     "DEVELOPER_API_UNSUPPORTED_SCHEMA_KEYWORDS",
     "ITEM_SPECIFICS_LIMIT",
     "ITEM_SPECIFICS_SCHEMA",
+    "AspectFillResponse",
+    "AspectFillResult",
     "AspectHint",
     "ImageInput",
     "ItemSpecific",
@@ -461,6 +529,7 @@ __all__ = [
     "VisionResponse",
     "VisionResult",
     "VisionSchemaError",
+    "parse_aspect_fill_result",
     "parse_vision_result",
     "prepare_response_schema",
     "run_with_retries",

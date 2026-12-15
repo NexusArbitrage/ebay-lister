@@ -31,6 +31,7 @@ class AiGenerationRead(BaseModel):
     model: str
     prompt_version: str | None = None
     photo_count: int = 0
+    aux_provider_calls: int = 0
     photo_ids: list[int] | None = None
     input_hash: str
     status: AiGenerationStatus
@@ -70,6 +71,9 @@ class GenerateResponse(BaseModel):
     cached: bool
     provider_calls: int
     succeeded: bool
+    #: Non-fatal problems from the grounding pass (eBay unreachable, no suggestions, aspect
+    #: auto-fill skipped/failed). The generation itself still succeeded.
+    warnings: list[str] = Field(default_factory=list)
 
     @classmethod
     def from_outcome(cls, outcome: GenerateOutcome) -> GenerateResponse:
@@ -79,6 +83,7 @@ class GenerateResponse(BaseModel):
             cached=outcome.cached,
             provider_calls=outcome.provider_calls,
             succeeded=outcome.succeeded,
+            warnings=list(outcome.warnings),
         )
 
 

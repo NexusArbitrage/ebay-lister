@@ -1,4 +1,4 @@
-"""Schema-level guarantees: 18 tables, WAL, foreign keys and the seeded defaults."""
+"""Schema-level guarantees: 19 tables, WAL, foreign keys and the seeded defaults."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ EXPECTED_TABLES = {
     "dispatch_units",
     "ebay_categories",
     "ebay_category_aspects",
+    "ebay_category_suggestions",
     "ebay_notifications",
     "ebay_policies",
     "ingestion_runs",
@@ -42,8 +43,8 @@ EXPECTED_SETTING_KEYS = {
 }
 
 
-def test_model_registry_declares_eighteen_tables() -> None:
-    assert len(MODEL_TABLES) == 18
+def test_model_registry_declares_nineteen_tables() -> None:
+    assert len(MODEL_TABLES) == 19
     assert set(MODEL_TABLES) == EXPECTED_TABLES
 
 
@@ -232,6 +233,62 @@ def test_photo_edit_migration_round_trips(tmp_path) -> None:
 
     command.upgrade(config, "head")
     assert {"revision", "updated_at"} <= photo_columns()
+
+
+def test_category_grounding_migration_round_trips(tmp_path) -> None:
+    """``0010`` must upgrade, downgrade cleanly and upgrade again on a fresh database."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "grounding.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    def describe() -> tuple[set[str], set[str], set[str]]:
+        from sqlalchemy import create_engine
+
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                tables = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                product_columns = {
+                    row[1] for row in connection.exec_driver_sql("PRAGMA table_info(products)")
+                }
+                generation_columns = {
+                    row[1]
+                    for row in connection.exec_driver_sql("PRAGMA table_info(ai_generations)")
+                }
+        finally:
+            local.dispose()
+        return tables, product_columns, generation_columns
+
+    command.upgrade(config, "head")
+    tables, product_columns, generation_columns = describe()
+    assert "ebay_category_suggestions" in tables
+    assert {"category_source", "category_candidates"} <= product_columns
+    assert "aux_provider_calls" in generation_columns
+
+    command.downgrade(config, "0009")
+    tables, product_columns, generation_columns = describe()
+    assert "ebay_category_suggestions" not in tables
+    assert not ({"category_source", "category_candidates"} & product_columns)
+    assert "aux_provider_calls" not in generation_columns
+    assert "id" in product_columns
+
+    command.upgrade(config, "head")
+    tables, product_columns, generation_columns = describe()
+    assert "ebay_category_suggestions" in tables
+    assert {"category_source", "category_candidates"} <= product_columns
+    assert "aux_provider_calls" in generation_columns
 
 
 def test_migration_seed_is_idempotent(engine, alembic_cfg) -> None:

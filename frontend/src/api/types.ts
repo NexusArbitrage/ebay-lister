@@ -364,6 +364,17 @@ export interface OrphanDeleteResponse {
 /* ------------------------------------------------------------------------- */
 
 /** Every `products` column, as `GET /api/v1/products/{id}` returns it. */
+/** One runner-up category suggestion from the last AI grounding pass (a review chip). */
+export interface CategoryCandidate {
+  category_id: string;
+  category_name: string;
+  category_path: string;
+  relevancy: number | null;
+  /** `false` for a parent category: rendered disabled and never auto-picked. */
+  selectable: boolean;
+  source: string;
+}
+
 export interface Product {
   id: number;
   sku_id: number;
@@ -378,6 +389,10 @@ export interface Product {
   category_id: string | null;
   category_name: string | null;
   category_path: string | null;
+  /** Who picked the category: `"manual"` or `"ai"` (`null` on pre-0010 rows). */
+  category_source: "manual" | "ai" | null;
+  /** The 3–5 eBay suggestions behind the current category (runner-up chips). */
+  category_candidates: CategoryCandidate[];
   item_specifics: Record<string, unknown>;
 
   condition_code: string | null;
@@ -634,6 +649,14 @@ export interface GenerateResponse {
   cached: boolean;
   provider_calls: number;
   succeeded: boolean;
+  /** Non-fatal problems from the grounding pass (eBay unreachable, no suggestions, …). */
+  warnings: string[];
+}
+
+/** Result of `POST /products/{id}/category` (chip swap / manual leaf set). */
+export interface ProductCategoryResponse {
+  product: Product;
+  warnings: string[];
 }
 
 export type AiJobStatus = "PENDING" | "RUNNING" | "DONE" | "FAILED";

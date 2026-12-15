@@ -32,6 +32,7 @@ import type {
   PhotoRotateDegrees,
   PostagePresetAssignPayload,
   ProductActionResponse,
+  ProductCategoryResponse,
   ProductDetail,
   ProductPage,
   ProductPhotosResponse,
@@ -378,6 +379,28 @@ export const productApi = {
         timeoutMs: 120_000,
       },
     ),
+
+  /**
+   * Apply an eBay-suggested category chip (or a typed leaf id) as the **manual** category.
+   *
+   * Marks `category_source: "manual"` (AI grounding never overwrites it), filters the draft's
+   * item specifics to the new leaf's cached aspects + Brand/MPN, warms the leaf's aspects and
+   * condition grades (≤ 1 call each) and maps an existing condition onto the new category.
+   */
+  setCategory: (
+    productId: number,
+    categoryId: string,
+    categoryName?: string | null,
+    categoryPath?: string | null,
+  ): Promise<ProductCategoryResponse> =>
+    request<ProductCategoryResponse>(`/products/${productId}/category`, {
+      method: "POST",
+      body: {
+        category_id: categoryId,
+        category_name: categoryName ?? null,
+        category_path: categoryPath ?? null,
+      },
+    }),
 
   generations: (productId: number): Promise<AiGeneration[]> =>
     request<AiGeneration[]>(`/products/${productId}/generations`),

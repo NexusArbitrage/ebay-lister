@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from app.db.enums import AiGenerationStatus, AiTrigger, ProductStatus, StatusActor
 from app.schemas.common import BinStr, UtcDatetime
@@ -31,6 +31,10 @@ MAX_BIN_ASSIGN_BATCH = MAX_BATCH_ACTION
 TitleStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=TITLE_MAX_CHARS)]
 ShortStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]
 IdStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=32)]
+#: A category id the chip-swap endpoint requires (non-empty after trimming).
+CategoryIdStr = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)
+]
 ConditionStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64)]
 #: A postage preset name (``small_parcel``). Lower-cased so a capitalised form still matches
 #: the ``app_settings['ebay.postage_presets']`` keys instead of reading as "unknown preset".
@@ -42,6 +46,18 @@ PolicyIdStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length
 CurrencyStr = Annotated[
     str, StringConstraints(strip_whitespace=True, to_upper=True, min_length=3, max_length=3)
 ]
+
+
+class CategoryCandidateRead(BaseModel):
+    """One runner-up suggestion from the last AI grounding pass (a chip in the review UI)."""
+
+    category_id: str
+    category_name: str = ""
+    category_path: str = ""
+    relevancy: float | None = None
+    #: ``False`` for a parent category: shown disabled, never auto-picked.
+    selectable: bool = True
+    source: str = "ebay_suggestions"
 
 
 class ProductRead(BaseModel):
@@ -64,7 +80,17 @@ class ProductRead(BaseModel):
     category_id: str | None = None
     category_name: str | None = None
     category_path: str | None = None
+    #: Who chose the category: ``"manual"`` or ``"ai"`` (``NULL`` on pre-0010 rows).
+    category_source: str | None = None
+    #: The 3–5 eBay suggestions behind the current category (runner-up chips).
+    category_candidates: list[CategoryCandidateRead] = Field(default_factory=list)
     item_specifics: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("category_candidates", mode="before")
+    @classmethod
+    def _null_candidates_to_list(cls, value: Any) -> Any:
+        """A ``NULL`` JSON column is "no suggestions yet", not a validation error."""
+        return value if value is not None else []
 
     # --- Condition / pricing ---------------------------------------------
     condition_code: str | None = None
@@ -97,6 +123,29 @@ class ProductRead(BaseModel):
     notes: str | None = None
     created_at: UtcDatetime
     updated_at: UtcDatetime
+
+
+class ProductCategoryRequest(BaseModel):
+    """Body for ``POST /api/v1/products/{product_id}/category`` (chip swap / manual set).
+
+    ``category_name`` / ``category_path`` are optional: when omitted the backend fills them
+    from the cached ``ebay_categories`` row (or leaves them ``None`` for an uncached id).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    category_id: CategoryIdStr
+    category_name: str | None = Field(None, description="Leaf name; defaults to the cached row")
+    category_path: str | None = Field(
+        None, description="Full breadcrumb; defaults to the cached path"
+    )
+
+
+class ProductCategoryResponse(BaseModel):
+    """Result of a chip swap: the refreshed product plus any non-fatal warnings."""
+
+    product: ProductRead
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ProductUpdate(BaseModel):

@@ -50,6 +50,13 @@ class Product(Base):
     category_id: Mapped[str | None] = mapped_column(sa.String(32))
     category_name: Mapped[str | None] = mapped_column(sa.String(255))
     category_path: Mapped[str | None] = mapped_column(sa.String(512))
+    #: Who picked ``category_id``: ``"manual"`` (a human edit) or ``"ai"`` (grounded via eBay
+    #: Taxonomy suggestions). ``NULL`` on pre-0010 rows and is treated as manual: only an
+    #: empty category, or a ``force`` re-roll of an ``"ai"`` category, is auto-assigned.
+    category_source: Mapped[str | None] = mapped_column(sa.String(16))
+    #: The 3–5 runner-up suggestions from the last grounding run, shaped
+    #: ``{category_id, category_name, category_path, relevancy, selectable, source}``.
+    category_candidates: Mapped[list[dict[str, Any]] | None] = mapped_column(sa.JSON)
     item_specifics: Mapped[dict[str, Any]] = mapped_column(
         sa.JSON, nullable=False, default=dict, server_default=sa.text("'{}'")
     )

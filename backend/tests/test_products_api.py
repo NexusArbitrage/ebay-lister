@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from app.db.enums import ProductStatus
+from app.models.ebay import EbayCategory
 from app.models.product import Product
 from app.services import approval_service
 from sqlalchemy.orm import Session
@@ -792,6 +793,7 @@ def test_openapi_lists_the_step_5_routes(client) -> None:
         "/products/missing-ai/ids",
         "/products/postage-preset/assign",
         "/products/approve-batch",
+        "/products/{product_id}/category",
         "/products/{product_id}/photos/order",
         "/products/{product_id}/photos/{photo_id}/exclude",
         "/products/{product_id}/photos/{photo_id}/restore",
@@ -802,3 +804,109 @@ def test_openapi_lists_the_step_5_routes(client) -> None:
         "/review-queue",
     ):
         assert f"/api/v1{suffix}" in paths, suffix
+
+
+# --------------------------------------------------------------------------- #
+# Session B: chip swap (POST /products/{id}/category)
+# --------------------------------------------------------------------------- #
+CATEGORY_ROUTE = "/api/v1/products/{product_id}/category"
+
+
+def seed_cached_categories(db: Session) -> None:
+    """Parent 11450 plus leaves 15687 / 15690 in the default tree."""
+    db.add_all(
+        [
+            EbayCategory(
+                category_tree_id="0",
+                category_id="11450",
+                name="Clothing & Accessories",
+                full_path="Clothing & Accessories",
+                is_leaf=False,
+                marketplace_id="EBAY_US",
+            ),
+            EbayCategory(
+                category_tree_id="0",
+                category_id="15687",
+                name="Men's T-Shirts",
+                full_path="Clothing & Accessories > Men's T-Shirts",
+                parent_category_id="11450",
+                is_leaf=True,
+                marketplace_id="EBAY_US",
+            ),
+            EbayCategory(
+                category_tree_id="0",
+                category_id="15690",
+                name="Men's Jeans",
+                full_path="Clothing & Accessories > Men's Jeans",
+                parent_category_id="11450",
+                is_leaf=True,
+                marketplace_id="EBAY_US",
+            ),
+        ]
+    )
+    db.commit()
+
+
+def test_category_swap_marks_manual_and_fills_from_the_cache(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seed_cached_categories(db_session)
+    seeded = make_product(client, inbox, category_id="15687")
+
+    response = client.post(
+        CATEGORY_ROUTE.format(product_id=seeded.product_id), json={"category_id": "15690"}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["product"]["category_id"] == "15690"
+    assert body["product"]["category_name"] == "Men's Jeans"
+    assert body["product"]["category_path"] == "Clothing & Accessories > Men's Jeans"
+    assert body["product"]["category_source"] == "manual"
+    assert body["warnings"] == []
+    assert detail(client, seeded.product_id)["category_source"] == "manual"
+
+
+def test_category_swap_rejects_a_parent_category(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seed_cached_categories(db_session)
+    seeded = make_product(client, inbox)
+
+    response = client.post(
+        CATEGORY_ROUTE.format(product_id=seeded.product_id), json={"category_id": "11450"}
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "CATEGORY_NOT_LEAF"
+    assert detail(client, seeded.product_id)["category_id"] == "15687"
+
+
+def test_category_swap_is_locked_after_publish(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox)
+    _set_status(db_session, seeded.product_id, ProductStatus.PUBLISHED)
+
+    response = client.post(
+        CATEGORY_ROUTE.format(product_id=seeded.product_id), json={"category_id": "15690"}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "PRODUCT_CATEGORY_LOCKED"
+    assert detail(client, seeded.product_id)["category_id"] == "15687"
+
+
+def test_category_swap_validates_payload_and_product(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox)
+
+    empty = client.post(CATEGORY_ROUTE.format(product_id=seeded.product_id), json={})
+    assert empty.status_code == 422
+    blank = client.post(
+        CATEGORY_ROUTE.format(product_id=seeded.product_id), json={"category_id": "  "}
+    )
+    assert blank.status_code == 422
+    missing = client.post(
+        CATEGORY_ROUTE.format(product_id=999_999), json={"category_id": "15690"}
+    )
+    assert missing.status_code == 404

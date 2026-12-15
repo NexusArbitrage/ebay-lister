@@ -17,9 +17,11 @@ from typing import Any
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.services.vision.base import (
+    AspectFillResponse,
     VisionProviderError,
     VisionRequest,
     VisionResponse,
+    parse_aspect_fill_result,
     parse_vision_result,
     run_with_retries,
 )
@@ -123,6 +125,60 @@ class GeminiVisionProvider:
         result = parse_vision_result(raw)
         usage = getattr(response, "usage_metadata", None)
         return VisionResponse(
+            result=result,
+            raw_response=raw,
+            latency_ms=latency_ms,
+            model=model,
+            provider=self.name,
+            input_tokens=getattr(usage, "prompt_token_count", None),
+            output_tokens=getattr(usage, "candidates_token_count", None),
+        )
+
+    # -- text-only aspect fill (Session B) ------------------------------- #
+    def generate_aspects(self, request: VisionRequest) -> AspectFillResponse:
+        """Text-only call (``images=()``) that answers the missing item specifics."""
+        model = request.model or self.default_model
+        calls = 0
+
+        def attempt() -> AspectFillResponse:
+            nonlocal calls
+            calls += 1
+            response = self._attempt_aspects(request, model)
+            return replace(response, attempts=calls)
+
+        return run_with_retries(attempt, max_retries=self._settings.gemini_max_retries)
+
+    def _attempt_aspects(self, request: VisionRequest, model: str) -> AspectFillResponse:
+        from google.genai import types
+
+        client = self._client_or_raise()
+        contents: list[Any] = [types.Part.from_text(text=request.user_prompt)]
+        contents.extend(
+            types.Part.from_bytes(data=image.read_bytes(), mime_type=image.mime_type)
+            for image in request.images
+        )
+        config = types.GenerateContentConfig(
+            system_instruction=request.system_prompt,
+            temperature=(
+                self._settings.gemini_temperature
+                if request.temperature is None
+                else request.temperature
+            ),
+            response_mime_type="application/json",
+            response_schema=request.response_schema,
+        )
+
+        started = time.perf_counter()
+        try:
+            response = client.models.generate_content(model=model, contents=contents, config=config)
+        except Exception as exc:  # noqa: BLE001 - surface as a retryable provider error
+            raise VisionProviderError(f"Gemini call failed: {_describe(exc)}") from exc
+        latency_ms = int((time.perf_counter() - started) * 1000)
+
+        raw = self._raw_text(response)
+        result = parse_aspect_fill_result(raw)
+        usage = getattr(response, "usage_metadata", None)
+        return AspectFillResponse(
             result=result,
             raw_response=raw,
             latency_ms=latency_ms,

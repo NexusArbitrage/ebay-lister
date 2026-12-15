@@ -54,6 +54,9 @@ RETURN_PATH = "/sell/account/v1/return_policy"
 TREE_ID_PATH = "/commerce/taxonomy/v1/get_default_category_tree_id"
 TREE_PATH = "/commerce/taxonomy/v1/category_tree/"
 ASPECTS_PATH = "/commerce/taxonomy/v1/category_tree/0/get_item_aspects_for_category"
+ASPECTS_SUFFIX = "/get_item_aspects_for_category"
+#: Taxonomy ``getCategorySuggestions`` (Session B category grounding).
+SUGGESTIONS_SUFFIX = "/get_category_suggestions"
 LOCATION_PATH = "/sell/inventory/v1/location"
 #: Sell Metadata item-condition policies (the Condition dropdown's source of truth).
 CONDITIONS_SUFFIX = "/get_item_condition_policies"
@@ -101,6 +104,40 @@ CATEGORY_TREE: dict[str, Any] = {
         ],
     },
 }
+
+#: ``getCategorySuggestions`` rows matching :data:`CATEGORY_TREE`: one leaf (15687, highest
+#: relevancy), one parent (11450, shown disabled by the UI) and a second leaf (15690). The
+#: shape copies eBay's own ``categorySuggestions[]`` entries.
+CATEGORY_SUGGESTIONS: list[dict[str, Any]] = [
+    {
+        "category": {"categoryId": "15687", "categoryName": "Men's T-Shirts"},
+        "categoryTreeNodeAncestors": [
+            {
+                "category": {"categoryId": "11450", "categoryName": "Clothing & Accessories"},
+                "categoryTreeNodeLevel": 2,
+            }
+        ],
+        "categoryTreeNodeLevel": 3,
+        "relevancy": "1.0",
+    },
+    {
+        "category": {"categoryId": "11450", "categoryName": "Clothing & Accessories"},
+        "categoryTreeNodeAncestors": [],
+        "categoryTreeNodeLevel": 2,
+        "relevancy": "0.6",
+    },
+    {
+        "category": {"categoryId": "15690", "categoryName": "Men's Jeans"},
+        "categoryTreeNodeAncestors": [
+            {
+                "category": {"categoryId": "11450", "categoryName": "Clothing & Accessories"},
+                "categoryTreeNodeLevel": 2,
+            }
+        ],
+        "categoryTreeNodeLevel": 3,
+        "relevancy": "0.5",
+    },
+]
 
 ITEM_ASPECTS: dict[str, Any] = {
     "aspects": [
@@ -223,6 +260,14 @@ class FakeEbay:
     token_rejects_commerce_scope: bool = False
     #: When set, every Commerce Taxonomy path answers with this status code (default: normal).
     taxonomy_failure_status: int | None = None
+    #: When set, ``getCategorySuggestions`` only answers with this status code.
+    suggestion_failure_status: int | None = None
+    #: Default ``categorySuggestions[]`` rows served for any query.
+    category_suggestions: list[dict[str, Any]] = field(
+        default_factory=lambda: [dict(row) for row in CATEGORY_SUGGESTIONS]
+    )
+    #: Per-query overrides (keyed by the normalised, lower-cased ``q``).
+    suggestions_by_query: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     #: When set, Sell Metadata's ``get_item_condition_policies`` answers with this status code.
     metadata_failure_status: int | None = None
     #: The condition policy body ``get_item_condition_policies`` serves.
@@ -317,6 +362,15 @@ class FakeEbay:
             if request.url.path.endswith(CONDITIONS_SUFFIX)
         ]
 
+    @property
+    def suggestion_lookups(self) -> list[dict[str, str]]:
+        """Query parameters of every ``getCategorySuggestions`` request."""
+        return [
+            dict(request.url.params)
+            for request in self.requests
+            if request.url.path.endswith(SUGGESTIONS_SUFFIX)
+        ]
+
     # -- transport ------------------------------------------------------- #
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -360,12 +414,18 @@ class FakeEbay:
             return self._withdraw(path)
         if INVENTORY_ITEM_PATH in path:
             return self._inventory_item(request, body)
+        if "/commerce/taxonomy/" in path:
+            invalid = self._taxonomy_request_error(request)
+            if invalid is not None:
+                return invalid
         if self.taxonomy_failure_status is not None and "/commerce/taxonomy/" in path:
 
             return httpx.Response(
                 self.taxonomy_failure_status,
                 json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
             )
+        if path.endswith(SUGGESTIONS_SUFFIX):
+            return self._category_suggestions(request)
         if path.endswith(CONDITIONS_SUFFIX):
             return self._item_conditions()
         if path.endswith(INVENTORY_PATH):
@@ -395,7 +455,7 @@ class FakeEbay:
             return httpx.Response(200, json=RETURN_POLICIES)
         if path.endswith(TREE_ID_PATH):
             return httpx.Response(200, json={"categoryTreeId": "0"})
-        if path.endswith(ASPECTS_PATH):
+        if path.endswith(ASPECTS_SUFFIX):
             return httpx.Response(200, json=ITEM_ASPECTS)
         if TREE_PATH in path:
             return httpx.Response(200, json=CATEGORY_TREE)
@@ -405,6 +465,32 @@ class FakeEbay:
         )
 
     # -- endpoint implementations ---------------------------------------- #
+    def _taxonomy_request_error(self, request: httpx.Request) -> httpx.Response | None:
+        """Reject anything eBay would reject with ``400 2004: Invalid request``.
+
+        Every Commerce Taxonomy route the app uses is a ``GET`` with query parameters:
+        ``get_default_category_tree_id`` and ``category_tree/{id}`` take ``marketplace_id``,
+        ``get_item_aspects_for_category`` takes ``category_id`` and ``getCategorySuggestions``
+        takes ``q``. Sending a wrong verb (or a JSON body) must fail tests immediately instead
+        of silently answering 200 like the live API's 400 would.
+        """
+        path = request.url.path
+        required: tuple[str, ...] = ()
+        if path.endswith(ASPECTS_SUFFIX):
+            required = ("category_id",)
+        elif path.endswith(SUGGESTIONS_SUFFIX):
+            required = ("q",)
+        elif path.endswith(TREE_ID_PATH) or TREE_PATH in path:
+            required = ("marketplace_id",)
+        missing = [
+            key for key in required if not str(request.url.params.get(key) or "").strip()
+        ]
+        if request.method != "GET" or missing or request.content:
+            return httpx.Response(
+                400, json={"errors": [{"errorId": 2004, "message": "Invalid request"}]}
+            )
+        return None
+
     def _item_conditions(self) -> httpx.Response:
         """``get_item_condition_policies`` — the grades one leaf category accepts."""
         if self.metadata_failure_status is not None:
@@ -413,6 +499,17 @@ class FakeEbay:
                 json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
             )
         return httpx.Response(200, json=self.item_conditions)
+
+    def _category_suggestions(self, request: httpx.Request) -> httpx.Response:
+        """``getCategorySuggestions`` — per-query rows, with a failure knob for degradation."""
+        if self.suggestion_failure_status is not None:
+            return httpx.Response(
+                self.suggestion_failure_status,
+                json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
+            )
+        query = " ".join(str(request.url.params.get("q") or "").split()).lower()
+        rows = self.suggestions_by_query.get(query, self.category_suggestions)
+        return httpx.Response(200, json={"categorySuggestions": rows})
 
     def _inventory(self, body: dict[str, Any]) -> httpx.Response:
         responses = []
@@ -658,8 +755,10 @@ def make_storage() -> LocalFakeStorage:
 __all__ = [
     "ACCESS_TOKEN",
     "ASPECTS_PATH",
+    "ASPECTS_SUFFIX",
     "BROWSE_SEARCH_PATH",
     "BULK_PRICE_QUANTITY_PATH",
+    "CATEGORY_SUGGESTIONS",
     "CATEGORY_TREE",
     "COMMERCE_SCOPE",
     "CONDITIONS_SUFFIX",
@@ -684,6 +783,7 @@ __all__ = [
     "PUBLISH_PATH",
     "RETURN_POLICIES",
     "RETURN_PATH",
+    "SUGGESTIONS_SUFFIX",
     "TOKEN_PATH",
     "TREE_ID_PATH",
     "TREE_PATH",

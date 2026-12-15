@@ -183,6 +183,9 @@ class Settings(BaseSettings):
     ebay_env: str = "sandbox"
     ebay_marketplace_id: str = "EBAY_US"
     ebay_category_tree_id: str = "0"
+    #: Days a cached ``getCategorySuggestions`` answer stays fresh. Per-title caching keeps
+    #: re-drafts inside the 5,000 calls/day Taxonomy limit; ``0`` re-queries every time.
+    ebay_category_suggestion_ttl_days: int = 30
     ebay_listing_format: str = "fixed_price"
     ebay_default_condition: str = "USED_GOOD"
     ebay_default_currency: str = "GBP"

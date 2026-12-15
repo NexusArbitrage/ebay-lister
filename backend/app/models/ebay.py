@@ -79,6 +79,38 @@ class EbayCategory(Base):
     )
 
 
+class EbayCategorySuggestion(Base):
+    """Cached ``getCategorySuggestions`` answer for one title query (Session B).
+
+    One row per ``(category_tree_id, query_key)`` where ``query_key`` is the normalised,
+    lower-cased query text. ``payload`` is the parsed suggestion list (category ids, names,
+    ancestors, relevancy) so resolving a cached answer needs no network call; ``fetched_at``
+    is what the ``EBAY_CATEGORY_SUGGESTION_TTL_DAYS`` expiry is measured against.
+    """
+
+    __tablename__ = "ebay_category_suggestions"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    marketplace_id: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    category_tree_id: Mapped[str] = mapped_column(sa.String(16), nullable=False)
+    query_key: Mapped[str] = mapped_column(sa.String(255), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        sa.JSON, nullable=False, default=dict, server_default=sa.text("'{}'")
+    )
+    fetched_at: Mapped[datetime] = mapped_column(
+        sa.DateTime, nullable=False, default=utcnow, server_default=sa.text("CURRENT_TIMESTAMP")
+    )
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "category_tree_id",
+            "query_key",
+            name="uq_ebay_category_suggestions_tree_query",
+        ),
+        sa.Index("ix_ebay_category_suggestions_fetched_at", "fetched_at"),
+    )
+
+
 class EbayCategoryAspect(Base):
     """Cached item aspects for a single category (fetched on demand, never prefetched)."""
 

@@ -27,6 +27,7 @@ from app.core.paths import DataPaths
 from app.db.base import session_scope, utcnow
 from app.db.enums import AiTrigger, ProductStatus
 from app.services import ai_service
+from app.services.ebay.client import EbayClient
 from app.services.vision import VisionProvider
 
 logger = get_logger("ai.jobs")
@@ -65,6 +66,8 @@ class AiJobItem:
     generation_id: int | None = None
     error_code: str | None = None
     error_message: str | None = None
+    #: Provider calls this item spent (vision call + any text-only aspect-fill call).
+    provider_calls: int = 0
 
 
 @dataclass
@@ -109,8 +112,8 @@ class AiJob:
 
     @property
     def provider_calls(self) -> int:
-        """Model calls actually spent (cache hits cost nothing)."""
-        return sum(1 for item in self.items if item.status is AiJobItemStatus.SUCCESS)
+        """Model calls actually spent (cache hits cost nothing; aux fills count)."""
+        return sum(item.provider_calls for item in self.items)
 
 
 _REGISTRY: dict[str, AiJob] = {}
@@ -204,18 +207,29 @@ def run_job(
     settings: Settings | None = None,
     paths: DataPaths | None = None,
     provider: VisionProvider | None = None,
+    ebay_client: EbayClient | None = None,
 ) -> AiJob:
     """Generate every product in the job, one session per product.
 
     Safe to call from a background task: it opens its own sessions and never raises for a
     per-product failure — the failure is recorded on the item and the job continues.
+
+    ``ebay_client`` is optional: when omitted, each product's grounding pass builds/reuses the
+    shared client only if eBay credentials are configured (tests pass a fake transport client).
     """
     job = get_job(job_id)
     with _RUN_LOCK:
         job.status = AiJobStatus.RUNNING
         job.started_at = utcnow()
         for item in job.items:
-            if not _run_item(job, item, settings=settings, paths=paths, provider=provider):
+            if not _run_item(
+                job,
+                item,
+                settings=settings,
+                paths=paths,
+                provider=provider,
+                ebay_client=ebay_client,
+            ):
                 break
         job.finished_at = utcnow()
         if job.status is AiJobStatus.RUNNING:
@@ -237,6 +251,7 @@ def _run_item(
     settings: Settings | None,
     paths: DataPaths | None,
     provider: VisionProvider | None,
+    ebay_client: EbayClient | None = None,
 ) -> bool:
     """Generate one product. Returns ``False`` when the whole job must stop."""
     item.status = AiJobItemStatus.RUNNING
@@ -265,6 +280,7 @@ def _run_item(
                 settings=settings,
                 paths=paths,
                 trigger=AiTrigger.BULK,
+                ebay_client=ebay_client,
             )
     except ai_service.AiBudgetExceededError as exc:
         item.status = AiJobItemStatus.ERROR
@@ -289,6 +305,7 @@ def _run_item(
         return True
 
     item.generation_id = outcome.generation.id
+    item.provider_calls = outcome.provider_calls
     if outcome.succeeded:
         item.status = AiJobItemStatus.CACHED if outcome.cached else AiJobItemStatus.SUCCESS
     else:

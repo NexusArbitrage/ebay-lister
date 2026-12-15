@@ -36,6 +36,12 @@ class AiGeneration(Base):
     photo_count: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
+    #: Secondary provider call(s) this generation spent (the text-only aspect-fill call).
+    #: Counted by ``ai_service.calls_today`` so the daily budget stays honest without a
+    #: second ``ai_generations`` row (which would pollute history and ``latest_generation``).
+    aux_provider_calls: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
     photo_ids: Mapped[list[int] | None] = mapped_column(sa.JSON)
     input_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
     status: Mapped[AiGenerationStatus] = mapped_column(

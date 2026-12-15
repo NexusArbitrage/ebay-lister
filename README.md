@@ -38,7 +38,7 @@ No API keys are needed for Steps 1–3 — the app boots with every key blank.
 ```bash
 make install                      # backend/.venv + deps, then npm install in frontend/
 cp .env.example backend/.env      # optional: the built-in defaults also work
-make migrate                      # creates data/db/app.db with all 18 tables + seed rows
+make migrate                      # creates data/db/app.db with all 19 tables + seed rows
 make api                          # FastAPI on http://127.0.0.1:8000
 make web                          # Vite dev server on http://127.0.0.1:5173 (second terminal)
 ```
@@ -73,7 +73,7 @@ Make targets:
 backend/            FastAPI app, SQLAlchemy models, Alembic migrations, pytest suite
   app/core/         config, paths, logging, exceptions
   app/db/           engine + pragmas, enums, model registry
-  app/models/       all 18 tables (including the Phase 2 ones)
+  app/models/       all 19 tables (including the Phase 2 ones)
   app/services/     sku_service, qr_service (encode/decode), label_service (PDF),
                     image_service (EXIF/thumbs/sha256), ingest_service (label-first slicing),
                     listing_rules (deterministic copy guardrails)
@@ -153,7 +153,7 @@ data/
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/api/v1/products/{product_id}/generate` | draft a listing (`{"force": true}` or `?force=true` rerolls; body optional) → generation + updated product |
+| POST | `/api/v1/products/{product_id}/generate` | draft a listing (`{"force": true}` or `?force=true` rerolls; body optional) → generation + updated product + `warnings` (grounded category, aspect fill; non-fatal) |
 | GET | `/api/v1/products/{product_id}/generations` | every draft for the product, newest first |
 | POST | `/api/v1/products/{product_id}/generations/{generation_id}/apply` | re-apply an older draft to the product |
 | POST | `/api/v1/ai/jobs` | `{product_ids, force?}` → `202` + job id; generation runs in the background |
@@ -168,7 +168,8 @@ data/
 |---|---|---|
 | GET | `/api/v1/products` | filter `status`, `q`, `storage_bin` (exact, trimmed/upper-cased), `has_bin` (`false` = unassigned), `has_ai`, `sort`, paginate (archived hidden unless asked for) |
 | GET | `/api/v1/products/{product_id}` | full draft: every column + ordered photos + excluded photos + latest AI attempt |
-| PATCH | `/api/v1/products/{product_id}` | partial edit (`title`, `description`, `brand`, `product_code`, taxonomy, `item_specifics`, price, condition, `storage_bin`, `notes`); `notes` (Notes for AI) is editable on DRAFT/APPROVED/PUBLISH_FAILED only, a real change after that is `409 PRODUCT_NOTES_LOCKED` |
+| PATCH | `/api/v1/products/{product_id}` | partial edit (`title`, `description`, `brand`, `product_code`, taxonomy, `item_specifics`, price, condition, `storage_bin`, `notes`); `notes` (Notes for AI) is editable on DRAFT/APPROVED/PUBLISH_FAILED only, a real change after that is `409 PRODUCT_NOTES_LOCKED`; sending `category_id` marks `category_source="manual"` |
+| POST | `/api/v1/products/{product_id}/category` | chip swap / manual leaf set: `{category_id, category_name?, category_path?}` → marks the category `manual`, filters specifics to the new leaf + Brand/MPN, warms aspects/conditions (≤ 1 call each, non-fatal `warnings`), maps the condition; `409 PRODUCT_CATEGORY_LOCKED` (publishing/published/sold/ended/archived), `422 CATEGORY_NOT_LEAF` |
 | GET | `/api/v1/products/missing-ai/ids` | every DRAFT product with no AI copy, across all pages and ignoring search/bin filters → `{product_ids, total, sku_by_id}` (the backlog button's selection) |
 | GET | `/api/v1/products/bins` | distinct storage bins, canonicalised (`UPPER(TRIM(storage_bin))`) and in natural shelf order (`A-2` before `A-10`) |
 | POST | `/api/v1/products/bins/assign` | `{product_ids (1–500), storage_bin}` (`null` clears) → bulk put-away/relocation; all-or-nothing (`404` with `details.missing_ids`), 0 eBay calls, any status |
@@ -490,6 +491,48 @@ gate, the AI prompt and the published payload.
   no aspect hints. Picking a leaf category in the review form warms the cache at no extra eBay
   cost, and *Regenerate* then produces the category-aware draft.
 
+## Grounded category allocation (Session B)
+
+The first AI draft no longer trusts the model's guessed category: a fresh generation asks eBay
+Taxonomy **`getCategorySuggestions`** for the draft's title (eBay UK tree `3` when
+`EBAY_MARKETPLACE_ID=EBAY_GB` / `EBAY_CATEGORY_TREE_ID=3`) and picks the top-ranked
+**selectable leaf** against the cached `ebay_categories` tree.
+
+* **One metered call per title, cached 30 days.** Answers live in `ebay_category_suggestions`
+  keyed by `(category_tree_id, query_key)` (`EBAY_CATEGORY_SUGGESTION_TTL_DAYS`, default 30;
+  `0` disables the cache). When the full 72–80 character title returns nothing, one shorter
+  fallback query (first 6 significant words) is tried before giving up. A cache hit costs 0
+  Taxonomy, Metadata or Gemini-aux calls.
+* **Manual wins.** `products.category_source` records `"ai"` or `"manual"`; `NULL` on
+  pre-0010 rows is treated as manual. Grounding only writes into an empty category, or
+  re-rolls an `"ai"` category when `force=true`. A `PATCH` that sends `category_id` (and the
+  chip endpoint below) marks the category manual.
+* **Runner-up chips.** The 3–5 suggestions are stored on `products.category_candidates`
+  (`{category_id, category_name, category_path, relevancy, selectable, source}`) and rendered
+  as chips in `CategoryPicker`: leaf name + breadcrumb/relevancy tooltip, `AI pick` / `Manual`
+  badge, non-leaf parents disabled. Clicking a chip calls `POST /products/{id}/category` and
+  merges only category, condition and item specifics into the open form — unsaved
+  title/description/notes edits survive the swap. Locked statuses
+  (publishing/published/sold/ended/archived) return `409 PRODUCT_CATEGORY_LOCKED`; a cached
+  parent category returns `422 CATEGORY_NOT_LEAF`.
+* **Same-run specifics and condition.** On a grounded category change the draft's item
+  specifics are filtered to the new leaf's cached aspects plus `Brand`/`MPN`; the leaf's
+  aspects are fetched once on demand (`get_item_aspects_for_category`, 1 call, non-fatal) and
+  the model's condition is mapped onto the leaf's Sell Metadata grades (e.g. `USED_GOOD` →
+  `USED_EXCELLENT` when the category only publishes `3000`, with a warning).
+* **One lightweight text-only aspect-fill call.** If a required aspect is still unanswered,
+  one small Gemini call with no photos asks only for the missing aspects (bounded, required
+  first, allowed values printed) and the answers are merged back with selection-only values
+  canonicalised. The call is recorded on `ai_generations.aux_provider_calls`, which
+  `calls_today` adds to the generation-row count so `GEMINI_DAILY_CALL_BUDGET` stays honest.
+  Budget exhaustion or a provider error degrades to deterministic canonicalisation with a
+  warning — the generation still succeeds.
+* **Warnings, not failures.** eBay unconfigured / HTTP errors / zero suggestions / an empty
+  local category tree (sync it in Settings) / failed aspect fill all come back in
+  `GenerateResponse.warnings` and render as a non-blocking banner on `/review`.
+* **Cache key.** `compute_input_hash` includes `category_id`, so changing category invalidates
+  a cached draft.
+
 ## R2 hosting + eBay publishing (Step 6)
 
 `/publish` is the only page that can spend money, so it is built around one number:
@@ -746,7 +789,7 @@ unknown) and the KPI bar a **Net profit** line; `/settings` edits the assumption
 
 
 
-The migrations create all 18 tables — including the Phase 2 ones (`product_listings`,
+The migrations create all 19 tables — including the Phase 2 ones (`product_listings`,
 `ebay_notifications`, `product_status_history`), the warehouse pick list (`dispatch_units`,
 revision `0006`) and the P5 cost columns (`products.cost_cents`,
 `products.postage_cost_cents`, revision `0008`) — and seed the locked defaults into

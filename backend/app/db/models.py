@@ -10,6 +10,7 @@ from app.models.dispatch import DispatchUnit
 from app.models.ebay import (
     EbayCategory,
     EbayCategoryAspect,
+    EbayCategorySuggestion,
     EbayNotification,
     EbayPolicy,
     ProductListing,
@@ -37,6 +38,7 @@ MODEL_TABLES: tuple[str, ...] = (
     EbayPolicy.__tablename__,
     EbayCategory.__tablename__,
     EbayCategoryAspect.__tablename__,
+    EbayCategorySuggestion.__tablename__,
     ProductListing.__tablename__,
     EbayNotification.__tablename__,
     AppSetting.__tablename__,
@@ -50,6 +52,7 @@ __all__ = [
     "DispatchUnit",
     "EbayCategory",
     "EbayCategoryAspect",
+    "EbayCategorySuggestion",
     "EbayNotification",
     "EbayPolicy",
     "IngestionRun",

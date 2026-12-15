@@ -18,10 +18,12 @@ from app.models.ai import AiGeneration
 from app.models.photo import Photo
 from app.models.product import Product
 from app.services import ai_job_service, ai_service
-from app.services.vision.fake import FakeVisionProvider
+from app.services.ebay import taxonomy
+from app.services.vision.fake import DEFAULT_PAYLOAD, FakeVisionProvider
 from sqlalchemy import select
 
 from ai_factory import seed_product
+from ebay_factory import FakeEbay, make_client, make_settings
 
 
 @pytest.fixture(autouse=True)
@@ -240,3 +242,46 @@ def test_reset_jobs_empties_the_registry(db, client, inbox: Path) -> None:
     ai_job_service.reset_jobs()
 
     assert ai_job_service.list_jobs() == []
+
+
+# --------------------------------------------------------------------------- #
+# Session B: jobs pass the eBay client and count aux aspect-fill calls
+# --------------------------------------------------------------------------- #
+def test_job_grounds_categories_and_counts_aux_calls(db, client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    settings = make_settings(
+        ebay_marketplace_id="EBAY_GB",
+        ebay_category_tree_id="3",
+        ebay_default_currency="GBP",
+    )
+    fake = FakeEbay()
+    ebay_client = make_client(fake, settings)
+    with get_session_factory()() as session:
+        taxonomy.sync_categories(session, ebay_client, tree_id="3", settings=settings)
+        session.commit()
+    payload = {
+        **DEFAULT_PAYLOAD,
+        "brand": None,
+        "item_specifics": [{"name": "Type", "value": "T-Shirt"}],
+    }
+    provider = FakeVisionProvider(payload=payload)
+
+    job = ai_job_service.create_job(db, [seeded.product_id])
+    finished = ai_job_service.run_job(
+        job.id, provider=provider, settings=settings, ebay_client=ebay_client
+    )
+
+    assert finished.status is ai_job_service.AiJobStatus.DONE
+    assert finished.items[0].status is ai_job_service.AiJobItemStatus.SUCCESS
+    assert finished.items[0].provider_calls == 2  # vision call + aspect fill
+    assert finished.provider_calls == 2
+    assert len(fake.suggestion_lookups) == 1
+    with get_session_factory()() as session:
+        product = session.get(Product, seeded.product_id)
+        assert product is not None
+        assert product.category_id == "15687"
+        assert product.category_source == "ai"
+        assert product.item_specifics.get("Brand") == "Nike"
+        generation = session.scalar(select(AiGeneration).order_by(AiGeneration.id))
+        assert generation is not None
+        assert generation.aux_provider_calls == 1

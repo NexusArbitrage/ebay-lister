@@ -19,12 +19,14 @@ from app.models.ai import AiGeneration
 from app.models.ebay import EbayCategoryAspect
 from app.models.photo import Photo
 from app.services import ai_service, settings_service
+from app.services.ebay import metadata, taxonomy
 from app.services.vision import DEFAULT_SEO_RULES, SEO_RULES_KEY, AspectHint, VisionResult
-from app.services.vision.fake import FakeVisionProvider
+from app.services.vision.fake import DEFAULT_PAYLOAD, FakeVisionProvider
 from app.services.vision.prompts import PROMPT_VERSION
 from sqlalchemy import func, select
 
 from ai_factory import seed_product
+from ebay_factory import FakeEbay, make_client, make_settings
 
 
 def session():
@@ -32,12 +34,24 @@ def session():
     return get_session_factory()()
 
 
-def generate(product_id: int, *, force: bool = False, provider=None, settings=None):
+def generate(
+    product_id: int,
+    *,
+    force: bool = False,
+    provider=None,
+    settings=None,
+    ebay_client=None,
+):
     """Run one generation in its own transaction, the way an endpoint would."""
     with session() as db:
         product = ai_service.get_product(db, product_id)
         outcome = ai_service.generate_for_product(
-            db, product, force=force, provider=provider, settings=settings
+            db,
+            product,
+            force=force,
+            provider=provider,
+            settings=settings,
+            ebay_client=ebay_client,
         )
         db.commit()
         db.refresh(product)
@@ -266,6 +280,7 @@ def test_input_hash_tracks_every_input() -> None:
     assert digest != ai_service.compute_input_hash(**{**base, "photo_hashes": ["b", "a"]})
     assert digest != ai_service.compute_input_hash(**{**base, "notes": "small tear on the cuff"})
     assert digest != ai_service.compute_input_hash(**{**base, "product_code": "774920"})
+    assert digest != ai_service.compute_input_hash(**{**base, "category_id": "15687"})
     assert digest != ai_service.compute_input_hash(
         **{**base, "seo_rules": {**DEFAULT_SEO_RULES, "banned_words": ["replica"]}}
     )
@@ -419,3 +434,285 @@ def test_generation_strips_condition_and_packaging_claims(client, inbox: Path) -
     assert "brand new" not in (outcome.product.description or "").lower()
     assert "box" not in (outcome.product.description or "").lower()
     assert "light stain on the cuff" in (outcome.product.description or "")
+
+
+# --------------------------------------------------------------------------- #
+# Session B: grounded category allocation + same-run aspect/condition fill
+# --------------------------------------------------------------------------- #
+def gb_ebay(*, sync_tree: bool = True, **fake_kwargs):
+    """A fake eBay wired for eBay UK (``EBAY_GB``, tree ``3``), tree cached when asked."""
+    settings = make_settings(
+        ebay_marketplace_id="EBAY_GB",
+        ebay_category_tree_id="3",
+        ebay_default_currency="GBP",
+    )
+    fake = FakeEbay(**fake_kwargs)
+    ebay_client = make_client(fake, settings)
+    if sync_tree:
+        with session() as db:
+            taxonomy.sync_categories(db, ebay_client, tree_id="3", settings=settings)
+            db.commit()
+    return fake, ebay_client, settings
+
+
+def test_grounding_assigns_the_top_leaf_suggestion_and_stores_candidates(
+    client, inbox: Path
+) -> None:
+    seeded = seed_product(client, inbox)
+    fake, ebay_client, settings = gb_ebay()
+
+    outcome = generate(seeded.product_id, settings=settings, ebay_client=ebay_client)
+
+    assert outcome.succeeded is True
+    # The top-ranked *leaf* wins; the parent in the middle is kept as a disabled candidate.
+    assert outcome.product.category_id == "15687"
+    assert outcome.product.category_name == "Men's T-Shirts"
+    assert outcome.product.category_path == "Clothing & Accessories > Men's T-Shirts"
+    assert outcome.product.category_source == "ai"
+    candidates = outcome.product.category_candidates or []
+    assert [row["category_id"] for row in candidates] == ["15687", "11450", "15690"]
+    assert [row["selectable"] for row in candidates] == [True, False, True]
+    assert all(row["source"] == "ebay_suggestions" for row in candidates)
+
+    # eBay UK / tree 3 endpoints and headers.
+    assert fake.suggestion_lookups == [
+        {"q": "Vintage Band Graphic T-Shirt Black Cotton Short Sleeve Tee"}
+    ]
+    suggestion_request = next(
+        request
+        for request in fake.requests
+        if request.url.path.endswith("/get_category_suggestions")
+    )
+    path = "/commerce/taxonomy/v1/category_tree/3/get_category_suggestions"
+    assert path in suggestion_request.url.path
+    assert suggestion_request.headers.get("x-ebay-c-marketplace-id") == "EBAY_GB"
+
+    # Draft specifics were narrowed to the new leaf (Brand/Size) + Brand/MPN.
+    assert set(outcome.product.item_specifics) == {"Brand", "Size"}
+
+    # The suggested USED_GOOD is not permitted in 15687; it collapsed to USED_EXCELLENT.
+    assert outcome.product.condition_code == "USED_EXCELLENT"
+    assert any("mapped to USED_EXCELLENT" in warning for warning in outcome.warnings)
+    # Brand was already answered, so no auxiliary provider call was spent.
+    assert outcome.provider_calls == 1
+    assert (outcome.generation.aux_provider_calls or 0) == 0
+
+
+
+
+def test_manual_and_pre_0010_categories_are_preserved(client, inbox: Path) -> None:
+    manual = seed_product(client, inbox)
+    legacy = seed_product(client, inbox)
+    with session() as db:
+        manual_product = ai_service.get_product(db, manual.product_id)
+        manual_product.category_id = "15690"
+        manual_product.category_source = "manual"
+        legacy_product = ai_service.get_product(db, legacy.product_id)
+        legacy_product.category_id = "15690"
+        legacy_product.category_source = None  # pre-0010 row
+        db.commit()
+    fake, ebay_client, settings = gb_ebay()
+
+    for product_id in (manual.product_id, legacy.product_id):
+        for force in (False, True):
+            outcome = generate(
+                product_id, force=force, settings=settings, ebay_client=ebay_client
+            )
+            assert outcome.succeeded is True
+            assert outcome.product.category_id == "15690"
+            assert outcome.product.category_source in ("manual", None)
+    # A preserved category costs no suggestion lookup at all.
+    assert fake.suggestion_lookups == []
+
+
+def test_force_rerolls_an_ai_category_only(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    with session() as db:
+        product = ai_service.get_product(db, seeded.product_id)
+        product.category_id = "15690"
+        product.category_source = "ai"
+        db.commit()
+    fake, ebay_client, settings = gb_ebay()
+
+    preserved = generate(seeded.product_id, settings=settings, ebay_client=ebay_client)
+    assert preserved.product.category_id == "15690"
+    assert fake.suggestion_lookups == []
+
+    rerolled = generate(
+        seeded.product_id, force=True, settings=settings, ebay_client=ebay_client
+    )
+    assert rerolled.product.category_id == "15687"
+    assert rerolled.product.category_source == "ai"
+    assert len(fake.suggestion_lookups) == 1
+
+
+def test_long_title_falls_back_to_one_short_query(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    from ebay_factory import CATEGORY_SUGGESTIONS
+
+    full_title = "Vintage Band Graphic T-Shirt Black Cotton Short Sleeve Tee"
+    short_query = "Vintage Band Graphic T-Shirt Black Cotton"
+    fake, ebay_client, settings = gb_ebay(
+        suggestions_by_query={
+            full_title.lower(): [],
+            short_query.lower(): CATEGORY_SUGGESTIONS,
+        }
+    )
+
+    outcome = generate(seeded.product_id, settings=settings, ebay_client=ebay_client)
+
+    assert outcome.product.category_id == "15687"
+    assert [lookup["q"] for lookup in fake.suggestion_lookups] == [full_title, short_query]
+    assert all(
+        row["source"] == "ebay_suggestions_fallback"
+        for row in outcome.product.category_candidates or []
+    )
+
+
+def test_zero_suggestions_warns_and_leaves_the_category_empty(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    fake, ebay_client, settings = gb_ebay(category_suggestions=[])
+
+    outcome = generate(seeded.product_id, settings=settings, ebay_client=ebay_client)
+
+    assert outcome.succeeded is True
+    assert outcome.product.category_id is None
+    assert outcome.product.category_candidates == []
+    assert ai_service.MSG_NO_CATEGORY_SUGGESTIONS in outcome.warnings
+    # Both the full title and the short fallback were tried (and cached as empty).
+    assert len(fake.suggestion_lookups) == 2
+
+
+def test_ebay_suggestion_failure_is_a_warning_not_a_failure(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    _fake, ebay_client, settings = gb_ebay(suggestion_failure_status=403)
+
+    outcome = generate(seeded.product_id, settings=settings, ebay_client=ebay_client)
+
+    assert outcome.succeeded is True
+    assert outcome.product.category_id is None
+    assert any("Category suggestions are unavailable" in warning for warning in outcome.warnings)
+
+
+def test_unsynced_tree_warns_and_builds_the_path_from_ancestors(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    fake, ebay_client, settings = gb_ebay(sync_tree=False)
+
+    outcome = generate(seeded.product_id, settings=settings, ebay_client=ebay_client)
+
+    assert outcome.product.category_id == "15687"
+    assert outcome.product.category_path == "Clothing & Accessories > Men's T-Shirts"
+    assert any(
+        taxonomy.MSG_CATEGORY_TREE_NOT_SYNCED.format(tree_id="3") in warning
+        for warning in outcome.warnings
+    )
+    assert len(fake.suggestion_lookups) == 1
+
+
+
+
+def no_brand_payload() -> dict:
+    """A draft that answers no required aspect (Brand missing)."""
+    return {
+        **DEFAULT_PAYLOAD,
+        "brand": None,
+        "item_specifics": [{"name": "Type", "value": "T-Shirt"}],
+    }
+
+
+def test_aspect_fill_answers_missing_required_aspect_and_counts_aux_budget(
+    client, inbox: Path
+) -> None:
+    seeded = seed_product(client, inbox)
+    _fake, ebay_client, settings = gb_ebay()
+    provider = FakeVisionProvider(payload=no_brand_payload())
+
+    outcome = generate(
+        seeded.product_id, provider=provider, settings=settings, ebay_client=ebay_client
+    )
+
+    assert outcome.succeeded is True
+    # Only the requested missing aspects are merged; colour/material/type are ignored.
+    assert outcome.product.item_specifics == {"Brand": "Nike"}
+    assert outcome.generation.aux_provider_calls == 1
+    assert outcome.provider_calls == 2
+    assert provider.aspect_calls == 1
+    with session() as db:
+        assert ai_service.calls_today(db) == 2  # main row + aux call
+
+
+def test_aspect_fill_provider_failure_degrades_to_a_warning(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    _fake, ebay_client, settings = gb_ebay()
+    provider = FakeVisionProvider(payload=no_brand_payload(), aspect_error_attempts=99)
+
+    outcome = generate(
+        seeded.product_id, provider=provider, settings=settings, ebay_client=ebay_client
+    )
+
+    assert outcome.succeeded is True
+    assert "Brand" not in outcome.product.item_specifics
+    assert outcome.generation.aux_provider_calls == settings.gemini_max_retries + 1
+    assert any("Aspect auto-fill failed" in warning for warning in outcome.warnings)
+    with session() as db:
+        assert ai_service.calls_today(db) == 1 + settings.gemini_max_retries + 1
+
+
+def test_aspect_fill_is_skipped_when_the_budget_is_spent(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    _fake, ebay_client, settings = gb_ebay()
+    limited = settings.model_copy(update={"gemini_daily_call_budget": 1})
+    provider = FakeVisionProvider(payload=no_brand_payload())
+
+    outcome = generate(
+        seeded.product_id, provider=provider, settings=limited, ebay_client=ebay_client
+    )
+
+    assert outcome.succeeded is True
+    assert outcome.generation.aux_provider_calls == 0
+    assert outcome.provider_calls == 1
+    assert provider.aspect_calls == 0
+    assert any("budget is exhausted" in warning for warning in outcome.warnings)
+
+
+def test_reconcile_condition_maps_to_allowed_grades() -> None:
+    options = [
+        metadata.ConditionOption(condition_id=1000, condition_code="NEW", label="New"),
+        metadata.ConditionOption(condition_id=3000, condition_code="USED_EXCELLENT", label="Used"),
+    ]
+
+    assert ai_service.reconcile_condition("USED_GOOD", options) == ("USED_EXCELLENT", True)
+    assert ai_service.reconcile_condition("NEW", options) == ("NEW", False)
+    assert ai_service.reconcile_condition("FOR_PARTS", options) == ("USED_EXCELLENT", True)
+    assert ai_service.reconcile_condition("USED_GOOD", []) == ("USED_GOOD", False)
+
+
+def test_cache_hit_spends_zero_ebay_calls_and_keeps_a_manual_category(
+    client, inbox: Path
+) -> None:
+    seeded = seed_product(client, inbox)
+    fake, ebay_client, settings = gb_ebay()
+    with session() as db:
+        product = ai_service.get_product(db, seeded.product_id)
+        product.category_id = "15687"
+        product.category_source = "manual"
+        taxonomy.sync_category_aspects(
+            db, ebay_client, ["15687"], tree_id="3", settings=settings
+        )
+        db.commit()
+
+    first = generate(seeded.product_id, settings=settings, ebay_client=ebay_client)
+
+    assert first.succeeded is True
+    assert first.cached is False
+    assert first.product.category_id == "15687"
+    assert first.product.category_source == "manual"
+    requests_after_first = len(fake.requests)
+
+    second = generate(seeded.product_id, settings=settings, ebay_client=ebay_client)
+
+    assert second.cached is True
+    assert second.provider_calls == 0
+    assert len(fake.requests) == requests_after_first
+    assert second.product.category_id == "15687"
+    assert second.product.category_source == "manual"

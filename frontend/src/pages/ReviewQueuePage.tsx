@@ -26,6 +26,7 @@ import type {
   AiJob,
   BatchActionResponse,
   BatchItemResult,
+  CategoryCandidate,
   MissingAiIdsResponse,
   PhotoCropBox,
   PhotoRotateDegrees,
@@ -54,6 +55,7 @@ import { usePostagePresets } from "../components/review/usePostagePresets";
 import {
   formFromProduct,
   isDirty,
+  mergeCategoryIntoForm,
   payloadFromForm,
   type ListingForm,
 } from "../components/review/listingForm";
@@ -199,6 +201,8 @@ export function ReviewQueuePage() {
   const [notesSavedFor, setNotesSavedFor] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** Non-fatal warnings from the last generation/category pass (eBay unreachable, …). */
+  const [warnings, setWarnings] = useState<string[]>([]);
   //: Bumped after a mutation so the detail effect re-reads whatever is selected now.
   const [detailVersion, setDetailVersion] = useState(0);
 
@@ -323,6 +327,7 @@ export function ReviewQueuePage() {
       setForm(null);
       setGenerations([]);
       setHistory([]);
+      setWarnings([]);
       return;
     }
     let active = true;
@@ -339,6 +344,7 @@ export function ReviewQueuePage() {
         setGenerations(gen);
         setHistory(hist);
         setFieldErrors({});
+        setWarnings([]);
       } catch (caught) {
         if (active) setError(describeError(caught));
       }
@@ -483,12 +489,14 @@ export function ReviewQueuePage() {
       setGenerating(true);
       setError(null);
       setNotice(null);
+      setWarnings([]);
       try {
         if (dirty) {
           const saved = await save();
           if (!saved) return;
         }
         const result = await productApi.generate(detail.id, force);
+        setWarnings(result.warnings ?? []);
         if (!result.succeeded) {
           setError(
             result.generation.error_message ??
@@ -510,6 +518,44 @@ export function ReviewQueuePage() {
       }
     },
     [detail, dirty, refreshDetail, refreshList, save],
+  );
+
+  /**
+   * Swap to an eBay-suggested runner-up chip (`POST /products/{id}/category`).
+   *
+   * Only the taxonomy-coupled fields (category, condition, item specifics) are merged into
+   * the open form, so unsaved title/description/notes edits survive the swap. The backend
+   * marks the category manual and filters specifics to the new leaf's aspects.
+   */
+  const pickCategoryCandidate = useCallback(
+    async (candidate: CategoryCandidate) => {
+      if (!detail) return;
+      setBusy(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const result = await productApi.setCategory(
+          detail.id,
+          candidate.category_id,
+          candidate.category_name,
+          candidate.category_path,
+        );
+        setDetail((current) => (current ? { ...current, ...result.product } : current));
+        setForm((current) =>
+          current ? mergeCategoryIntoForm(current, result.product) : current,
+        );
+        setWarnings(result.warnings ?? []);
+        setNotice(
+          `Category set to ${result.product.category_name ?? candidate.category_name} (manual).`,
+        );
+        await refreshList();
+      } catch (caught) {
+        setError(describeError(caught));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [detail, refreshList],
   );
 
   const applyGeneration = useCallback(
@@ -1027,6 +1073,9 @@ export function ReviewQueuePage() {
 
       {error ? <Callout tone="error">{error}</Callout> : null}
       {notice ? <Callout tone="success">{notice}</Callout> : null}
+      {warnings.length > 0 ? (
+        <WarningsBanner warnings={warnings} onDismiss={() => setWarnings([])} />
+      ) : null}
 
       <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
         <QueueSidebar
@@ -1165,6 +1214,9 @@ export function ReviewQueuePage() {
                 onApplyGeneration={(generationId) => {
                   void applyGeneration(generationId);
                 }}
+                onSelectCandidate={(candidate) => {
+                  void pickCategoryCandidate(candidate);
+                }}
               />
             </>
           )}
@@ -1199,6 +1251,36 @@ export function ReviewQueuePage() {
         />
       ) : null}
     </>
+  );
+}
+
+function WarningsBanner({
+  warnings,
+  onDismiss,
+}: {
+  warnings: string[];
+  onDismiss: () => void;
+}) {
+  return (
+    <div
+      role="status"
+      className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800"
+    >
+      <div className="flex items-start justify-between gap-3">
+        <ul className="list-disc space-y-0.5 pl-4">
+          {warnings.map((warning) => (
+            <li key={warning}>{warning}</li>
+          ))}
+        </ul>
+        <button
+          type="button"
+          onClick={onDismiss}
+          className="shrink-0 rounded px-1.5 text-xs font-medium text-amber-700 hover:bg-amber-100"
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
   );
 }
 

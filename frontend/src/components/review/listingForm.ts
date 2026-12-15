@@ -7,7 +7,7 @@
  * clear.
  */
 
-import type { ProductDetail, ProductUpdatePayload } from "../../api/types";
+import type { Product, ProductDetail, ProductUpdatePayload } from "../../api/types";
 
 import { cleanSpecifics, emptyToNull } from "./reviewOptions";
 
@@ -88,6 +88,29 @@ export function payloadFromForm(form: ListingForm): ProductUpdatePayload {
     storage_bin: emptyToNull(form.storageBin),
     notes: emptyToNull(form.notes),
     item_specifics: cleanSpecifics(form.itemSpecifics),
+  };
+}
+
+/**
+ * Merge a category chip swap (`POST /products/{id}/category`) into the open form.
+ *
+ * Only the taxonomy-coupled fields change — category, condition and item specifics — so any
+ * dirty title/description/notes/price the reviewer is typing survive the swap untouched.
+ */
+export function mergeCategoryIntoForm(
+  form: ListingForm,
+  product: Pick<
+    Product,
+    "category_id" | "category_name" | "category_path" | "condition_code" | "item_specifics"
+  >,
+): ListingForm {
+  return {
+    ...form,
+    categoryId: product.category_id ?? "",
+    categoryName: product.category_name ?? "",
+    categoryPath: product.category_path ?? "",
+    conditionCode: product.condition_code ?? form.conditionCode,
+    itemSpecifics: specificStrings(product.item_specifics),
   };
 }
 

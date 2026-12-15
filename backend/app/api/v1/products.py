@@ -15,7 +15,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 
-from app.api.deps import DbSession
+from app.api.deps import DbSession, EbayClientDep, SettingsDep
 from app.db.enums import ProductStatus
 from app.schemas.photo import PhotoRead
 from app.schemas.product import (
@@ -32,6 +32,8 @@ from app.schemas.product import (
     PhotoRotateRequest,
     PostagePresetAssignRequest,
     ProductActionResponse,
+    ProductCategoryRequest,
+    ProductCategoryResponse,
     ProductDetail,
     ProductListItem,
     ProductPage,
@@ -345,6 +347,51 @@ def update_product(product_id: int, payload: ProductUpdate, db: DbSession) -> Pr
     listing_service.update_product(db, product_id, payload)
     db.commit()
     return _detail(listing_service.get_product_detail(db, product_id))
+
+
+@router.post(
+    "/products/{product_id}/category",
+    response_model=ProductCategoryResponse,
+    summary="Set the category from a chip swap / manual pick",
+    responses={
+        404: {"description": "No such product"},
+        409: {
+            "description": (
+                "The category is locked while the product is publishing/published/sold/"
+                "ended/archived"
+            )
+        },
+        422: {"description": "Empty category id or a parent (non-leaf) category"},
+    },
+)
+def set_product_category(
+    product_id: int,
+    payload: ProductCategoryRequest,
+    db: DbSession,
+    settings: SettingsDep,
+    client: EbayClientDep,
+) -> ProductCategoryResponse:
+    """Apply an eBay-suggested chip (or a typed leaf id) as a **manual** category.
+
+    Grounding never overwrites a manual pick afterwards. On a real change the draft's item
+    specifics are filtered to the new leaf's cached aspects plus Brand/MPN, the leaf's aspects
+    and condition grades are warmed on demand (≤ 1 call each, non-fatal warnings) and an
+    already-chosen condition is mapped onto the new category's permitted grades.
+    """
+    outcome = listing_service.assign_category(
+        db,
+        product_id,
+        category_id=payload.category_id,
+        category_name=payload.category_name,
+        category_path=payload.category_path,
+        ebay_client=client,
+        settings=settings,
+    )
+    db.commit()
+    return ProductCategoryResponse(
+        product=ProductRead.model_validate(outcome.product),
+        warnings=list(outcome.warnings),
+    )
 
 
 # --------------------------------------------------------------------------- #

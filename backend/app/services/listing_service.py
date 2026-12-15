@@ -29,6 +29,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
+from app.core.config import Settings, get_settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
 from app.core.paths import get_data_paths
 from app.db.base import utcnow
@@ -38,6 +39,10 @@ from app.models.photo import Photo
 from app.models.product import Product, ProductStatusHistory
 from app.schemas.product import ProductUpdate
 from app.services import image_service, listing_rules, settings_service
+from app.services.ebay import metadata, taxonomy
+from app.services.ebay.client import EbayClient
+from app.services.ebay.errors import EbayError
+from app.services.ebay.factory import get_ebay_client
 
 DEFAULT_PAGE_SIZE: Final = 25
 MAX_PAGE_SIZE: Final = 200
@@ -59,6 +64,10 @@ LOCKED_PHOTO_STATUSES: Final = (
 
 #: History reason used when removing the last photo sends an APPROVED product back to DRAFT.
 AUTO_UNAPPROVE_REASON: Final = "All listing photos removed; product returned to DRAFT"
+
+#: Statuses in which the category is frozen: the live listing (or its history) already names
+#: a category, so a chip swap would desync it. Same five as the locked photo set.
+LOCKED_CATEGORY_STATUSES: Final = LOCKED_PHOTO_STATUSES
 
 #: Statuses in which the seller's "Notes for AI" may still be edited. Once the item is
 #: published (or on its way out), the notes that shaped the live copy are frozen with it.
@@ -151,6 +160,14 @@ class PhotoDeletion:
 
     photo_id: int
     unapproved: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryAssignment:
+    """Outcome of a chip swap / manual category set: the product plus non-fatal warnings."""
+
+    product: Product
+    warnings: tuple[str, ...] = ()
 
 
 # --------------------------------------------------------------------------- #
@@ -383,6 +400,12 @@ def update_product(db: Session, product_id: int, patch: ProductUpdate) -> Produc
         changes.pop("notes")
     if "item_specifics" in changes:
         changes["item_specifics"] = clean_item_specifics(changes["item_specifics"])
+    if "category_id" in changes:
+        # A human edit through the review form is a manual decision: grounding never overwrites
+        # it, and a cleared category becomes auto-assignable again.
+        changes["category_source"] = (
+            "manual" if str(changes["category_id"] or "").strip() else None
+        )
 
     rules = settings_service.seo_rules(db)
     errors = listing_rules.listing_copy_errors(
@@ -416,11 +439,128 @@ def update_product(db: Session, product_id: int, patch: ProductUpdate) -> Produc
                 enabled=bool(rules["append_bare_product_code"]),
             )
 
+    if "category_id" in changes and "item_specifics" not in changes:
+        # Decision 5 (partial edit): a category change with no specifics in the payload filters
+        # the stored aspects to the new leaf's list + Brand/MPN when that leaf is cached.
+        old_category = (product.category_id or "").strip()
+        new_category = str(changes["category_id"] or "").strip()
+        if new_category and new_category != old_category:
+            constraints = taxonomy.constraints_for(db, new_category)
+            if constraints:
+                changes["item_specifics"] = taxonomy.canonicalise_specifics(
+                    constraints,
+                    taxonomy.filter_specifics_to_category(constraints, product.item_specifics),
+                )
+
     for field, value in changes.items():
         setattr(product, field, value)
     if changes:
         product.updated_at = utcnow()
     return product
+
+
+def assign_category(
+    db: Session,
+    product_id: int,
+    *,
+    category_id: str,
+    category_name: str | None = None,
+    category_path: str | None = None,
+    ebay_client: EbayClient | None = None,
+    settings: Settings | None = None,
+) -> CategoryAssignment:
+    """Set the category from a chip swap / manual pick (``POST /products/{id}/category``).
+
+    Marks the category ``manual`` (grounding never overwrites it), refuses locked statuses
+    (``409 PRODUCT_CATEGORY_LOCKED``) and a cached parent category (``422 CATEGORY_NOT_LEAF``).
+    On a real change it filters item specifics to the new leaf's cached aspects + Brand/MPN,
+    warms that leaf's aspects/conditions on demand (≤ 1 call each, non-fatal warnings) and
+    maps an already-chosen condition onto the new category's permitted grades.
+    """
+    product = get_product(db, product_id)
+    if product.status in LOCKED_CATEGORY_STATUSES:
+        raise ConflictError(
+            f"The category cannot be changed while the product is {product.status.value}.",
+            code="PRODUCT_CATEGORY_LOCKED",
+            details={"product_id": product.id, "status": product.status.value},
+        )
+    code = str(category_id or "").strip()
+    if not code:
+        raise ValidationAppError(
+            "Send an eBay category id.",
+            code="CATEGORY_INVALID",
+            details={"fields": {"category_id": "Pick a leaf eBay category."}},
+        )
+    cached = taxonomy.get_category(db, code)
+    if cached is not None and not cached.is_leaf:
+        raise ValidationAppError(
+            f"Category {code} has sub-categories; choose a leaf category.",
+            code="CATEGORY_NOT_LEAF",
+            details={"category_id": code},
+        )
+
+    resolved = settings or get_settings()
+    warnings: list[str] = []
+    changed = code != (product.category_id or "").strip()
+    product.category_id = code
+    product.category_name = (
+        (category_name or "").strip() or (cached.name if cached is not None else None)
+    )
+    product.category_path = (
+        (category_path or "").strip() or (cached.full_path if cached is not None else None)
+    )
+    product.category_source = "manual"
+
+    client = ebay_client
+    if client is None and resolved.ebay_configured:
+        client = get_ebay_client(resolved)
+
+    if changed:
+        if (
+            client is not None
+            and resolved.ebay_configured
+            and not taxonomy.get_cached_aspects(db, code)
+        ):
+            try:
+                tree_id = taxonomy.resolve_tree_id(db, client, settings=resolved)
+                taxonomy.sync_category_aspects(
+                    db, client, [code], tree_id=tree_id, settings=resolved
+                )
+                db.flush()
+            except (EbayError, ValidationAppError) as exc:
+                warnings.append(
+                    f"eBay's item specifics for category {code} could not be fetched ({exc})."
+                )
+        constraints = taxonomy.constraints_for(db, code)
+        if constraints:
+            product.item_specifics = taxonomy.canonicalise_specifics(
+                constraints,
+                taxonomy.filter_specifics_to_category(constraints, product.item_specifics),
+            )
+        has_condition = bool((product.condition_code or "").strip())
+        if has_condition and client is not None and resolved.ebay_configured:
+            try:
+                options = metadata.get_item_conditions(client, code, settings=resolved)
+            except (EbayError, ValidationAppError) as exc:
+                options = []
+                warnings.append(
+                    f"eBay's condition list for category {code} is unavailable ({exc})."
+                )
+            if options:
+                from app.services import ai_service
+
+                reconciled, condition_changed = ai_service.reconcile_condition(
+                    product.condition_code, options, category_id=code
+                )
+                if condition_changed and reconciled:
+                    warnings.append(
+                        f"Condition {product.condition_code} mapped to {reconciled} — "
+                        f"category {code} accepts {metadata.describe_conditions(options)}."
+                    )
+                    product.condition_code = reconciled
+
+    product.updated_at = utcnow()
+    return CategoryAssignment(product=product, warnings=tuple(warnings))
 
 
 def clean_item_specifics(raw: dict[str, str] | None) -> dict[str, str]:
@@ -762,9 +902,11 @@ __all__ = [
     "DEFAULT_PAGE_SIZE",
     "DEFAULT_SORT",
     "EDITABLE_NOTES_STATUSES",
+    "LOCKED_CATEGORY_STATUSES",
     "LOCKED_PHOTO_STATUSES",
     "MAX_PAGE_SIZE",
     "SORT_KEYS",
+    "CategoryAssignment",
     "PhotoDeletion",
     "PhotoMutation",
     "ProductDetail",
@@ -772,6 +914,7 @@ __all__ = [
     "QueueCounts",
     "ReviewQueue",
     "active_photos",
+    "assign_category",
     "clean_item_specifics",
     "crop_photo",
     "delete_photo",

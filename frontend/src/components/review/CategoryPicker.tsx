@@ -21,7 +21,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { ApiError } from "../../api/client";
 import { ebayApi } from "../../api/endpoints";
-import type { EbayCategory } from "../../api/types";
+import type { CategoryCandidate, EbayCategory } from "../../api/types";
 
 const DEBOUNCE_MS = 250;
 
@@ -40,9 +40,15 @@ interface CategoryPickerProps {
   categoryName: string;
   /** The breadcrumb stored for the current selection, echoed under the input. */
   categoryPath?: string;
+  /** Who picked the current category: `"manual"`, `"ai"` or `null` (pre-0010 row). */
+  categorySource?: "manual" | "ai" | null;
+  /** The 3–5 eBay suggestions from the last AI grounding pass (runner-up chips). */
+  candidates?: CategoryCandidate[];
   disabled?: boolean;
   error?: string;
   onSelect: (selection: CategorySelection) => void;
+  /** Swap to an AI-suggested runner-up (`POST /products/{id}/category`). */
+  onSelectCandidate?: (candidate: CategoryCandidate) => void;
 }
 
 /**
@@ -69,9 +75,12 @@ export function CategoryPicker({
   categoryId,
   categoryName,
   categoryPath = "",
+  categorySource = null,
+  candidates = [],
   disabled = false,
   error,
   onSelect,
+  onSelectCandidate,
 }: CategoryPickerProps) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<EbayCategory[]>([]);
@@ -136,6 +145,10 @@ export function CategoryPicker({
 
   const selectable = results.filter(isSelectableCategory);
   const selectedPath = categoryPath.trim();
+  const sourceBadge =
+    categorySource === "ai" ? "AI pick" : categorySource === "manual" ? "Manual" : null;
+  // Runner-up chips: every suggestion except the one already selected (3–5 at most).
+  const runnerUps = candidates.filter((candidate) => candidate.category_id !== categoryId);
 
   return (
     <div className="grid gap-1 text-xs font-medium text-slate-600">
@@ -176,12 +189,67 @@ export function CategoryPicker({
           className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5"
           title={selectedPath || undefined}
         >
-          <p className="break-words text-sm font-bold text-slate-900">
-            {categoryName.trim() || "Category name not set"}
-          </p>
+          <div className="flex items-baseline justify-between gap-2">
+            <p className="break-words text-sm font-bold text-slate-900">
+              {categoryName.trim() || "Category name not set"}
+            </p>
+            {sourceBadge ? (
+              <span
+                className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+                  categorySource === "ai"
+                    ? "bg-brand-50 text-brand-700"
+                    : "bg-slate-200 text-slate-600"
+                }`}
+              >
+                {sourceBadge}
+              </span>
+            ) : null}
+          </div>
           <p className="mt-0.5 whitespace-normal break-words text-[11px] font-normal text-slate-500">
             {selectedPath || "Full path not known yet — search again and pick the leaf to store it."}
           </p>
+        </div>
+      ) : null}
+
+      {runnerUps.length > 0 ? (
+        <div className="flex flex-col gap-1">
+          <span className="text-[11px] font-normal text-slate-400">
+            Other eBay suggestions — pick one to switch (saved as a manual category):
+          </span>
+          <div className="flex flex-wrap gap-1.5">
+            {runnerUps.map((candidate) => {
+              const path = candidate.category_path || candidate.category_name;
+              const tooltip = candidate.relevancy !== null ? `${path} · relevancy ${candidate.relevancy}` : path;
+              const chipDisabled = disabled || !candidate.selectable || !onSelectCandidate;
+              return (
+                <button
+                  key={candidate.category_id}
+                  type="button"
+                  disabled={chipDisabled}
+                  title={tooltip}
+                  onClick={() => onSelectCandidate?.(candidate)}
+                  className={[
+                    "max-w-full rounded-full border px-2 py-1 text-left text-[11px] transition-colors",
+                    chipDisabled
+                      ? "cursor-not-allowed border-slate-200 bg-slate-50 text-slate-400"
+                      : "border-slate-300 bg-white text-slate-700 hover:border-brand-400 hover:bg-brand-50",
+                  ].join(" ")}
+                >
+                  <span className="font-semibold">{candidate.category_name}</span>
+                  {candidate.category_id !== "" ? (
+                    <span className="ml-1 font-mono text-[10px] text-slate-400">
+                      {candidate.category_id}
+                    </span>
+                  ) : null}
+                  {!candidate.selectable ? (
+                    <span className="ml-1 rounded bg-slate-200/70 px-1 text-[9px] font-semibold uppercase tracking-wide text-slate-500">
+                      parent
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </div>
         </div>
       ) : null}
 

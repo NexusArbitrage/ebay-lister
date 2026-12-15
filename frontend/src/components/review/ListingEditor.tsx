@@ -9,7 +9,12 @@
  * implementation.
  */
 
-import type { AiGeneration, ProductDetail, StatusHistoryEntry } from "../../api/types";
+import type {
+  AiGeneration,
+  CategoryCandidate,
+  ProductDetail,
+  StatusHistoryEntry,
+} from "../../api/types";
 
 import { CategoryPicker } from "./CategoryPicker";
 import { ItemSpecificsEditor } from "./ItemSpecificsEditor";
@@ -54,6 +59,8 @@ interface ListingEditorProps {
   onArchive: () => void;
   onGenerate: (force: boolean) => void;
   onApplyGeneration: (generationId: number) => void;
+  /** Swap to an AI-suggested runner-up category (POST /products/{id}/category). */
+  onSelectCandidate: (candidate: CategoryCandidate) => void;
 }
 
 const STATUS_TONES: Record<string, string> = {
@@ -89,6 +96,7 @@ export function ListingEditor({
   onArchive,
   onGenerate,
   onApplyGeneration,
+  onSelectCandidate,
 }: ListingEditorProps) {
   const titleLength = form.title.trim().length;
   const titleTone =
@@ -443,11 +451,14 @@ export function ListingEditor({
             categoryId={form.categoryId}
             categoryName={form.categoryName}
             categoryPath={form.categoryPath}
+            categorySource={product.category_source}
+            candidates={product.category_candidates}
             disabled={busy}
             error={fieldErrors.category_id}
             onSelect={({ categoryId, categoryName, categoryPath }) =>
               onFormChange({ categoryId, categoryName, categoryPath })
             }
+            onSelectCandidate={onSelectCandidate}
           />
 
           <label className="grid gap-1 text-xs font-medium text-slate-600">

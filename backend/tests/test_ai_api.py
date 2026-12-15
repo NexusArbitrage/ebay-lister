@@ -10,15 +10,18 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from app.api.deps import ebay_client_dependency, settings_dependency
 from app.db.base import get_session_factory
 from app.models.ai import PromptTemplate
 from app.models.photo import Photo
 from app.services import ai_job_service, ai_service, prompt_service
+from app.services.ebay import taxonomy
 from app.services.vision.fake import DEFAULT_PAYLOAD, FakeVisionProvider
 from app.services.vision.prompts import DEFAULT_SEO_RULES, PROMPT_VERSION, TEMPLATE_NAME
 from sqlalchemy import delete
 
 from ai_factory import seed_product
+from ebay_factory import FakeEbay, make_client, make_settings
 
 GENERATE = "/api/v1/products/{product_id}/generate"
 GENERATIONS = "/api/v1/products/{product_id}/generations"
@@ -36,6 +39,29 @@ def clean_registry():
     ai_job_service.reset_jobs()
     yield
     ai_job_service.reset_jobs()
+
+
+@pytest.fixture
+def gb_ebay(client):
+    """The app wired to a fake eBay UK transport (``EBAY_GB``, tree ``3``) with its tree cached."""
+    settings = make_settings(
+        ebay_marketplace_id="EBAY_GB",
+        ebay_category_tree_id="3",
+        ebay_default_currency="GBP",
+    )
+    fake = FakeEbay()
+    ebay_client = make_client(fake, settings)
+    overrides = client.app.dependency_overrides
+    overrides[settings_dependency] = lambda: settings
+    overrides[ebay_client_dependency] = lambda: ebay_client
+    try:
+        with get_session_factory()() as db:
+            taxonomy.sync_categories(db, ebay_client, tree_id="3", settings=settings)
+            db.commit()
+        yield fake, settings
+    finally:
+        overrides.pop(settings_dependency, None)
+        overrides.pop(ebay_client_dependency, None)
 
 
 # --------------------------------------------------------------------------- #
@@ -375,3 +401,62 @@ def remove_photos(product_id: int) -> None:
     with get_session_factory()() as session:
         session.execute(delete(Photo).where(Photo.product_id == product_id))
         session.commit()
+
+
+# --------------------------------------------------------------------------- #
+# Session B: grounded category allocation over HTTP (eBay UK / tree 3)
+# --------------------------------------------------------------------------- #
+def test_generate_grounds_the_category_and_returns_grounding_warnings(
+    client, inbox: Path, gb_ebay
+) -> None:
+    fake, _settings = gb_ebay
+    seeded = seed_product(client, inbox)
+
+    response = client.post(GENERATE.format(product_id=seeded.product_id), json={"force": False})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["succeeded"] is True
+    assert body["provider_calls"] == 1
+    assert body["product"]["category_id"] == "15687"
+    assert body["product"]["category_name"] == "Men's T-Shirts"
+    assert body["product"]["category_path"] == "Clothing & Accessories > Men's T-Shirts"
+    assert body["product"]["category_source"] == "ai"
+    assert [row["category_id"] for row in body["product"]["category_candidates"]] == [
+        "15687",
+        "11450",
+        "15690",
+    ]
+    assert [row["selectable"] for row in body["product"]["category_candidates"]] == [
+        True,
+        False,
+        True,
+    ]
+    assert any("mapped to USED_EXCELLENT" in warning for warning in body["warnings"])
+    assert body["generation"]["aux_provider_calls"] == 0
+    assert fake.suggestion_lookups == [
+        {"q": "Vintage Band Graphic T-Shirt Black Cotton Short Sleeve Tee"}
+    ]
+
+    detail = client.get(f"/api/v1/products/{seeded.product_id}").json()
+    assert detail["category_source"] == "ai"
+    assert len(detail["category_candidates"]) == 3
+
+
+def test_generate_reports_ebay_failures_as_non_fatal_warnings(
+    client, inbox: Path, gb_ebay
+) -> None:
+    fake, _settings = gb_ebay
+    fake.suggestion_failure_status = 403
+    seeded = seed_product(client, inbox)
+
+    response = client.post(GENERATE.format(product_id=seeded.product_id), json={"force": False})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["succeeded"] is True
+    assert body["product"]["category_id"] is None
+    assert body["product"]["title"]
+    assert any(
+        "Category suggestions are unavailable" in warning for warning in body["warnings"]
+    )

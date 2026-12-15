@@ -167,6 +167,7 @@ _MUTABLE_TABLES = (
     "product_listings",
     "dispatch_units",
     "ebay_notifications",
+    "ebay_category_suggestions",
     "ebay_category_aspects",
     "ebay_categories",
     "ebay_policies",

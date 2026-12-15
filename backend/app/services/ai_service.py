@@ -37,11 +37,13 @@ from app.core.paths import DataPaths, get_data_paths
 from app.db.base import utcnow
 from app.db.enums import AiGenerationStatus, AiTrigger, PhotoStatus
 from app.models.ai import AiGeneration
-from app.models.ebay import EbayCategory
 from app.models.photo import Photo
 from app.models.product import Product
 from app.services import image_service, prompt_service, settings_service
-from app.services.ebay import taxonomy
+from app.services.ebay import metadata, taxonomy
+from app.services.ebay.client import EbayClient
+from app.services.ebay.errors import EbayError
+from app.services.ebay.factory import get_ebay_client
 from app.services.vision import (
     AspectHint,
     ImageInput,
@@ -53,6 +55,7 @@ from app.services.vision import (
     VisionResult,
     enforce_listing_rules,
     get_vision_provider,
+    render_aspect_fill_prompt,
     render_prompt,
     summarise_images,
 )
@@ -76,6 +79,27 @@ MAX_JOB_PRODUCTS = 20
 #: Statuses that consumed a provider call today (the budget counts real attempts).
 BUDGET_STATUSES = (AiGenerationStatus.SUCCESS, AiGenerationStatus.ERROR)
 
+#: Vision prompt codes that differ from eBay's Inventory ``ConditionEnum`` spellings.
+CONDITION_ALIASES: dict[str, str] = {
+    "NEW_WITH_DEFECTS": "NEW_OTHER",
+    "FOR_PARTS": "FOR_PARTS_OR_NOT_WORKING",
+}
+
+#: Warning text when grounding cannot run because there are no eBay credentials.
+MSG_CATEGORY_NOT_ASSIGNED_UNCONFIGURED = (
+    "Category was not assigned automatically because eBay credentials are not configured."
+)
+
+#: Warning when eBay answered with zero suggestions for the title and its fallback query.
+MSG_NO_CATEGORY_SUGGESTIONS = (
+    "eBay returned no category suggestions for this title — pick a category manually."
+)
+
+#: Warning when every suggestion eBay returned is a parent category.
+MSG_ONLY_PARENT_CATEGORIES = (
+    "eBay suggested only parent categories; pick a leaf category manually."
+)
+
 
 class AiBudgetExceededError(AppError):
     """Today's ``GEMINI_DAILY_CALL_BUDGET`` is spent."""
@@ -96,10 +120,24 @@ class GenerateOutcome:
     product: Product
     cached: bool
     provider_calls: int
+    #: Non-fatal problems the reviewer should see (eBay unreachable, no suggestions, aux call
+    #: skipped/failed ...). The generation itself still succeeded.
+    warnings: tuple[str, ...] = ()
 
     @property
     def succeeded(self) -> bool:
         return self.generation.status is AiGenerationStatus.SUCCESS
+
+
+@dataclass(frozen=True, slots=True)
+class GroundingOutcome:
+    """What :func:`ground_category` decided for one product."""
+
+    #: ``True`` when a suggested leaf category was written onto the product.
+    assigned: bool = False
+    category_id: str | None = None
+    candidates: tuple[taxonomy.CategoryCandidate, ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,11 +244,12 @@ def compute_input_hash(
     notes: str | None,
     product_code: str | None,
     aspect_hints: Sequence[AspectHint] = (),
+    category_id: str | None = None,
 ) -> str:
     """SHA-256 over everything that can change the requested draft.
 
     Editing ``listing.seo_rules``, adding/reordering photos, changing the notes or the product
-    code, picking a category whose aspect list differs, or bumping ``PROMPT_VERSION`` all produce
+    code, picking a category (or its aspect list), or bumping ``PROMPT_VERSION`` all produce
     a new hash — which is what makes "regenerate" meaningful and the cache safe. Only the
     aspects' *rules* are hashed (name, required, selection-only, allowed values): the values eBay
     publishes are what change the prompt, not the moment they were fetched.
@@ -221,6 +260,7 @@ def compute_input_hash(
         "photos": list(photo_hashes),
         "notes": (notes or "").strip(),
         "product_code": (product_code or "").strip(),
+        "category_id": (category_id or "").strip(),
         "aspects": [hint.as_dict() for hint in aspect_hints],
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
@@ -257,17 +297,25 @@ def list_generations(db: Session, product_id: int) -> list[AiGeneration]:
 # Budget
 # --------------------------------------------------------------------------- #
 def calls_today(db: Session, *, now: datetime | None = None) -> int:
-    """Provider calls recorded since 00:00 UTC today (successes and failures)."""
+    """Provider calls recorded since 00:00 UTC today (successes and failures).
+
+    Counts one per generation row **plus** ``aux_provider_calls`` — the text-only aspect-fill
+    call a generation spent on top of the vision call — so the daily budget stays honest
+    without a second ``ai_generations`` row.
+    """
     start = (now or utcnow()).replace(hour=0, minute=0, second=0, microsecond=0)
-    total = db.scalar(
-        select(func.count())
+    rows, aux = db.execute(
+        select(
+            func.count(),
+            func.coalesce(func.sum(AiGeneration.aux_provider_calls), 0),
+        )
         .select_from(AiGeneration)
         .where(
             AiGeneration.created_at >= start,
             AiGeneration.status.in_(BUDGET_STATUSES),
         )
-    )
-    return int(total or 0)
+    ).one()
+    return int(rows or 0) + int(aux or 0)
 
 
 def ensure_budget(db: Session, settings: Settings | None = None) -> None:
@@ -320,37 +368,28 @@ def preview_prompt(
 # --------------------------------------------------------------------------- #
 # Applying a result to the product
 # --------------------------------------------------------------------------- #
-def _match_category(db: Session, category_id: str | None) -> EbayCategory | None:
-    """Resolve a model-suggested category id against the cached eBay taxonomy."""
-    if not category_id:
-        return None
-    return db.scalar(
-        select(EbayCategory)
-        .where(EbayCategory.category_id == category_id)
-        .order_by(EbayCategory.fetched_at.desc())
-        .limit(1)
-    )
-
-
-def apply_result(db: Session, product: Product, result: VisionResult) -> None:
+def apply_result(
+    db: Session,
+    product: Product,
+    result: VisionResult,
+    *,
+    condition_code: str | None = None,
+) -> None:
     """Copy an accepted :class:`VisionResult` onto the product row.
 
-    Copy fields are overwritten (the draft *is* the model's text), taxonomy is only taken
-    from the suggestion when it resolves to a cached category, and the condition is set
-    only when the owner has not chosen one yet — a human decision always wins.
+    Copy fields are overwritten (the draft *is* the model's text). **Taxonomy is never
+    overwritten here**: the category is owned by :func:`ground_category` (AI) or by the human
+    edit endpoints, so a cached/rolled-back generation cannot clobber a manual pick. The only
+    category write is a name hint for a still-category-less draft. The condition is set only
+    when the owner has not chosen one yet — a human decision always wins.
     """
     product.title = result.title
     product.description = result.description
     product.brand = result.brand
     product.item_specifics = dict(result.item_specifics)
 
-    if result.category_suggestion:
+    if not (product.category_id or "").strip() and result.category_suggestion:
         product.category_name = result.category_suggestion
-    category = _match_category(db, result.suggested_category_id)
-    if category is not None:
-        product.category_id = category.category_id
-        product.category_path = category.full_path
-        product.category_name = category.full_path or category.name
 
     # eBay only accepts its own spelling for a selection-only aspect. Canonicalising here means a
     # model that answers "nike" still produces an approvable draft — but an off-list value is
@@ -361,11 +400,159 @@ def apply_result(db: Session, product: Product, result: VisionResult) -> None:
             constraints, product.item_specifics
         )
 
-    if not (product.condition_code or "").strip() and result.suggested_condition_code:
-        product.condition_code = result.suggested_condition_code
+    if not (product.condition_code or "").strip():
+        chosen = condition_code if condition_code is not None else result.suggested_condition_code
+        if chosen:
+            product.condition_code = chosen
 
     product.ai_generated_at = utcnow()
     db.flush()
+
+
+# --------------------------------------------------------------------------- #
+# Category grounding + same-run aspect/condition auto-fill (Session B)
+# --------------------------------------------------------------------------- #
+def category_is_auto_assignable(product: Product, *, force: bool = False) -> bool:
+    """Whether grounding may write ``product.category_id``.
+
+    A blank category is always fillable. A non-empty one is only re-rolled when it was the
+    AI's own pick (``category_source == "ai"``) **and** the caller asked for ``force`` — a
+    manual pick and every pre-0010 row (``category_source IS NULL``) are preserved.
+    """
+    if not (product.category_id or "").strip():
+        return True
+    return (product.category_source or "").strip().lower() == "ai" and force
+
+
+def ground_category(
+    db: Session,
+    product: Product,
+    *,
+    title: str,
+    ebay_client: EbayClient | None,
+    settings: Settings,
+    force: bool = False,
+) -> GroundingOutcome:
+    """Pick the leaf category from eBay Taxonomy's suggestions for this draft's title.
+
+    One ``getCategorySuggestions`` call (cached per query for 30 days) — with one shorter
+    fallback query when the full title returns nothing. The top-ranked **selectable leaf** per
+    the cached ``ebay_categories`` tree becomes ``products.category_id`` with
+    ``category_source="ai"``; the 3–5 suggestions are stored on ``products.category_candidates``
+    for the review UI's chips. Every failure is a warning, never an exception: the draft still
+    succeeds and the reviewer picks a category by hand.
+    """
+    if not category_is_auto_assignable(product, force=force):
+        return GroundingOutcome(category_id=(product.category_id or "").strip() or None)
+
+    queries = taxonomy.suggestion_queries(title)
+    if not queries:
+        return GroundingOutcome()
+    if ebay_client is None:
+        return GroundingOutcome(warnings=(MSG_CATEGORY_NOT_ASSIGNED_UNCONFIGURED,))
+
+    warnings: list[str] = []
+    try:
+        tree_id = taxonomy.resolve_tree_id(db, ebay_client, settings=settings)
+        raw: list[dict[str, Any]] = []
+        source = "ebay_suggestions"
+        for index, query in enumerate(queries):
+            raw = taxonomy.suggest_categories(
+                db, ebay_client, query, tree_id=tree_id, settings=settings
+            )
+            if raw:
+                source = "ebay_suggestions" if index == 0 else "ebay_suggestions_fallback"
+                break
+    except EbayError as exc:
+        logger.warning("Category suggestions failed for product %s: %s", product.id, exc)
+        warnings.append(
+            f"Category suggestions are unavailable ({exc}). Pick a category manually."
+        )
+        return GroundingOutcome(warnings=tuple(warnings))
+
+    if not raw:
+        product.category_candidates = []
+        warnings.append(MSG_NO_CATEGORY_SUGGESTIONS)
+        return GroundingOutcome(warnings=tuple(warnings))
+
+    candidates = taxonomy.resolve_suggestions(
+        db, raw, tree_id=tree_id, source=source, warnings=warnings
+    )
+    product.category_candidates = [candidate.as_dict() for candidate in candidates]
+    picked = taxonomy.pick_candidate(candidates)
+    if picked is None:
+        warnings.append(MSG_ONLY_PARENT_CATEGORIES)
+        return GroundingOutcome(candidates=tuple(candidates), warnings=tuple(warnings))
+
+    product.category_id = picked.category_id
+    product.category_name = picked.category_name
+    product.category_path = picked.category_path
+    product.category_source = "ai"
+    logger.info(
+        "Grounded product %s category %s (%s) via %s",
+        product.id,
+        picked.category_id,
+        picked.category_name,
+        source,
+    )
+    return GroundingOutcome(
+        assigned=True,
+        category_id=picked.category_id,
+        candidates=tuple(candidates),
+        warnings=tuple(warnings),
+    )
+
+
+def reconcile_condition(
+    requested: str | None,
+    options: Sequence[metadata.ConditionOption],
+    *,
+    category_id: str = "",
+) -> tuple[str | None, bool]:
+    """Map a condition code onto the leaf category's allowed grades → ``(code, changed)``.
+
+    An empty option list (unwarmed cache / eBay unreachable) returns the code untouched. A
+    code the category publishes keeps its spelling; a granular used grade collapses to
+    ``USED_EXCELLENT`` (eBay's plain "Used") when allowed — an honest downgrade — and anything
+    else falls back to ``USED_EXCELLENT`` or the first permitted grade. Never raises: the
+    publish path's ``resolve_condition`` remains the hard gate.
+    """
+    code = str(requested or "").strip()
+    if not code or not options:
+        return (code or None), False
+    allowed = {option.condition_code for option in options}
+    aliased = CONDITION_ALIASES.get(code, code)
+    if aliased in allowed:
+        return aliased, aliased != code
+    if aliased in metadata.COLLAPSIBLE_USED_ENUMS and metadata.USED_EXCELLENT_ENUM in allowed:
+        return metadata.USED_EXCELLENT_ENUM, True
+    if metadata.USED_EXCELLENT_ENUM in allowed:
+        return metadata.USED_EXCELLENT_ENUM, True
+    chosen = options[0].condition_code
+    return chosen, chosen != code
+
+
+def _condition_options_for(
+    category_id: str,
+    *,
+    ebay_client: EbayClient | None,
+    settings: Settings,
+    warnings: list[str],
+) -> list[metadata.ConditionOption]:
+    """The category's allowed grades (process-cached by :mod:`metadata`, ≤ 1 call, non-fatal)."""
+    if not category_id:
+        return []
+    if ebay_client is not None and settings.ebay_configured:
+        try:
+            return metadata.get_item_conditions(ebay_client, category_id, settings=settings)
+        except (EbayError, ValidationAppError) as exc:
+            warnings.append(
+                f"eBay's condition list for category {category_id} is unavailable ({exc}); "
+                "keeping the suggested condition."
+            )
+            return []
+    cached = metadata.cached_conditions(settings.ebay_marketplace_id, category_id)
+    return list(cached) if cached else []
 
 
 def _record_failure(db: Session, generation: AiGeneration, exc: VisionError) -> None:
@@ -380,6 +567,137 @@ def _record_failure(db: Session, generation: AiGeneration, exc: VisionError) -> 
 # --------------------------------------------------------------------------- #
 # Generation
 # --------------------------------------------------------------------------- #
+def _ensure_aspects_cached(
+    db: Session,
+    category_id: str,
+    *,
+    ebay_client: EbayClient | None,
+    settings: Settings,
+    warnings: list[str],
+) -> None:
+    """Fetch a category's aspects once on demand (non-fatal: the draft stays usable)."""
+    if not category_id or ebay_client is None or not settings.ebay_configured:
+        return
+    if taxonomy.get_cached_aspects(db, category_id):
+        return
+    try:
+        tree_id = taxonomy.resolve_tree_id(db, ebay_client, settings=settings)
+        taxonomy.sync_category_aspects(
+            db, ebay_client, [category_id], tree_id=tree_id, settings=settings
+        )
+        db.flush()
+    except (EbayError, ValidationAppError) as exc:
+        logger.warning("Aspect sync failed for category %s: %s", category_id, exc)
+        warnings.append(
+            f"eBay's item specifics for category {category_id} could not be fetched ({exc}); "
+            "required aspects were not checked."
+        )
+
+
+def _aspect_hints(constraints: Sequence[taxonomy.AspectConstraint]) -> tuple[AspectHint, ...]:
+    """Constraints → the prompt's bounded aspect hints (same shape as ``aspect_hints_for``)."""
+    return tuple(
+        AspectHint(
+            name=constraint.name,
+            is_required=constraint.is_required,
+            selection_only=constraint.selection_only,
+            allowed_values=constraint.allowed_values,
+        )
+        for constraint in constraints
+    )
+
+
+def fill_missing_aspects(
+    db: Session,
+    product: Product,
+    *,
+    result: VisionResult,
+    specifics: dict[str, str],
+    constraints: Sequence[taxonomy.AspectConstraint],
+    generation: AiGeneration,
+    provider: VisionProvider,
+    settings: Settings,
+    warnings: list[str],
+) -> dict[str, str]:
+    """One small text-only provider call for the category's still-missing required aspects.
+
+    Triggered only when at least one **required** aspect has no answer; the prompt asks for
+    every missing aspect (required first) and only those keys are merged back, with
+    selection-only values canonicalised to eBay's spelling. Budget exhaustion or a provider
+    failure degrades to the deterministic path (``specifics`` unchanged) with a warning — the
+    generation still succeeds. The call is recorded on ``generation.aux_provider_calls`` so
+    ``calls_today`` counts it.
+    """
+    if not constraints:
+        return specifics
+    extras = {
+        "Brand": product.brand or result.brand or "",
+        "MPN": product.product_code or "",
+    }
+    missing = taxonomy.missing_aspects(constraints, specifics, extra_aspects=extras)
+    if not any(aspect.is_required for aspect in missing):
+        return specifics
+
+    # Persist the SUCCESS status first: ``ensure_budget`` counts today's finished rows, so the
+    # main call itself must be visible before the secondary call asks for headroom.
+    db.flush()
+    try:
+        ensure_budget(db, settings)
+    except AiBudgetExceededError:
+        warnings.append("Aspect auto-fill was skipped: today's AI call budget is exhausted.")
+        return specifics
+
+    prompt = render_aspect_fill_prompt(
+        title=result.title,
+        description=result.description,
+        brand=result.brand or product.brand,
+        product_code=product.product_code,
+        item_specifics=specifics,
+        aspect_hints=_aspect_hints(missing),
+    )
+    request = VisionRequest(
+        system_prompt=prompt.system_prompt,
+        user_prompt=prompt.user_prompt,
+        images=(),
+        response_schema=prompt.response_schema,
+        prompt_version=prompt.prompt_version,
+        temperature=settings.gemini_temperature,
+    )
+    try:
+        response = provider.generate_aspects(request)
+    except VisionError as exc:
+        generation.aux_provider_calls = int(generation.aux_provider_calls or 0) + int(
+            getattr(exc, "attempts", 1)
+        )
+        db.flush()
+        warnings.append(
+            f"Aspect auto-fill failed ({exc}); required item specifics may still be missing."
+        )
+        return specifics
+
+    generation.aux_provider_calls = int(generation.aux_provider_calls or 0) + int(
+        response.attempts
+    )
+    db.flush()
+
+    by_name = {aspect.name.strip().lower(): aspect for aspect in missing}
+    merged = dict(specifics)
+    for raw_name, raw_value in response.result.item_specifics.items():
+        aspect = by_name.get(str(raw_name).strip().lower())
+        if aspect is None:
+            continue
+        value = str(raw_value).strip()
+        if not value:
+            continue
+        if aspect.selection_only:
+            canonical = taxonomy.canonical_value(aspect, value)
+            if canonical is None:
+                continue
+            value = canonical
+        merged[aspect.name] = value
+    return merged
+
+
 def generate_for_product(
     db: Session,
     product: Product,
@@ -389,6 +707,7 @@ def generate_for_product(
     settings: Settings | None = None,
     paths: DataPaths | None = None,
     trigger: AiTrigger = AiTrigger.MANUAL,
+    ebay_client: EbayClient | None = None,
 ) -> GenerateOutcome:
     """Draft (or re-draft) the listing for one product.
 
@@ -396,6 +715,12 @@ def generate_for_product(
     the record of what happened, and the caller decides the HTTP status from
     ``outcome.succeeded``. Expected *caller* problems (unknown product, no photos, budget)
     still raise, because nothing should be written in those cases.
+
+    A fresh generation also runs the Session B grounding pass: eBay Taxonomy suggestions →
+    leaf category (manual picks and pre-0010 rows are preserved), on-demand aspects + condition
+    reconciliation, and one text-only aspect-fill call for missing required aspects (degrading
+    cleanly to a warning when eBay or the provider fails). A cache hit spends no eBay or aux
+    provider call and never touches the category.
     """
     settings = settings or get_settings()
     paths = paths or get_data_paths()
@@ -419,6 +744,7 @@ def generate_for_product(
         notes=product.notes,
         product_code=product.product_code,
         aspect_hints=context.aspect_hints,
+        category_id=product.category_id,
     )
 
     if not force:
@@ -436,7 +762,11 @@ def generate_for_product(
             apply_result(db, product, cached_result)
             logger.info("Reused generation %s for product %s", cached.id, product.id)
             return GenerateOutcome(
-                generation=cached, product=product, cached=True, provider_calls=0
+                generation=cached,
+                product=product,
+                cached=True,
+                provider_calls=0,
+                warnings=(),
             )
 
     ensure_budget(db, settings)
@@ -481,7 +811,6 @@ def generate_for_product(
         response.result, rules, product.product_code, notes=product.notes
     )
     generation.status = AiGenerationStatus.SUCCESS
-    generation.result = result.model_dump()
     generation.raw_response = (response.raw_response or "")[:RAW_RESPONSE_LIMIT]
     generation.latency_ms = response.latency_ms
     generation.input_tokens = response.input_tokens
@@ -490,19 +819,74 @@ def generate_for_product(
     generation.provider = response.provider
     generation.error_code = None
     generation.error_message = None
-    apply_result(db, product, result)
+
+    warnings: list[str] = []
+    client = ebay_client
+    if client is None and settings.ebay_configured:
+        client = get_ebay_client(settings)
+
+    grounding = ground_category(
+        db, product, title=result.title, ebay_client=client, settings=settings, force=force
+    )
+    warnings.extend(grounding.warnings)
+
+    category_id = (product.category_id or "").strip()
+    if category_id:
+        _ensure_aspects_cached(
+            db, category_id, ebay_client=client, settings=settings, warnings=warnings
+        )
+    constraints = taxonomy.constraints_for(db, category_id)
+    specifics = dict(result.item_specifics)
+    if grounding.assigned:
+        # Decision 5: a category change narrows the draft's aspects to the new leaf's known
+        # list (plus Brand/MPN), so unrelated aspects from a blind first draft are dropped.
+        specifics = taxonomy.filter_specifics_to_category(constraints, specifics)
+    if constraints:
+        specifics = taxonomy.canonicalise_specifics(constraints, specifics)
+
+    condition_code: str | None = None
+    if not (product.condition_code or "").strip() and result.suggested_condition_code:
+        options = _condition_options_for(
+            category_id, ebay_client=client, settings=settings, warnings=warnings
+        )
+        reconciled, changed = reconcile_condition(
+            result.suggested_condition_code, options, category_id=category_id
+        )
+        if changed and reconciled:
+            warnings.append(
+                f"Condition {result.suggested_condition_code} mapped to {reconciled} — "
+                f"category {category_id} accepts {metadata.describe_conditions(options)}."
+            )
+        condition_code = reconciled
+
+    specifics = fill_missing_aspects(
+        db,
+        product,
+        result=result,
+        specifics=specifics,
+        constraints=constraints,
+        generation=generation,
+        provider=provider,
+        settings=settings,
+        warnings=warnings,
+    )
+    result = result.model_copy(update={"item_specifics": specifics})
+    generation.result = result.model_dump()
+    apply_result(db, product, result, condition_code=condition_code)
 
     logger.info(
-        "Generated listing for product %s (generation %s, %s ms)",
+        "Generated listing for product %s (generation %s, %s ms, %s warning(s))",
         product.id,
         generation.id,
         response.latency_ms,
+        len(warnings),
     )
     return GenerateOutcome(
         generation=generation,
         product=product,
         cached=False,
-        provider_calls=response.attempts,
+        provider_calls=response.attempts + int(generation.aux_provider_calls or 0),
+        warnings=tuple(warnings),
     )
 
 
@@ -542,8 +926,13 @@ def apply_generation(
 __all__ = [
     "AiBudgetExceededError",
     "BUDGET_STATUSES",
+    "CONDITION_ALIASES",
     "GenerateOutcome",
+    "GroundingOutcome",
     "MAX_JOB_PRODUCTS",
+    "MSG_CATEGORY_NOT_ASSIGNED_UNCONFIGURED",
+    "MSG_NO_CATEGORY_SUGGESTIONS",
+    "MSG_ONLY_PARENT_CATEGORIES",
     "PromptPreview",
     "RAW_RESPONSE_LIMIT",
     "USABLE_PHOTO_STATUSES",
@@ -553,13 +942,17 @@ __all__ = [
     "build_context",
     "build_images",
     "calls_today",
+    "category_is_auto_assignable",
     "compute_input_hash",
     "ensure_budget",
+    "fill_missing_aspects",
     "find_cached_generation",
     "generate_for_product",
     "get_product",
+    "ground_category",
     "image_input",
     "list_generations",
     "preview_prompt",
+    "reconcile_condition",
     "usable_photos",
 ]
