@@ -20,6 +20,8 @@ from app.db.enums import ProductStatus
 from app.schemas.photo import PhotoRead
 from app.schemas.product import (
     AiGenerationSummary,
+    BatchActionResponse,
+    BatchApproveRequest,
     BinAssignRequest,
     BinAssignResponse,
     PhotoCropRequest,
@@ -27,6 +29,7 @@ from app.schemas.product import (
     PhotoMutationResponse,
     PhotoOrderUpdate,
     PhotoRotateRequest,
+    PostagePresetAssignRequest,
     ProductActionResponse,
     ProductDetail,
     ProductListItem,
@@ -38,7 +41,7 @@ from app.schemas.product import (
     ReviewQueueResponse,
     StatusHistoryRead,
 )
-from app.services import approval_service, bin_service, listing_service
+from app.services import approval_service, batch_service, bin_service, listing_service
 
 router = APIRouter(tags=["products"])
 
@@ -123,6 +126,18 @@ def _action(outcome: approval_service.ApprovalOutcome) -> ProductActionResponse:
     )
 
 
+def _batch(outcome: batch_service.BatchOutcome) -> BatchActionResponse:
+    """Flatten a batch ledger into the API model (counts computed once, in the service)."""
+    return BatchActionResponse(
+        action=outcome.action,
+        total=outcome.total,
+        succeeded=outcome.succeeded,
+        skipped=outcome.skipped,
+        failed=outcome.failed,
+        results=list(outcome.results),
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Reads
 # --------------------------------------------------------------------------- #
@@ -201,6 +216,45 @@ def assign_storage_bins(payload: BinAssignRequest, db: DbSession) -> BinAssignRe
         updated_ids=list(outcome.updated_ids),
         unchanged_ids=list(outcome.unchanged_ids),
     )
+
+
+# Batch routes follow the same ordering rule: literal paths above ``/products/{product_id}``.
+@router.post(
+    "/products/postage-preset/assign",
+    response_model=BatchActionResponse,
+    summary="Batch postage preset: assign one parcel class to many products (0 eBay calls)",
+    responses={
+        422: {"description": "Empty id list, more than 500 ids, or an unknown postage preset"},
+    },
+)
+def assign_postage_preset(
+    payload: PostagePresetAssignRequest, db: DbSession
+) -> BatchActionResponse:
+    """Set (or clear with ``null``) the postage preset on a selection, one SKU at a time.
+
+    Local data only: no eBay call and no status change. Locked statuses (publishing,
+    published, sold, ended, archived) and items with a pinned ``fulfillment_policy_id`` are
+    reported as skipped rows; one refused item never fails the batch.
+    """
+    outcome = batch_service.assign_postage_preset(db, payload.product_ids, payload.postage_preset)
+    db.commit()
+    return _batch(outcome)
+
+
+@router.post(
+    "/products/approve-batch",
+    response_model=BatchActionResponse,
+    summary="Batch approve: validate and approve many DRAFT products",
+)
+def approve_products(payload: BatchApproveRequest, db: DbSession) -> BatchActionResponse:
+    """Validate and approve a selection of drafts, reporting per-SKU outcomes.
+
+    A draft that fails validation comes back as a ``FAILED`` row with the same ``fields`` map
+    the single-item approve endpoint uses; the remaining drafts still approve.
+    """
+    outcome = batch_service.approve_products(db, payload.product_ids)
+    db.commit()
+    return _batch(outcome)
 
 
 @router.get(

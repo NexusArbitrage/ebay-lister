@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from app.core.exceptions import ConflictError
 from app.db.base import session_scope
 from app.db.enums import (
     AspectCardinality,
@@ -39,6 +40,7 @@ from ebay_factory import (
     make_settings,
     make_storage,
 )
+from product_factory import make_product
 from publish_factory import ApprovedProduct, make_approved_products
 
 
@@ -672,6 +674,84 @@ def test_plan_run_refuses_when_nothing_is_approved(client) -> None:
             publisher.plan_run(db, all_approved=True)
 
     assert excinfo.value.code == "NO_APPROVED_PRODUCTS"
+
+
+# --------------------------------------------------------------------------- #
+# Concurrent runs: one active run at a time per product
+# --------------------------------------------------------------------------- #
+def test_plan_run_skips_products_already_queued_in_an_active_run(client, inbox, runtime) -> None:
+    settings, _fake, _client, _storage = runtime
+    approved = _products(3, client, inbox)
+    ids = [product.product_id for product in approved]
+
+    with session_scope() as db:
+        first = publisher.plan_run(db, product_ids=ids[:2], settings=settings)
+        db.flush()
+        assert first.status is PublishRunStatus.PENDING
+
+        # One overlapping product is skipped with a reason; the rest still plans.
+        second = publisher.plan_run(
+            db,
+            product_ids=[ids[1], ids[2]],
+            trigger="REVIEW_BATCH",
+            settings=settings,
+        )
+        db.flush()
+        assert second.request_filter is not None
+        assert second.request_filter["product_ids"] == [ids[2]]
+        assert second.request_filter["trigger"] == "REVIEW_BATCH"
+        skipped = [
+            item
+            for item in publisher.list_items(db, second.id)
+            if item.status is PublishItemStatus.SKIPPED
+        ]
+        assert [item.product_id for item in skipped] == [ids[1]]
+        assert skipped[0].ebay_errors == [
+            {
+                "code": "SKIPPED",
+                "message": f"Already queued in active publish run #{first.id}.",
+            }
+        ]
+
+        # When nothing eligible remains, the request itself is a 409.
+        with pytest.raises(ConflictError) as excinfo:
+            publisher.plan_run(db, product_ids=[ids[1]], settings=settings)
+        assert excinfo.value.code == "PUBLISH_RUN_IN_PROGRESS"
+        assert excinfo.value.details == {"product_ids": [ids[1]], "run_ids": [first.id]}
+
+
+def test_plan_run_ignores_items_an_active_run_already_skipped(client, inbox, runtime) -> None:
+    settings, _fake, _client, _storage = runtime
+    approved = _products(1, client, inbox)[0]
+    draft = make_product(client, inbox, title="Draft queued while ineligible")
+
+    with session_scope() as db:
+        first = publisher.plan_run(
+            db,
+            product_ids=[approved.product_id, draft.product_id],
+            settings=settings,
+        )
+        db.flush()
+        assert first.requested_product_count == 1
+        skipped = [
+            item
+            for item in publisher.list_items(db, first.id)
+            if item.status is PublishItemStatus.SKIPPED
+        ]
+        assert [item.product_id for item in skipped] == [draft.product_id]
+
+    # Approve the draft, then queue it while the first run is still active: its old SKIPPED
+    # row must not block the new run.
+    assert client.post(f"/api/v1/products/{draft.product_id}/approve").status_code == 200
+
+    with session_scope() as db:
+        second = publisher.plan_run(db, product_ids=[draft.product_id], settings=settings)
+        db.flush()
+        assert second.requested_product_count == 1
+        items = publisher.list_items(db, second.id)
+        assert [(item.product_id, item.status) for item in items] == [
+            (draft.product_id, PublishItemStatus.PENDING)
+        ]
 
 
 # --------------------------------------------------------------------------- #

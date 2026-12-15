@@ -217,6 +217,23 @@ def test_run_not_found_is_a_404(client, ebay) -> None:
 # --------------------------------------------------------------------------- #
 # Single-product publish
 # --------------------------------------------------------------------------- #
+def test_a_review_batch_run_records_its_trigger(client, inbox, ebay) -> None:
+    approved = _approved(client, inbox, 1)
+
+    response = client.post(
+        f"{PUBLISH}/run",
+        json={
+            "product_ids": [approved[0].product_id],
+            "dry_run": True,
+            "wait": True,
+            "trigger": "REVIEW_BATCH",
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    assert response.json()["request_filter"]["trigger"] == "REVIEW_BATCH"
+
+
 def test_single_product_publish_uses_the_same_ledger(client, inbox, ebay) -> None:
     approved = _approved(client, inbox, 1)
 

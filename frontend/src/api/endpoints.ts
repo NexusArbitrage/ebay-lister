@@ -9,6 +9,7 @@ import { API_BASE_URL, request } from "./client";
 import type {
   AiGeneration,
   AiJob,
+  BatchActionResponse,
   BinAssignPayload,
   BinAssignResponse,
   DispatchPickList,
@@ -28,6 +29,7 @@ import type {
   PhotoDeleteResponse,
   PhotoMutationResponse,
   PhotoRotateDegrees,
+  PostagePresetAssignPayload,
   ProductActionResponse,
   ProductDetail,
   ProductPage,
@@ -266,6 +268,22 @@ export const productApi = {
   assignBins: (payload: BinAssignPayload): Promise<BinAssignResponse> =>
     request<BinAssignResponse>("/products/bins/assign", { method: "POST", body: payload }),
 
+  /** Batch postage class: set (or clear with `null`) the preset on many products. */
+  assignPostagePreset: (
+    payload: PostagePresetAssignPayload,
+  ): Promise<BatchActionResponse> =>
+    request<BatchActionResponse>("/products/postage-preset/assign", {
+      method: "POST",
+      body: payload,
+    }),
+
+  /** Batch approve drafts; each SKU comes back succeeded, skipped or failed with a reason. */
+  approveBatch: (productIds: number[]): Promise<BatchActionResponse> =>
+    request<BatchActionResponse>("/products/approve-batch", {
+      method: "POST",
+      body: { product_ids: productIds },
+    }),
+
   /** Full draft: every column, ordered photos, excluded photos, latest AI attempt. */
   get: (productId: number): Promise<ProductDetail> =>
     request<ProductDetail>(`/products/${productId}`),
@@ -489,6 +507,7 @@ export const publishApi = {
         all_approved: payload.all_approved ?? false,
         dry_run: payload.dry_run ?? false,
         wait: payload.wait ?? false,
+        trigger: payload.trigger ?? "UI",
       },
       timeoutMs: PUBLISH_TIMEOUT_MS,
     }),

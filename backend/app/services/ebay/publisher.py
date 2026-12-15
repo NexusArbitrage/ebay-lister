@@ -19,6 +19,7 @@ and the single-product endpoint use.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -62,9 +63,16 @@ PUBLISHABLE_STATUSES: tuple[ProductStatus, ...] = (
     ProductStatus.PUBLISH_FAILED,
 )
 
+#: Runs that may still touch their items: a product queued in one must not be queued twice.
+ACTIVE_RUN_STATUSES: tuple[PublishRunStatus, ...] = (
+    PublishRunStatus.PENDING,
+    PublishRunStatus.RUNNING,
+)
+
 #: Reasons recorded on SKIPPED items.
 SKIP_ALREADY_PUBLISHED = "Already published."
 SKIP_STATUS_TEMPLATE = "{status} products cannot be published."
+SKIP_RUN_IN_PROGRESS_TEMPLATE = "Already queued in active publish run #{run_id}."
 
 #: Statuses a run can never leave: executing one again would overwrite its ledger.
 TERMINAL_RUN_STATUSES: tuple[PublishRunStatus, ...] = (
@@ -158,6 +166,62 @@ def select_products(
     return PublishSelection(products=eligible, skipped=skipped)
 
 
+def active_run_overlaps(db: Session, product_ids: Sequence[int]) -> dict[int, int]:
+    """Map each product id already queued in an active run to the run that owns it.
+
+    Active means ``PENDING`` or ``RUNNING``. Items an in-flight run has already marked
+    ``SKIPPED`` are ignored: that run will not touch them, so a product fixed and queued right
+    after must not be blocked by the earlier run's leftover row.
+    """
+    wanted = list(dict.fromkeys(int(product_id) for product_id in product_ids))
+    if not wanted:
+        return {}
+    rows = db.execute(
+        select(PublishItem.product_id, PublishItem.run_id)
+        .join(PublishRun, PublishRun.id == PublishItem.run_id)
+        .where(
+            PublishRun.status.in_(ACTIVE_RUN_STATUSES),
+            PublishItem.status != PublishItemStatus.SKIPPED,
+            PublishItem.product_id.in_(wanted),
+        )
+        .order_by(PublishItem.run_id)
+    ).all()
+    overlaps: dict[int, int] = {}
+    for product_id, run_id in rows:
+        overlaps.setdefault(int(product_id), int(run_id))
+    return overlaps
+
+
+def _without_active_run_overlaps(db: Session, selection: PublishSelection) -> PublishSelection:
+    """Drop products an active run is already handling, recording them as skipped.
+
+    ``409 PUBLISH_RUN_IN_PROGRESS`` is raised only when the overlap removes *every* eligible
+    product: a partial overlap still makes progress on the rest and names the queued ones in
+    ``skipped``.
+    """
+    overlaps = active_run_overlaps(db, [product.id for product in selection.products])
+    if not overlaps:
+        return selection
+    products: list[Product] = []
+    skipped = list(selection.skipped)
+    for product in selection.products:
+        run_id = overlaps.get(product.id)
+        if run_id is None:
+            products.append(product)
+        else:
+            skipped.append((product, SKIP_RUN_IN_PROGRESS_TEMPLATE.format(run_id=run_id)))
+    if not products:
+        raise ConflictError(
+            "These products are already queued in an active publish run.",
+            code="PUBLISH_RUN_IN_PROGRESS",
+            details={
+                "product_ids": [product.id for product in selection.products],
+                "run_ids": sorted(set(overlaps.values())),
+            },
+        )
+    return PublishSelection(products=products, skipped=skipped)
+
+
 def listing_photos(db: Session, product: Product, settings: Settings | None = None) -> list[Photo]:
     """The photos that will be sent to eBay, in order and capped at the image limit."""
     resolved = settings or get_settings()
@@ -232,6 +296,7 @@ def plan_run(
     """
     resolved = settings or get_settings()
     selection = select_products(db, product_ids=product_ids, all_approved=all_approved)
+    selection = _without_active_run_overlaps(db, selection)
     if not selection.products and not selection.skipped:
         raise ValidationAppError(
             "There are no approved products to publish yet.",

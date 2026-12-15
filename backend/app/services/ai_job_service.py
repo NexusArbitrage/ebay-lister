@@ -25,7 +25,7 @@ from app.core.exceptions import AppError, NotFoundError, ValidationAppError
 from app.core.logging import get_logger
 from app.core.paths import DataPaths
 from app.db.base import session_scope, utcnow
-from app.db.enums import AiTrigger
+from app.db.enums import AiTrigger, ProductStatus
 from app.services import ai_service
 from app.services.vision import VisionProvider
 
@@ -33,6 +33,10 @@ logger = get_logger("ai.jobs")
 
 #: Finished jobs kept for polling; the registry is a UI convenience, not history.
 MAX_RETAINED_JOBS = 50
+
+#: A job may only regenerate DRAFT products: approved or published copy belongs to the owner
+#: (and live listings to eBay), and ``apply_result`` would otherwise overwrite it.
+ERROR_INVALID_STATUS = "INVALID_STATUS"
 
 
 class AiJobStatus(enum.StrEnum):
@@ -239,6 +243,20 @@ def _run_item(
     try:
         with session_scope() as db:
             product = ai_service.get_product(db, item.product_id)
+            if product.status is not ProductStatus.DRAFT:
+                item.status = AiJobItemStatus.ERROR
+                item.error_code = ERROR_INVALID_STATUS
+                item.error_message = (
+                    f"Only DRAFT products can be generated (status is {product.status.value})."
+                )
+                logger.info(
+                    "AI job %s: product %s rejected (%s is %s)",
+                    job.id,
+                    item.product_id,
+                    ERROR_INVALID_STATUS,
+                    product.status.value,
+                )
+                return True
             outcome = ai_service.generate_for_product(
                 db,
                 product,
@@ -281,6 +299,7 @@ def _run_item(
 
 
 __all__ = [
+    "ERROR_INVALID_STATUS",
     "MAX_RETAINED_JOBS",
     "AiJob",
     "AiJobItem",

@@ -15,19 +15,22 @@
  *   the approve action in one place, and it must not fire while a text field has focus.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ApiError } from "../api/client";
-import { productApi } from "../api/endpoints";
+import { productApi, publishApi } from "../api/endpoints";
 import type {
   AiGeneration,
   AiJob,
+  BatchActionResponse,
+  BatchItemResult,
   PhotoCropBox,
   PhotoRotateDegrees,
   ProductDetail,
   ProductListItem,
   ProductPhotosResponse,
   ProductStatus,
+  PublishRunDetail,
   ReviewQueueCounts,
   StatusHistoryEntry,
 } from "../api/types";
@@ -36,7 +39,15 @@ import { PageHeader } from "../components/PageHeader";
 import { useStorageBins } from "../hooks/useStorageBins";
 import { ListingEditor } from "../components/review/ListingEditor";
 import { PhotoCarousel } from "../components/review/PhotoCarousel";
-import { QueueSidebar, type StatusFilter } from "../components/review/QueueSidebar";
+import {
+  BatchActionBar,
+  CLEAR_PRESET_CHOICE,
+  type BatchAiProgress,
+  type BatchBusy,
+} from "../components/review/BatchActionBar";
+import { BatchResultPanel } from "../components/review/BatchResultPanel";
+import { QueueSidebar, type QuickFilter } from "../components/review/QueueSidebar";
+import { usePostagePresets } from "../components/review/usePostagePresets";
 import {
   formFromProduct,
   isDirty,
@@ -47,20 +58,39 @@ import {
 const PAGE_SIZE = 25;
 const SEARCH_DEBOUNCE_MS = 250;
 const JOB_POLL_MS = 1_500;
+/** `POST /ai/jobs` caps a job at 20 products (`ai_service.MAX_JOB_PRODUCTS`). */
+const AI_JOB_LIMIT = 20;
+const PUBLISH_POLL_MS = 1_500;
+const PUBLISH_POLL_MAX_ATTEMPTS = 200;
+const TERMINAL_RUN_STATUSES = new Set<PublishRunDetail["status"]>([
+  "COMPLETED",
+  "COMPLETED_WITH_ERRORS",
+  "FAILED",
+  "CANCELLED",
+]);
 
 interface Filters {
-  status: StatusFilter;
+  quick: QuickFilter;
   q: string;
   storageBin: string;
   unassignedOnly: boolean;
 }
 
 const INITIAL_FILTERS: Filters = {
-  status: "DRAFT",
+  quick: "DRAFTS",
   q: "",
   storageBin: "",
   unassignedOnly: false,
 };
+
+/** The four quick-filter chips mapped onto the product-list query parameters. */
+const QUICK_FILTER_QUERY: Record<QuickFilter, { status: ProductStatus | "ALL"; hasAi?: boolean }> =
+  {
+    NO_AI_DRAFT: { status: "DRAFT", hasAi: false },
+    DRAFTS: { status: "DRAFT" },
+    READY: { status: "APPROVED" },
+    EVERYTHING: { status: "ALL" },
+  };
 
 /** Mirrors the backend's `LOCKED_PHOTO_STATUSES`: the photo set is frozen once published. */
 const LOCKED_PHOTO_STATUSES = new Set<ProductStatus>([
@@ -97,6 +127,37 @@ function describeError(error: unknown): string {
   return error instanceof Error ? error.message : "Something went wrong.";
 }
 
+/** Turn a finished publish run's ledger into the shared batch result shape. */
+function publishRunResult(run: PublishRunDetail): BatchActionResponse {
+  const results: BatchItemResult[] = run.items.map((item) => {
+    const first = item.ebay_errors?.[0];
+    const code = first?.code === undefined ? null : String(first.code);
+    const message = first?.message ?? first?.longMessage ?? null;
+    const outcome =
+      item.status === "SUCCESS"
+        ? "SUCCEEDED"
+        : item.status === "FAILED"
+          ? "FAILED"
+          : "SKIPPED";
+    return {
+      product_id: item.product_id,
+      sku_code: item.sku_code,
+      outcome,
+      code: outcome === "SUCCEEDED" ? null : (code ?? item.status),
+      message: outcome === "SUCCEEDED" ? null : message,
+      fields: null,
+    };
+  });
+  return {
+    action: run.mode === "DRY_RUN" ? "PUBLISH_DRY_RUN" : "PUBLISH_LIVE",
+    total: results.length,
+    succeeded: results.filter((row) => row.outcome === "SUCCEEDED").length,
+    skipped: results.filter((row) => row.outcome === "SKIPPED").length,
+    failed: results.filter((row) => row.outcome === "FAILED").length,
+    results,
+  };
+}
+
 
 export function ReviewQueuePage() {
   const [filters, setFilters] = useState<Filters>(INITIAL_FILTERS);
@@ -117,26 +178,42 @@ export function ReviewQueuePage() {
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
-  const [bulkJob, setBulkJob] = useState<AiJob | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   //: Bumped after a mutation so the detail effect re-reads whatever is selected now.
   const [detailVersion, setDetailVersion] = useState(0);
 
+  // --- Multi-select batch state -------------------------------------------
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [batchBusy, setBatchBusy] = useState<BatchBusy>(null);
+  const [batchForce, setBatchForce] = useState(false);
+  const [presetChoice, setPresetChoice] = useState("");
+  const [batchResult, setBatchResult] = useState<{
+    title: string;
+    result: BatchActionResponse;
+  } | null>(null);
+  const [aiProgress, setAiProgress] = useState<BatchAiProgress | null>(null);
+  const [aiStopping, setAiStopping] = useState(false);
+  /** Set by "Stop after current batch": the next ≤20-item AI slice is not started. */
+  const aiStopRef = useRef(false);
+
   //: Known shelves for both bin inputs (one local read, 0 eBay calls), shared by the
   //: sidebar filter and the editor so a newly typed label becomes a suggestion everywhere.
   const { bins: storageBins, refresh: refreshBins } = useStorageBins();
+  const { options: postagePresetOptions } = usePostagePresets();
 
   const reloadDetail = useCallback(() => setDetailVersion((version) => version + 1), []);
 
   const loadList = useCallback(async (nextPage: number, nextFilters: Filters) => {
     setListLoading(true);
     try {
+      const scope = QUICK_FILTER_QUERY[nextFilters.quick];
       const [page, queue] = await Promise.all([
         productApi.list({
           page: nextPage,
           pageSize: PAGE_SIZE,
-          status: nextFilters.status,
+          status: scope.status,
+          hasAi: scope.hasAi,
           q: nextFilters.q,
           storageBin: nextFilters.unassignedOnly ? undefined : nextFilters.storageBin,
           hasBin: nextFilters.unassignedOnly ? false : undefined,
@@ -175,6 +252,29 @@ export function ReviewQueuePage() {
   useEffect(() => {
     void loadList(pageNumber, filters);
   }, [filters, loadList, pageNumber]);
+
+  // A different view is a different selection: clear ticks on any filter/page change.
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [filters, pageNumber]);
+
+  // Drop ticked ids that left the page (approved items leave the Drafts view, etc.).
+  useEffect(() => {
+    setSelectedIds((current) => {
+      if (current.size === 0) return current;
+      const visible = new Set(items.map((item) => item.id));
+      const next = new Set([...current].filter((id) => visible.has(id)));
+      return next.size === current.size ? current : next;
+    });
+  }, [items]);
+
+  // Leaving the page must not keep polling AI jobs in the background.
+  useEffect(
+    () => () => {
+      aiStopRef.current = true;
+    },
+    [],
+  );
 
   // Debounce the search box into the filter the API sees.
   useEffect(() => {
@@ -509,53 +609,241 @@ export function ReviewQueuePage() {
     [applyPhotoSet, detail, refreshDetail, refreshList],
   );
 
-  const bulkGenerate = useCallback(async () => {
-    const missing = items
-      .filter((item) => item.status === "DRAFT" && item.ai_generated_at === null)
-      .map((item) => item.id);
-    if (missing.length === 0) {
-      setNotice("Every draft in view already has AI copy.");
-      return;
+  // --- Multi-select batch actions -----------------------------------------
+  const selectedOrderedIds = useMemo(
+    () => items.filter((item) => selectedIds.has(item.id)).map((item) => item.id),
+    [items, selectedIds],
+  );
+
+  const toggleSelect = useCallback((productId: number, checked: boolean) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (checked) next.add(productId);
+      else next.delete(productId);
+      return next;
+    });
+  }, []);
+
+  const toggleSelectPage = useCallback(
+    (checked: boolean) => {
+      setSelectedIds(checked ? new Set(items.map((item) => item.id)) : new Set());
+    },
+    [items],
+  );
+
+  const clearSelection = useCallback(() => setSelectedIds(new Set()), []);
+
+  const pollJob = async (
+    jobId: string,
+    onProgress: (completed: number) => void,
+  ): Promise<AiJob> => {
+    for (;;) {
+      const next = await productApi.job(jobId);
+      onProgress(next.completed);
+      if (next.status === "DONE" || next.status === "FAILED") return next;
+      await new Promise((resolve) => window.setTimeout(resolve, JOB_POLL_MS));
     }
+  };
+
+  const stopAfterCurrentBatch = useCallback(() => {
+    aiStopRef.current = true;
+    setAiStopping(true);
+  }, []);
+
+  /**
+   * Batch AI: slice the selection into sequential ≤20-item jobs (the backend's per-job cap)
+   * and poll each one to completion before starting the next. "Stop after current batch"
+   * flips `aiStopRef`; the remaining slices are reported as skipped, never silently dropped.
+   */
+  const runBatchGenerate = useCallback(async () => {
+    if (selectedOrderedIds.length === 0) return;
+    setBatchBusy("generate");
+    setError(null);
+    setNotice(null);
+    setBatchResult(null);
+    aiStopRef.current = false;
+    setAiStopping(false);
+    const skuById = new Map(items.map((item) => [item.id, item.sku_code]));
+    const slices: number[][] = [];
+    for (let index = 0; index < selectedOrderedIds.length; index += AI_JOB_LIMIT) {
+      slices.push(selectedOrderedIds.slice(index, index + AI_JOB_LIMIT));
+    }
+    const results: BatchItemResult[] = [];
+    let doneBefore = 0;
+    try {
+      for (let index = 0; index < slices.length; index += 1) {
+        const slice = slices[index];
+        if (aiStopRef.current) {
+          for (const productId of slice) {
+            results.push({
+              product_id: productId,
+              sku_code: skuById.get(productId) ?? null,
+              outcome: "SKIPPED",
+              code: "CANCELLED",
+              message: "Stopped before this batch started.",
+              fields: null,
+            });
+          }
+          continue;
+        }
+        const batch = index + 1;
+        setAiProgress({
+          batch,
+          batches: slices.length,
+          done: doneBefore,
+          total: selectedOrderedIds.length,
+        });
+        const job = await productApi.createJob(slice, batchForce);
+        const finished = await pollJob(job.id, (completed) => {
+          setAiProgress({
+            batch,
+            batches: slices.length,
+            done: Math.min(selectedOrderedIds.length, doneBefore + completed),
+            total: selectedOrderedIds.length,
+          });
+        });
+        for (const item of finished.items) {
+          const notAttempted = item.status === "PENDING" || item.status === "RUNNING";
+          results.push({
+            product_id: item.product_id,
+            sku_code: skuById.get(item.product_id) ?? null,
+            outcome: item.status === "ERROR" ? "FAILED" : notAttempted ? "SKIPPED" : "SUCCEEDED",
+            code: notAttempted
+              ? "NOT_ATTEMPTED"
+              : item.status === "ERROR"
+                ? item.error_code
+                : null,
+            message: notAttempted
+              ? "Not attempted (the job stopped early)."
+              : item.error_message,
+            fields: null,
+          });
+        }
+        doneBefore += slice.length;
+        if (finished.error_code === "AI_BUDGET_EXCEEDED") {
+          // The daily model budget is spent: stop queueing further slices.
+          aiStopRef.current = true;
+        }
+      }
+      const succeeded = results.filter((row) => row.outcome === "SUCCEEDED").length;
+      const skipped = results.filter((row) => row.outcome === "SKIPPED").length;
+      const failed = results.filter((row) => row.outcome === "FAILED").length;
+      setBatchResult({
+        title: "Batch AI generation",
+        result: {
+          action: "GENERATE_AI",
+          total: results.length,
+          succeeded,
+          skipped,
+          failed,
+          results,
+        },
+      });
+      setNotice(
+        `Batch AI finished: ${succeeded} generated, ${skipped} skipped, ${failed} failed.`,
+      );
+      await refreshList();
+      reloadDetail();
+    } catch (caught) {
+      setError(describeError(caught));
+    } finally {
+      setBatchBusy(null);
+      setAiProgress(null);
+      setAiStopping(false);
+    }
+  }, [batchForce, items, reloadDetail, refreshList, selectedOrderedIds]);
+
+  const assignPostage = useCallback(async () => {
+    if (selectedOrderedIds.length === 0 || presetChoice === "") return;
+    const preset = presetChoice === CLEAR_PRESET_CHOICE ? null : presetChoice;
+    setBatchBusy("postage");
     setError(null);
     setNotice(null);
     try {
-      const job = await productApi.createJob(missing);
-      setBulkJob(job);
-      setNotice(`Bulk AI job started for ${job.product_count} product(s).`);
+      const result = await productApi.assignPostagePreset({
+        product_ids: selectedOrderedIds,
+        postage_preset: preset,
+      });
+      setBatchResult({
+        title: `Batch postage → ${preset === null ? "account default" : preset}`,
+        result,
+      });
+      setNotice(
+        `Postage updated: ${result.succeeded} succeeded, ${result.skipped} skipped, ` +
+          `${result.failed} failed.`,
+      );
+      await refreshList();
+      reloadDetail();
     } catch (caught) {
       setError(describeError(caught));
+    } finally {
+      setBatchBusy(null);
     }
-  }, [items]);
+  }, [presetChoice, refreshList, reloadDetail, selectedOrderedIds]);
 
-  // Poll the bulk job until it reaches a terminal state, then refresh what changed.
-  useEffect(() => {
-    if (!bulkJob || bulkJob.status === "DONE" || bulkJob.status === "FAILED") return;
-    let active = true;
-    const timer = window.setTimeout(() => {
-      void (async () => {
-        try {
-          const next = await productApi.job(bulkJob.id);
-          if (!active) return;
-          setBulkJob(next);
-          if (next.status === "DONE" || next.status === "FAILED") {
-            setNotice(
-              `Bulk AI finished: ${next.succeeded} drafted, ${next.failed} failed, ` +
-                `${next.provider_calls} model call(s).`,
-            );
-            await refreshList();
-            reloadDetail();
-          }
-        } catch {
-          // The header status pill already reports an unreachable backend; stay quiet.
-        }
-      })();
-    }, JOB_POLL_MS);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [bulkJob, refreshList, reloadDetail, selectedId]);
+  const approveBatch = useCallback(async () => {
+    if (selectedOrderedIds.length === 0) return;
+    setBatchBusy("approve");
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await productApi.approveBatch(selectedOrderedIds);
+      setBatchResult({ title: "Batch approve", result });
+      setNotice(
+        `Approved ${result.succeeded} of ${result.total} — ` +
+          `${result.skipped} skipped, ${result.failed} failed.`,
+      );
+      await refreshList();
+      reloadDetail();
+    } catch (caught) {
+      setError(describeError(caught));
+    } finally {
+      setBatchBusy(null);
+    }
+  }, [refreshList, reloadDetail, selectedOrderedIds]);
+
+  const pollRun = async (runId: number): Promise<PublishRunDetail> => {
+    for (let attempt = 0; attempt < PUBLISH_POLL_MAX_ATTEMPTS; attempt += 1) {
+      const detail = await publishApi.run(runId);
+      if (TERMINAL_RUN_STATUSES.has(detail.status)) return detail;
+      await new Promise((resolve) => window.setTimeout(resolve, PUBLISH_POLL_MS));
+    }
+    return publishApi.run(runId);
+  };
+
+  const publishBatch = useCallback(
+    async (dryRun: boolean) => {
+      if (selectedOrderedIds.length === 0) return;
+      setBatchBusy(dryRun ? "dry-run" : "live");
+      setError(null);
+      setNotice(null);
+      try {
+        const started = await publishApi.start({
+          product_ids: selectedOrderedIds,
+          dry_run: dryRun,
+          trigger: "REVIEW_BATCH",
+        });
+        const finished = await pollRun(started.id);
+        const result = publishRunResult(finished);
+        setBatchResult({
+          title: `${dryRun ? "Dry run" : "Publish run"} #${finished.id} — ${finished.status}`,
+          result,
+        });
+        setNotice(
+          `Run #${finished.id}: ${finished.actual_ebay_calls}/${finished.estimated_ebay_calls} ` +
+            `eBay calls, ${result.succeeded} succeeded, ${result.skipped} skipped, ` +
+            `${result.failed} failed.`,
+        );
+        await refreshList();
+        reloadDetail();
+      } catch (caught) {
+        setError(describeError(caught));
+      } finally {
+        setBatchBusy(null);
+      }
+    },
+    [refreshList, reloadDetail, selectedOrderedIds],
+  );
 
   // j / k / a — ignored while typing, so the shortcuts never eat a keystroke.
   useEffect(() => {
@@ -618,18 +906,18 @@ export function ReviewQueuePage() {
           page={pageNumber}
           pageSize={PAGE_SIZE}
           counts={counts}
-          statusFilter={filters.status}
+          quickFilter={filters.quick}
           search={searchInput}
           storageBin={filters.storageBin}
           unassignedOnly={filters.unassignedOnly}
           binOptions={storageBins}
           selectedId={selectedId}
+          selectedIds={selectedIds}
           loading={listLoading}
-          busy={busy || generating}
-          bulkJob={bulkJob}
-          onStatusFilterChange={(status) => {
+          busy={busy || generating || batchBusy !== null}
+          onQuickFilterChange={(quick) => {
             setPageNumber(1);
-            setFilters((current) => ({ ...current, status }));
+            setFilters((current) => ({ ...current, quick }));
           }}
           onSearchChange={setSearchInput}
           onStorageBinChange={(storageBin) => {
@@ -646,13 +934,20 @@ export function ReviewQueuePage() {
             }));
           }}
           onSelect={setSelectedId}
+          onToggleSelect={toggleSelect}
+          onToggleSelectPage={toggleSelectPage}
           onPageChange={setPageNumber}
-          onBulkGenerate={() => {
-            void bulkGenerate();
-          }}
         />
 
         <main className="min-w-0 flex-1 space-y-4">
+          {batchResult ? (
+            <BatchResultPanel
+              title={batchResult.title}
+              result={batchResult.result}
+              onOpen={setSelectedId}
+              onDismiss={() => setBatchResult(null)}
+            />
+          ) : null}
           {detail === null || form === null ? (
             listLoading ? (
               <div className="rounded-xl border border-slate-200 bg-white px-4 py-16 text-center text-sm text-slate-400">
@@ -661,11 +956,11 @@ export function ReviewQueuePage() {
             ) : (
               <EmptyState
                 title={
-                  filters.status === "DRAFT"
+                  filters.quick !== "EVERYTHING"
                     ? "Nothing waiting for review"
                     : "No products match these filters"
                 }
-                description="Drafts appear here as soon as the ingestion watcher groups your photos by SKU label. Clear the search or switch the status filter to see other products."
+                description="Drafts appear here as soon as the ingestion watcher groups your photos by SKU label. Clear the search or switch the quick filter to see other products."
                 points={[
                   "Photo carousel with one-click primary, exclude and restore",
                   "Editable title, description, item specifics and price",
@@ -737,6 +1032,34 @@ export function ReviewQueuePage() {
           )}
         </main>
       </div>
+
+      {selectedIds.size > 0 || batchBusy === "generate" ? (
+        <BatchActionBar
+          selectedCount={selectedIds.size}
+          busy={batchBusy}
+          force={batchForce}
+          presetChoice={presetChoice}
+          presetOptions={postagePresetOptions}
+          aiProgress={aiProgress}
+          stopping={aiStopping}
+          onToggleForce={setBatchForce}
+          onPresetChange={setPresetChoice}
+          onGenerate={() => {
+            void runBatchGenerate();
+          }}
+          onAssignPostage={() => {
+            void assignPostage();
+          }}
+          onApprove={() => {
+            void approveBatch();
+          }}
+          onPublish={(dryRun) => {
+            void publishBatch(dryRun);
+          }}
+          onStopAfterCurrent={stopAfterCurrentBatch}
+          onClear={clearSelection}
+        />
+      ) : null}
     </>
   );
 }

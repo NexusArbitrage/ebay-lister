@@ -479,6 +479,38 @@ export interface BinAssignResponse {
   unchanged_ids: number[];
 }
 
+/* --- Batch review actions ------------------------------------------------- */
+
+export type BatchOutcomeStatus = "SUCCEEDED" | "SKIPPED" | "FAILED";
+
+/** What one batch action did to one product — never left implicit. */
+export interface BatchItemResult {
+  product_id: number;
+  sku_code: string | null;
+  outcome: BatchOutcomeStatus;
+  code: string | null;
+  message: string | null;
+  /** Approval validation messages keyed by the product field they belong to. */
+  fields: Record<string, string> | null;
+}
+
+/** The per-SKU ledger returned by `POST /products/postage-preset/assign` and `/approve-batch`. */
+export interface BatchActionResponse {
+  action: string;
+  total: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  results: BatchItemResult[];
+}
+
+/** Body for `POST /products/postage-preset/assign`: batch parcel class (0 eBay calls). */
+export interface PostagePresetAssignPayload {
+  product_ids: number[];
+  /** Send `null` to clear back to the account default; the key is required. */
+  postage_preset: string | null;
+}
+
 export type AiGenerationStatus = "PENDING" | "RUNNING" | "SUCCESS" | "ERROR";
 export type AiTrigger = "PIPELINE" | "MANUAL" | "BULK" | "RETRY";
 
@@ -661,10 +693,14 @@ export interface PublishEstimate {
   skipped: SkippedProduct[];
 }
 
+/** Where the click came from; stored in `request_filter.trigger` for the run ledger. */
+export type PublishTrigger = "UI" | "REVIEW_BATCH";
+
 /** `POST /publish/run`. `wait` blocks server-side (used by scripts and tests). */
 export interface PublishRunRequest extends PublishTarget {
   dry_run?: boolean;
   wait?: boolean;
+  trigger?: PublishTrigger;
 }
 
 /** One eBay `errors[]` entry, stored verbatim from the bulk response body. */

@@ -13,9 +13,10 @@ import pytest
 from app.core.config import get_settings
 from app.core.exceptions import NotFoundError, ValidationAppError
 from app.db.base import get_session_factory
-from app.db.enums import AiTrigger
+from app.db.enums import AiTrigger, ProductStatus
 from app.models.ai import AiGeneration
 from app.models.photo import Photo
+from app.models.product import Product
 from app.services import ai_job_service, ai_service
 from app.services.vision.fake import FakeVisionProvider
 from sqlalchemy import select
@@ -132,6 +133,26 @@ def test_run_job_reports_cache_hits_as_cached(db, client, inbox: Path) -> None:
     assert second_job.provider_calls == 0
     assert second_job.status is ai_job_service.AiJobStatus.DONE
     assert len(generations()) == 1
+
+
+def test_non_draft_products_are_rejected_without_a_model_call(db, client, inbox: Path) -> None:
+    approved = seed_product(client, inbox)
+    draft = seed_product(client, inbox)
+    with get_session_factory()() as session:
+        product = session.get(Product, approved.product_id)
+        assert product is not None
+        product.status = ProductStatus.APPROVED
+        session.commit()
+
+    job = ai_job_service.create_job(db, [approved.product_id, draft.product_id])
+    finished = ai_job_service.run_job(job.id)
+
+    assert finished.items[0].status is ai_job_service.AiJobItemStatus.ERROR
+    assert finished.items[0].error_code == ai_job_service.ERROR_INVALID_STATUS
+    assert finished.items[0].generation_id is None
+    assert finished.items[1].status is ai_job_service.AiJobItemStatus.SUCCESS
+    assert len(generations()) == 1
+    assert finished.provider_calls == 1
 
 
 def test_run_job_keeps_going_after_a_rejected_product(db, client, inbox: Path) -> None:

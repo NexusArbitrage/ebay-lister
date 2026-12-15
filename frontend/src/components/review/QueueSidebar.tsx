@@ -1,23 +1,25 @@
 /**
- * The left-hand worklist: filters, badge counts, the FIFO list and the bulk AI button.
+ * The left-hand worklist: quick filters, badge counts, the FIFO list and per-row selection.
  *
  * The list is intentionally dense — the operator scans SKU, title and price, then clicks.
- * "Bulk Generate AI" only offers the drafts in view that have no copy yet, which is exactly
- * the `has_ai=false` half of the queue and keeps the Gemini budget pointed at missing work.
+ * Each row carries a checkbox for the sticky batch bar, and the four quick-filter chips flip
+ * between "missing AI copy", drafts, ready-to-publish and everything without retyping the
+ * API filters. Bulk actions themselves live on the page (see `BatchActionBar`).
  */
 
 import { productApi } from "../../api/endpoints";
-import type { AiJob, ProductListItem, ReviewQueueCounts } from "../../api/types";
+import type { ProductListItem, ReviewQueueCounts } from "../../api/types";
 
 import { formatMoney } from "./reviewOptions";
 
-export type StatusFilter = "DRAFT" | "APPROVED" | "ALL";
+export type QuickFilter = "NO_AI_DRAFT" | "DRAFTS" | "READY" | "EVERYTHING";
 
-const STATUS_LABELS: Record<StatusFilter, string> = {
-  DRAFT: "Needs review",
-  APPROVED: "Approved",
-  ALL: "Everything",
-};
+const QUICK_FILTERS: { key: QuickFilter; label: string }[] = [
+  { key: "NO_AI_DRAFT", label: "No AI draft" },
+  { key: "DRAFTS", label: "Drafts" },
+  { key: "READY", label: "Ready to publish" },
+  { key: "EVERYTHING", label: "Everything" },
+];
 
 interface QueueSidebarProps {
   items: ProductListItem[];
@@ -25,7 +27,7 @@ interface QueueSidebarProps {
   page: number;
   pageSize: number;
   counts: ReviewQueueCounts | null;
-  statusFilter: StatusFilter;
+  quickFilter: QuickFilter;
   search: string;
   storageBin: string;
   /** `has_bin=false`: only items with no bin yet ("not put away"). */
@@ -33,16 +35,18 @@ interface QueueSidebarProps {
   /** Known bins for the Bin input's autocomplete (owned by the page, 0 eBay calls). */
   binOptions: string[];
   selectedId: number | null;
+  /** Page-scoped batch selection (ticked checkboxes). */
+  selectedIds: Set<number>;
   loading: boolean;
   busy: boolean;
-  bulkJob: AiJob | null;
-  onStatusFilterChange: (status: StatusFilter) => void;
+  onQuickFilterChange: (filter: QuickFilter) => void;
   onSearchChange: (value: string) => void;
   onStorageBinChange: (value: string) => void;
   onUnassignedOnlyChange: (value: boolean) => void;
   onSelect: (productId: number) => void;
+  onToggleSelect: (productId: number, checked: boolean) => void;
+  onToggleSelectPage: (checked: boolean) => void;
   onPageChange: (page: number) => void;
-  onBulkGenerate: () => void;
 }
 
 export function QueueSidebar({
@@ -51,28 +55,26 @@ export function QueueSidebar({
   page,
   pageSize,
   counts,
-  statusFilter,
+  quickFilter,
   search,
   storageBin,
   unassignedOnly,
   binOptions,
   selectedId,
+  selectedIds,
   loading,
   busy,
-  bulkJob,
-  onStatusFilterChange,
+  onQuickFilterChange,
   onSearchChange,
   onStorageBinChange,
   onUnassignedOnlyChange,
   onSelect,
+  onToggleSelect,
+  onToggleSelectPage,
   onPageChange,
-  onBulkGenerate,
 }: QueueSidebarProps) {
-  const missingAi = items.filter(
-    (item) => item.ai_generated_at === null && item.status === "DRAFT",
-  );
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
-  const jobRunning = bulkJob?.status === "PENDING" || bulkJob?.status === "RUNNING";
+  const allSelected = items.length > 0 && items.every((item) => selectedIds.has(item.id));
 
   return (
     <aside className="flex w-full shrink-0 flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3 lg:w-80">
@@ -89,22 +91,29 @@ export function QueueSidebar({
         <Badge label="Approved" value={counts?.approved_count ?? 0} tone="emerald" />
       </div>
 
-      <div className="grid gap-2">
-        <label className="grid gap-1 text-xs font-medium text-slate-600">
-          Status
-          <select
-            value={statusFilter}
-            onChange={(event) => onStatusFilterChange(event.target.value as StatusFilter)}
-            className="rounded-lg border border-slate-300 px-2 py-1.5 text-sm text-slate-800 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
-          >
-            {(Object.keys(STATUS_LABELS) as StatusFilter[]).map((key) => (
-              <option key={key} value={key}>
-                {STATUS_LABELS[key]}
-              </option>
-            ))}
-          </select>
-        </label>
+      <div className="grid gap-1.5">
+        <span className="text-xs font-medium text-slate-600">Quick filter</span>
+        <div className="grid grid-cols-2 gap-1.5">
+          {QUICK_FILTERS.map((filter) => (
+            <button
+              key={filter.key}
+              type="button"
+              aria-pressed={quickFilter === filter.key}
+              onClick={() => onQuickFilterChange(filter.key)}
+              className={[
+                "rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors",
+                quickFilter === filter.key
+                  ? "border-brand-500 bg-brand-50 text-brand-700"
+                  : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50",
+              ].join(" ")}
+            >
+              {filter.label}
+            </button>
+          ))}
+        </div>
+      </div>
 
+      <div className="grid gap-2">
         <div className="grid grid-cols-2 gap-2">
           <label className="grid gap-1 text-xs font-medium text-slate-600">
             Search
@@ -116,6 +125,7 @@ export function QueueSidebar({
               className="rounded-lg border border-slate-300 px-2 py-1.5 text-sm text-slate-800 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
             />
           </label>
+
           <label className="grid gap-1 text-xs font-medium text-slate-600">
             Bin
             <input
@@ -147,29 +157,20 @@ export function QueueSidebar({
         </label>
       </div>
 
-      <button
-        type="button"
-        disabled={busy || jobRunning || missingAi.length === 0}
-        onClick={onBulkGenerate}
-        title={
-          missingAi.length === 0
-            ? "Every draft in view already has AI copy"
-            : `Draft copy for ${missingAi.length} product(s) without AI copy`
-        }
-        className="rounded-lg bg-brand-600 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-brand-700 disabled:cursor-not-allowed disabled:bg-slate-300"
-      >
-        {jobRunning
-          ? `Generating… ${bulkJob?.completed ?? 0}/${bulkJob?.product_count ?? 0}`
-          : `Bulk Generate AI (${missingAi.length})`}
-      </button>
-      {bulkJob && !jobRunning ? (
-        <p className="-mt-1 text-xs text-slate-500">
-          Last job: {bulkJob.succeeded} drafted, {bulkJob.failed} failed ·{" "}
-          {bulkJob.provider_calls} model call(s)
-        </p>
-      ) : null}
+      <label className="flex items-center justify-between rounded-lg border border-slate-100 bg-slate-50 px-2 py-1.5 text-xs font-medium text-slate-600">
+        <span className="flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={allSelected}
+            disabled={items.length === 0 || busy}
+            onChange={(event) => onToggleSelectPage(event.target.checked)}
+          />
+          Select page
+        </span>
+        <span className="font-normal text-slate-400">{selectedIds.size} selected</span>
+      </label>
 
-      <ul className="-mx-1 flex-1 divide-y divide-slate-100 overflow-y-auto lg:max-h-[calc(100vh-24rem)]">
+      <ul className="-mx-1 flex-1 divide-y divide-slate-100 overflow-y-auto lg:max-h-[calc(100vh-30rem)]">
         {loading && items.length === 0 ? (
           <li className="px-1 py-6 text-center text-xs text-slate-400">Loading queue…</li>
         ) : null}
@@ -179,13 +180,21 @@ export function QueueSidebar({
           </li>
         ) : null}
         {items.map((item) => (
-          <li key={item.id}>
+          <li key={item.id} className="flex items-start gap-1">
+            <input
+              type="checkbox"
+              checked={selectedIds.has(item.id)}
+              disabled={busy}
+              aria-label={`Select ${item.sku_code}`}
+              onChange={(event) => onToggleSelect(item.id, event.target.checked)}
+              className="mt-4 ml-1 h-3.5 w-3.5 shrink-0"
+            />
             <button
               type="button"
               onClick={() => onSelect(item.id)}
               aria-current={item.id === selectedId}
               className={[
-                "flex w-full items-center gap-2 rounded-lg px-1.5 py-2 text-left transition-colors",
+                "flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1.5 py-2 text-left transition-colors",
                 item.id === selectedId
                   ? "bg-brand-50 ring-1 ring-inset ring-brand-100"
                   : "hover:bg-slate-50",
@@ -226,7 +235,6 @@ export function QueueSidebar({
           </li>
         ))}
       </ul>
-
       {pageCount > 1 ? (
         <div className="flex items-center justify-between text-xs text-slate-500">
           <button
@@ -275,4 +283,5 @@ function Badge({
     </div>
   );
 }
+
 

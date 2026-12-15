@@ -171,6 +171,8 @@ data/
 | PATCH | `/api/v1/products/{product_id}` | partial edit (`title`, `description`, `brand`, `product_code`, taxonomy, `item_specifics`, price, condition, `storage_bin`, `notes`) |
 | GET | `/api/v1/products/bins` | distinct storage bins, canonicalised (`UPPER(TRIM(storage_bin))`) and in natural shelf order (`A-2` before `A-10`) |
 | POST | `/api/v1/products/bins/assign` | `{product_ids (1–500), storage_bin}` (`null` clears) → bulk put-away/relocation; all-or-nothing (`404` with `details.missing_ids`), 0 eBay calls, any status |
+| POST | `/api/v1/products/postage-preset/assign` | `{product_ids (1–500), postage_preset}` (`null` clears) → batch parcel class; returns a per-SKU ledger (`SUCCEEDED`/`SKIPPED`/`FAILED` + code/message); skips locked statuses and pinned `fulfillment_policy_id` (`POLICY_PINNED`), 0 eBay calls |
+| POST | `/api/v1/products/approve-batch` | `{product_ids (1–500)}` → validates and approves every DRAFT item; per-SKU ledger, approval failures carry their field map, non-drafts are `SKIPPED` (`NOT_DRAFT`) |
 | PUT | `/api/v1/products/{product_id}/photos/order` | `{photo_ids}` → new `sort_index`; index 0 becomes primary |
 | POST | `/api/v1/products/{product_id}/photos/{photo_id}/exclude` | drop a photo, promoting the next one when the primary goes |
 | POST | `/api/v1/products/{product_id}/photos/{photo_id}/restore` | put it back at the end (the QR label photo is refused) |
@@ -185,7 +187,7 @@ data/
 | Method | Path | Purpose | eBay calls |
 |---|---|---|---|
 | POST | `/api/v1/publish/estimate` | `{product_ids?, all_approved?}` → `{items, image_uploads, inventory_calls, offer_calls, publish_calls, total_ebay_calls, chunk_size, skipped}` | 0 |
-| POST | `/api/v1/publish/run` | `{product_ids?, all_approved?, dry_run?, wait?}` → `202` + run; `wait=true` blocks until finished | `3·⌈N/25⌉` (0 when `dry_run`) |
+| POST | `/api/v1/publish/run` | `{product_ids?, all_approved?, dry_run?, wait?, trigger?}` (`trigger` = `UI` or `REVIEW_BATCH`, stored in `request_filter`) → `202` + run; `wait=true` blocks until finished; items already queued in an active run are skipped and `409 PUBLISH_RUN_IN_PROGRESS` is returned only when nothing eligible remains | `3·⌈N/25⌉` (0 when `dry_run`) |
 | GET | `/api/v1/publish/runs` \| `/runs/{run_id}` | run history / one run with per-item ledger | 0 |
 | GET | `/api/v1/publish/runs/{run_id}/items` | per-product stage results + eBay `errors[]` | 0 |
 | POST | `/api/v1/publish/runs/{run_id}/retry-failed` | new run covering only the failed items (`409` when there are none) | varies |
@@ -358,9 +360,11 @@ written twice and the model's raw JSON is always kept for auditing (`raw_respons
   spent, generation refuses with `429 AI_BUDGET_EXCEEDED` instead of silently billing.
 * **Bulk jobs.** `POST /ai/jobs` returns `202` immediately and works through the batch in the
   background: one session and one try/except per product, so a product with no usable photos
-  is marked `NO_PHOTOS` while the rest succeed. An exhausted budget stops the job (remaining
-  items stay `PENDING`) rather than half-failing it. The registry is in memory and pruned, so
-  a restart forgets the job list while the generations survive.
+  is marked `NO_PHOTOS` while the rest succeed. Only DRAFT products are regenerated — an
+  approved/published item comes back as `ERROR` with `INVALID_STATUS` and costs no model
+  call. An exhausted budget stops the job (remaining items stay `PENDING`) rather than
+  half-failing it. The registry is in memory and pruned, so a restart forgets the job list
+  while the generations survive.
 * `POST /ai/preview-prompt` renders the exact system/user prompt and rule bullets for a
   product (with optional rule/notes overrides) without spending a call — the fastest way to
   see what a rule change actually does.
@@ -403,9 +407,14 @@ one fully, and approves it for Step 6 to publish. Every call it makes is local.
   `product_status_history` row with `actor=USER`, which `/products/{id}/history` returns in
   chronological order.
 * **AI from the queue.** The editor's *Generate AI / Regenerate* calls
-  `POST /products/{id}/generate` (saving unsaved edits first), the history picker re-applies
-  an older draft, and *Bulk Generate AI* sends the visible drafts without copy to
-  `POST /ai/jobs` and polls the job id.
+  `POST /products/{id}/generate` (saving unsaved edits first) and the history picker
+  re-applies an older draft. The sidebar's four quick-filter chips ("No AI draft", "Drafts",
+  "Ready to publish", "Everything") narrow the list, and each row has a checkbox feeding the
+  sticky **batch action bar**: generate/regenerate AI, apply one postage preset, approve
+  drafts, and a dry-run or live publish. Batch postage and approve call the routes above and
+  render the per-SKU ledger (click a SKU to open it); AI runs as sequential ≤20-item
+  `POST /ai/jobs` slices with a "Stop after current batch" control; publishing calls
+  `POST /publish/run` with the selected ids and `trigger="REVIEW_BATCH"` and polls the run.
 * **Keyboard:** `j` / `k` step through the queue, `a` approves — all ignored while a text
   field has focus, so typing a title never triggers them.
 * `/stats` reports the live per-status counters plus `orphan_photos`, so the dashboard and
@@ -523,6 +532,9 @@ Everything above is also a button on `/settings`: **Test R2 Storage**, **Refresh
 * **Re-runs are safe**: `createOrReplace` is idempotent, cached `r2_url`s mean 0 new uploads,
   and already-`PUBLISHED` products are recorded as `SKIPPED`. A retry of a `PUBLISH_FAILED`
   product reuses the offer its first attempt created instead of asking eBay for a second one.
+* **One active run per product**: `plan_run` skips any product already queued in a `PENDING`
+  or `RUNNING` run (its item is not `SKIPPED`) and records the reason on a new `SKIPPED` row;
+  only when no eligible product remains is the request itself a `409 PUBLISH_RUN_IN_PROGRESS`.
 * `storage_bin` is never sent to eBay and never required to publish.
 
 ### Smoke checklist

@@ -116,7 +116,7 @@ def start_run(
         product_ids=payload.product_ids,
         all_approved=payload.all_approved,
         dry_run=payload.dry_run,
-        trigger="UI",
+        trigger=payload.trigger,
         settings=settings,
     )
     db.commit()

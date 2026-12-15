@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -65,6 +65,9 @@ class PublishRunRequest(PublishTargetRequest):
 
     dry_run: bool = False
     wait: bool = False
+    #: Where the click came from. Stored in ``request_filter.trigger`` so a run ledger shows
+    #: whether it was a one-off publish or the review page's queued batch action.
+    trigger: Literal["UI", "REVIEW_BATCH"] = "UI"
 
 
 class PublishItemRead(BaseModel):

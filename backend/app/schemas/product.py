@@ -21,8 +21,11 @@ from app.schemas.photo import PhotoRead
 #: eBay caps a listing title at 80 characters — reject longer drafts at the door.
 TITLE_MAX_CHARS = 80
 
-#: Largest bulk put-away a single request may name (the UI selects page-scoped, so far less).
-MAX_BIN_ASSIGN_BATCH = 500
+#: Largest selection a single batch action may name (the UI selects page-scoped, so far less).
+MAX_BATCH_ACTION = 500
+
+#: Historical name for the bins endpoint's cap — the same 500-item selection limit.
+MAX_BIN_ASSIGN_BATCH = MAX_BATCH_ACTION
 
 #: Reusable constrained strings (kept as aliases so the field list stays readable).
 TitleStr = Annotated[str, StringConstraints(strip_whitespace=True, max_length=TITLE_MAX_CHARS)]
@@ -228,6 +231,57 @@ class BinAssignResponse(BaseModel):
     storage_bin: str | None = None
     updated_ids: list[int] = Field(default_factory=list)
     unchanged_ids: list[int] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+# Batch review actions (review page multi-select)
+# --------------------------------------------------------------------------- #
+class PostagePresetAssignRequest(BaseModel):
+    """Body for ``POST /api/v1/products/postage-preset/assign`` — batch parcel class.
+
+    ``postage_preset`` is required (send ``null`` to clear back to the account default) so an
+    omitted key can never silently wipe every selected item's postage choice.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    product_ids: list[int] = Field(min_length=1, max_length=MAX_BATCH_ACTION)
+    postage_preset: PresetStr | None
+
+
+class BatchApproveRequest(BaseModel):
+    """Body for ``POST /api/v1/products/approve-batch`` — approve many drafts at once."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    product_ids: list[int] = Field(min_length=1, max_length=MAX_BATCH_ACTION)
+
+
+#: One product's outcome inside a batch request.
+BatchOutcomeStatus = Literal["SUCCEEDED", "SKIPPED", "FAILED"]
+
+
+class BatchItemResult(BaseModel):
+    """What one batch action did to one product — never left implicit."""
+
+    product_id: int
+    sku_code: str | None = None
+    outcome: BatchOutcomeStatus
+    code: str | None = None
+    message: str | None = None
+    #: Approval validation messages keyed by the product field they belong to.
+    fields: dict[str, str] | None = None
+
+
+class BatchActionResponse(BaseModel):
+    """The per-SKU ledger of one batch request: one refused item never fails the batch."""
+
+    action: str
+    total: int
+    succeeded: int
+    skipped: int
+    failed: int
+    results: list[BatchItemResult] = Field(default_factory=list)
 
 
 class AiGenerationSummary(BaseModel):

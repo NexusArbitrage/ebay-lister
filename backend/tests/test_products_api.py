@@ -188,6 +188,93 @@ def test_bulk_bin_assign_validates_the_payload(client, inbox: Path) -> None:
     assert detail(client, seeded.product_id)["storage_bin"] is None
 
 
+def test_batch_postage_preset_assigns_clears_and_reports_skips(client, inbox: Path) -> None:
+    draft = make_product(client, inbox, title="Batch postage one")
+    pinned = make_product(
+        client,
+        inbox,
+        title="Batch postage pinned",
+        patch={"fulfillment_policy_id": "6000000001"},
+    )
+
+    response = client.post(
+        f"{PRODUCTS}/postage-preset/assign",
+        json={
+            "product_ids": [draft.product_id, pinned.product_id, 999_999],
+            "postage_preset": " Small_Parcel ",
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["action"] == "POSTAGE_PRESET_ASSIGN"
+    assert (body["total"], body["succeeded"], body["skipped"], body["failed"]) == (3, 1, 1, 1)
+    rows = {row["product_id"]: row for row in body["results"]}
+    assert rows[draft.product_id]["outcome"] == "SUCCEEDED"
+    assert rows[pinned.product_id]["code"] == "POLICY_PINNED"
+    assert rows[999_999]["code"] == "NOT_FOUND"
+    assert detail(client, draft.product_id)["postage_preset"] == "small_parcel"
+    assert detail(client, pinned.product_id)["postage_preset"] is None
+
+    cleared = client.post(
+        f"{PRODUCTS}/postage-preset/assign",
+        json={"product_ids": [draft.product_id], "postage_preset": None},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["succeeded"] == 1
+    assert detail(client, draft.product_id)["postage_preset"] is None
+
+
+def test_batch_approve_reports_field_errors_and_skips_non_drafts(client, inbox: Path) -> None:
+    good = make_product(client, inbox, title="Batch good")
+    broken = make_product(client, inbox, title="Batch broken", price_cents=None)
+
+    response = client.post(
+        f"{PRODUCTS}/approve-batch",
+        json={"product_ids": [good.product_id, broken.product_id]},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["action"] == "APPROVE"
+    assert (body["succeeded"], body["failed"], body["skipped"]) == (1, 1, 0)
+    rows = {row["product_id"]: row for row in body["results"]}
+    assert rows[good.product_id]["outcome"] == "SUCCEEDED"
+    assert rows[broken.product_id]["outcome"] == "FAILED"
+    assert rows[broken.product_id]["code"] == approval_service.APPROVAL_ERROR_CODE
+    assert rows[broken.product_id]["fields"] == {"price_cents": approval_service.MSG_PRICE_MISSING}
+    assert detail(client, good.product_id)["status"] == "APPROVED"
+    assert detail(client, broken.product_id)["status"] == "DRAFT"
+
+    repeat = client.post(
+        f"{PRODUCTS}/approve-batch", json={"product_ids": [good.product_id]}
+    ).json()
+    assert repeat["skipped"] == 1
+    assert repeat["results"][0]["code"] == "NOT_DRAFT"
+
+
+def test_batch_routes_validate_their_payloads(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox)
+    for path, payload in (
+        (f"{PRODUCTS}/postage-preset/assign", {"product_ids": [], "postage_preset": "tracked"}),
+        (
+            f"{PRODUCTS}/postage-preset/assign",
+            {"product_ids": list(range(1, 502)), "postage_preset": "tracked"},
+        ),
+        # The preset key is required; omitting it must not clear every item's class.
+        (f"{PRODUCTS}/postage-preset/assign", {"product_ids": [seeded.product_id]}),
+        (f"{PRODUCTS}/approve-batch", {"product_ids": []}),
+        (f"{PRODUCTS}/approve-batch", {"product_ids": list(range(1, 502))}),
+    ):
+        assert client.post(path, json=payload).status_code == 422, payload
+
+    unknown = client.post(
+        f"{PRODUCTS}/postage-preset/assign",
+        json={"product_ids": [seeded.product_id], "postage_preset": "drone_drop"},
+    )
+    assert unknown.status_code == 422
+    assert unknown.json()["error"]["code"] == "POSTAGE_PRESET_UNKNOWN"
+    assert detail(client, seeded.product_id)["postage_preset"] is None
+
+
 def test_invalid_sort_and_status_are_rejected(client) -> None:
     bad_sort = client.get(f"{PRODUCTS}?sort=sideways")
     assert bad_sort.status_code == 422
@@ -613,6 +700,8 @@ def test_openapi_lists_the_step_5_routes(client) -> None:
     for suffix in (
         "/products",
         "/products/{product_id}",
+        "/products/postage-preset/assign",
+        "/products/approve-batch",
         "/products/{product_id}/photos/order",
         "/products/{product_id}/photos/{photo_id}/exclude",
         "/products/{product_id}/photos/{photo_id}/restore",
