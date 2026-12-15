@@ -649,13 +649,22 @@ def photo_path(photo: Photo, paths: DataPaths | None = None) -> Path:
 
 
 def photo_key(product: Product, photo: Photo, settings: Settings) -> str:
-    """R2 key for one photo: ``{prefix}{sku}/{stored filename}``.
+    """R2 key for one photo: ``{prefix}{sku}/{stored filename}``, versioned after edits.
 
     The *stored* filename (``02.jpg``, zero-padded, deduped by ingestion) is used rather than
     the camera's original name, so re-uploading after a re-shoot overwrites in place instead
-    of littering the bucket with ``IMG_4821.jpg``.
+    of littering the bucket with ``IMG_4821.jpg``. Once a photo has been edited in the review
+    queue (``revision > 0``) the key carries the revision (``02-r1.jpg``) because R2 objects
+    are cached as immutable — overwriting ``02.jpg`` would keep serving the old pixels.
     """
     stored_name = Path(photo.stored_path).name or photo.filename
+    revision = int(getattr(photo, "revision", 0) or 0)
+    if revision:
+        stem, dot, suffix = stored_name.rpartition(".")
+        if dot and stem:
+            stored_name = f"{stem}-r{revision}.{suffix}"
+        else:
+            stored_name = f"{stored_name}-r{revision}"
     return build_key(product.sku_code, stored_name, prefix=settings.r2_prefix)
 
 

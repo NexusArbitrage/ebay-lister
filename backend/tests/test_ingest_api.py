@@ -269,7 +269,22 @@ def test_media_serves_thumbnail_and_full_size(client, inbox: Path) -> None:
     thumb = client.get(f"/api/v1/media/photos/{photo.id}")
     assert thumb.status_code == 200
     assert thumb.headers["content-type"] == "image/jpeg"
-    assert thumb.headers["cache-control"] == "private, max-age=86400, immutable"
+    # Edits rewrite the pixels in place, so the browser must revalidate every time and the
+    # ETag is scoped to the photo id, size and revision.
+    assert thumb.headers["cache-control"] == "private, max-age=0, must-revalidate"
+    assert thumb.headers["etag"] == f'"photo-{photo.id}-thumb-{photo.revision}"'
+    fresh = client.get(
+        f"/api/v1/media/photos/{photo.id}",
+        headers={"If-None-Match": thumb.headers["etag"]},
+    )
+    assert fresh.status_code == 304
+    assert fresh.content == b""
+    assert fresh.headers["etag"] == thumb.headers["etag"]
+    stale = client.get(
+        f"/api/v1/media/photos/{photo.id}",
+        headers={"If-None-Match": '"photo-1-thumb-999"'},
+    )
+    assert stale.status_code == 200
     # Inline: a thumbnail must render in a tab, not trigger a download.
     assert thumb.headers["content-disposition"].startswith("inline")
     assert thumb.content.startswith(b"\xff\xd8\xff")

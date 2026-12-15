@@ -34,21 +34,28 @@ class PhotoRead(BaseModel):
     is_primary: bool
     is_qr_boundary: bool
     qr_code: str | None = None
+    revision: int = 0
     ingested_at: UtcDatetime
+    updated_at: UtcDatetime | None = None
     r2_url: str | None = None
 
     @classmethod
     def from_photo(cls, photo: Photo) -> PhotoRead:
-        """Build the response model, deriving the two media URLs."""
+        """Build the response model, deriving the two media URLs.
+
+        Edited photos carry ``&v={revision}`` so a browser that cached the old bytes
+        requests the new URL after a rotate/crop. Untouched photos keep the short URL.
+        """
         base = f"{MEDIA_PHOTOS_URL}/{photo.id}"
+        suffix = f"&v={photo.revision}" if photo.revision else ""
         return cls(
             id=photo.id,
             product_id=photo.product_id,
             status=photo.status,
             filename=photo.filename,
             stored_path=photo.stored_path,
-            thumbnail_url=f"{base}?size=thumb",
-            image_url=f"{base}?size=full",
+            thumbnail_url=f"{base}?size=thumb{suffix}",
+            image_url=f"{base}?size=full{suffix}",
             width=photo.width,
             height=photo.height,
             file_size_bytes=photo.file_size_bytes,
@@ -58,7 +65,9 @@ class PhotoRead(BaseModel):
             is_primary=photo.is_primary,
             is_qr_boundary=photo.is_qr_boundary,
             qr_code=photo.qr_code,
+            revision=photo.revision,
             ingested_at=photo.ingested_at,
+            updated_at=photo.updated_at,
             r2_url=photo.r2_url,
         )
 

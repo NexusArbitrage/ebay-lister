@@ -10,7 +10,7 @@ review card), while ``ProductUpdate`` is the human-edit surface: every field opt
 
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -254,12 +254,54 @@ class ProductPhotosResponse(BaseModel):
     excluded_photos: list[PhotoRead] = Field(default_factory=list)
 
 
+class PhotoRotateRequest(BaseModel):
+    """Body for ``POST /api/v1/products/{id}/photos/{photo_id}/rotate``.
+
+    Degrees are **clockwise**: ``90`` turns the photo a quarter turn to the right, ``-90``
+    to the left, ``180`` upside down.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    degrees: Literal[90, 180, 270, -90]
+
+
+class PhotoCropRequest(BaseModel):
+    """Body for ``POST /api/v1/products/{id}/photos/{photo_id}/crop``.
+
+    The box is in pixels of the *current* processed image (after any rotation), with the
+    origin at the top-left. It is clamped to the image; a box that misses entirely is
+    rejected with ``422 INVALID_CROP_BOX``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    width: int = Field(ge=1)
+    height: int = Field(ge=1)
+
+
 class PhotoMutationResponse(ProductPhotosResponse):
     """``ProductPhotosResponse`` plus what just changed (and any promoted primary)."""
 
     photo: PhotoRead
     promoted_photo_id: int | None = Field(
         None, description="Photo made primary because the previous primary was excluded"
+    )
+    unapproved: bool = Field(
+        False,
+        description="True when removing the last photo sent an APPROVED product back to DRAFT",
+    )
+
+
+class PhotoDeleteResponse(ProductPhotosResponse):
+    """The refreshed photo set after a delete, plus the status fallout."""
+
+    deleted_photo_id: int
+    unapproved: bool = Field(
+        False,
+        description="True when removing the last photo sent an APPROVED product back to DRAFT",
     )
 
 

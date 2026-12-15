@@ -20,8 +20,11 @@ from app.db.enums import ProductStatus
 from app.schemas.photo import PhotoRead
 from app.schemas.product import (
     AiGenerationSummary,
+    PhotoCropRequest,
+    PhotoDeleteResponse,
     PhotoMutationResponse,
     PhotoOrderUpdate,
+    PhotoRotateRequest,
     ProductActionResponse,
     ProductDetail,
     ProductListItem,
@@ -103,6 +106,7 @@ def _mutation_response(
         excluded_photos=_excluded_photos(detail),
         photo=PhotoRead.from_photo(changed.photo),
         promoted_photo_id=changed.promoted.id if changed.promoted is not None else None,
+        unapproved=changed.unapproved,
     )
 
 
@@ -232,6 +236,7 @@ def update_product(product_id: int, payload: ProductUpdate, db: DbSession) -> Pr
     summary="Replace the photo order (index 0 becomes primary)",
     responses={
         404: {"description": "No such product or photo"},
+        409: {"description": "Photos are locked while the product is published/archived"},
         422: {"description": "The order does not list every active photo exactly once"},
     },
 )
@@ -250,7 +255,12 @@ def reorder_photos(
     summary="Drop a photo from the listing",
     responses={
         404: {"description": "No such product or photo"},
-        409: {"description": "The photo is already excluded"},
+        409: {
+            "description": (
+                "The photo is already excluded, or photos are locked while the product is "
+                "published/archived"
+            )
+        },
     },
 )
 def exclude_photo(product_id: int, photo_id: int, db: DbSession) -> PhotoMutationResponse:
@@ -266,7 +276,12 @@ def exclude_photo(product_id: int, photo_id: int, db: DbSession) -> PhotoMutatio
     summary="Put an excluded photo back",
     responses={
         404: {"description": "No such product or photo"},
-        409: {"description": "The photo is not excluded"},
+        409: {
+            "description": (
+                "The photo is not excluded, or photos are locked while the product is "
+                "published/archived"
+            )
+        },
         422: {"description": "The QR label photo can never be part of a listing"},
     },
 )
@@ -275,6 +290,95 @@ def restore_photo(product_id: int, photo_id: int, db: DbSession) -> PhotoMutatio
     mutation = listing_service.restore_photo(db, product_id, photo_id)
     db.commit()
     return _mutation_response(listing_service.get_product_detail(db, product_id), mutation)
+
+
+@router.post(
+    "/products/{product_id}/photos/{photo_id}/rotate",
+    response_model=PhotoMutationResponse,
+    summary="Rotate a photo clockwise by 90/180/270 degrees",
+    responses={
+        404: {"description": "No such product or photo"},
+        409: {
+            "description": (
+                "The photo is not an active listing photo, or photos are locked while the "
+                "product is published/archived"
+            )
+        },
+    },
+)
+def rotate_photo(
+    product_id: int, photo_id: int, payload: PhotoRotateRequest, db: DbSession
+) -> PhotoMutationResponse:
+    """Rotate the processed pixels in place; the row's revision bumps so caches refresh."""
+    photo = listing_service.rotate_photo(db, product_id, photo_id, payload.degrees)
+    db.commit()
+    return _mutation_response(
+        listing_service.get_product_detail(db, product_id),
+        listing_service.PhotoMutation(photo=photo),
+    )
+
+
+@router.post(
+    "/products/{product_id}/photos/{photo_id}/crop",
+    response_model=PhotoMutationResponse,
+    summary="Crop a photo to a pixel box",
+    responses={
+        404: {"description": "No such product or photo"},
+        409: {
+            "description": (
+                "The photo is not an active listing photo, or photos are locked while the "
+                "product is published/archived"
+            )
+        },
+        422: {"description": "The crop box does not overlap the image"},
+    },
+)
+def crop_photo(
+    product_id: int, photo_id: int, payload: PhotoCropRequest, db: DbSession
+) -> PhotoMutationResponse:
+    """Crop the processed pixels in place; the row's revision bumps so caches refresh."""
+    photo = listing_service.crop_photo(
+        db,
+        product_id,
+        photo_id,
+        x=payload.x,
+        y=payload.y,
+        width=payload.width,
+        height=payload.height,
+    )
+    db.commit()
+    return _mutation_response(
+        listing_service.get_product_detail(db, product_id),
+        listing_service.PhotoMutation(photo=photo),
+    )
+
+
+@router.delete(
+    "/products/{product_id}/photos/{photo_id}",
+    response_model=PhotoDeleteResponse,
+    summary="Delete a photo from a product",
+    responses={
+        404: {"description": "No such product or photo"},
+        409: {"description": "Photos are locked while the product is published/archived"},
+        422: {"description": "The QR label photo cannot be deleted"},
+    },
+)
+def delete_photo(product_id: int, photo_id: int, db: DbSession) -> PhotoDeleteResponse:
+    """Delete the row and the local files; returns the refreshed photo set.
+
+    Deleting the last active photo of an ``APPROVED`` product sends it back to ``DRAFT`` and
+    reports ``unapproved: true``. A photo already uploaded to R2 keeps its remote object.
+    """
+    deletion = listing_service.delete_photo(db, product_id, photo_id)
+    db.commit()
+    detail = listing_service.get_product_detail(db, product_id)
+    return PhotoDeleteResponse(
+        product_id=detail.product.id,
+        photos=_active_photos(detail),
+        excluded_photos=_excluded_photos(detail),
+        deleted_photo_id=deletion.photo_id,
+        unapproved=deletion.unapproved,
+    )
 
 
 # --------------------------------------------------------------------------- #

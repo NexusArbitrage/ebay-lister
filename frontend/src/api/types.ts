@@ -238,7 +238,7 @@ export interface Photo {
   status: PhotoStatus;
   filename: string;
   stored_path: string;
-  /** Server-relative URLs (`/api/v1/media/photos/{id}?size=…`). */
+  /** Server-relative URLs (`/api/v1/media/photos/{id}?size=…`, `&v={revision}` once edited). */
   thumbnail_url: string;
   image_url: string;
   width: number | null;
@@ -250,7 +250,10 @@ export interface Photo {
   is_primary: boolean;
   is_qr_boundary: boolean;
   qr_code: string | null;
+  /** Bumped on every rotate/crop; part of the media URL cache-buster. */
+  revision: number;
   ingested_at: string;
+  updated_at: string | null;
   r2_url: string | null;
 }
 
@@ -506,6 +509,24 @@ export interface ProductPhotosResponse {
 export interface PhotoMutationResponse extends ProductPhotosResponse {
   photo: Photo;
   promoted_photo_id: number | null;
+  /** True when removing the last photo sent an APPROVED product back to DRAFT. */
+  unapproved: boolean;
+}
+
+export interface PhotoDeleteResponse extends ProductPhotosResponse {
+  deleted_photo_id: number;
+  unapproved: boolean;
+}
+
+/** Clockwise rotation accepted by the rotate endpoint. */
+export type PhotoRotateDegrees = 90 | 180 | 270 | -90;
+
+/** Crop box in pixels of the current processed image (origin top-left). */
+export interface PhotoCropBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export type StatusActor = "SYSTEM" | "USER" | "EBAY" | "AI";

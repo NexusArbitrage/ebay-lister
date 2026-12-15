@@ -124,13 +124,22 @@ def get_product(db: Session, product_id: int) -> Product:
 
 
 def usable_photos(db: Session, product: Product, settings: Settings | None = None) -> list[Photo]:
-    """Photos eligible for a listing, primary shot first, capped by ``GEMINI_MAX_IMAGES``."""
+    """Photos eligible for a listing, in the reviewer's order, capped by ``GEMINI_MAX_IMAGES``.
+
+    Ordering is ``(sort_index, id)`` — the same order the review queue shows and the eBay
+    mapper publishes — and the QR label shot is always excluded because it can never be
+    part of a listing.
+    """
     settings = settings or get_settings()
     limit = max(1, settings.gemini_max_images)
     photos = db.scalars(
         select(Photo)
-        .where(Photo.product_id == product.id, Photo.status.in_(USABLE_PHOTO_STATUSES))
-        .order_by(Photo.is_primary.desc(), Photo.sort_index, Photo.id)
+        .where(
+            Photo.product_id == product.id,
+            Photo.status.in_(USABLE_PHOTO_STATUSES),
+            Photo.is_qr_boundary.is_(False),
+        )
+        .order_by(Photo.sort_index, Photo.id)
         .limit(limit)
     )
     return list(photos)
@@ -406,7 +415,7 @@ def generate_for_product(
     input_hash = compute_input_hash(
         prompt_version=rendered.prompt_version,
         seo_rules=rules,
-        photo_hashes=[photo.sha256 for photo in photos],
+        photo_hashes=[f"{photo.sha256}:{photo.revision}" for photo in photos],
         notes=product.notes,
         product_code=product.product_code,
         aspect_hints=context.aspect_hints,

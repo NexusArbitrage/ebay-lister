@@ -69,7 +69,16 @@ class Photo(Base):
     r2_url: Mapped[str | None] = mapped_column(sa.String(1024))
     r2_uploaded_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
 
+    #: Bumped whenever the processed pixels are rewritten (rotate/crop). Part of the media
+    #: cache-buster, the R2 object key and the AI input hash.
+    revision: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+
     ingested_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime, nullable=False, default=utcnow, onupdate=utcnow
+    )
 
     product: Mapped[Product | None] = relationship(back_populates="photos")
 
@@ -78,6 +87,7 @@ class Photo(Base):
         sa.UniqueConstraint("sha256", name="uq_photos_sha256"),
         sa.CheckConstraint("file_size_bytes >= 0", name="ck_photos_file_size_non_negative"),
         sa.CheckConstraint("sort_index >= 0", name="ck_photos_sort_index_non_negative"),
+        sa.CheckConstraint("revision >= 0", name="ck_photos_revision_non_negative"),
         sa.Index("ix_photos_product_sort", "product_id", "sort_index"),
         sa.Index("ix_photos_status", "status"),
         sa.Index("ix_photos_qr_code", "qr_code"),

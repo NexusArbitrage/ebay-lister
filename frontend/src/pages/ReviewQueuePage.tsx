@@ -22,9 +22,12 @@ import { productApi } from "../api/endpoints";
 import type {
   AiGeneration,
   AiJob,
+  PhotoCropBox,
+  PhotoRotateDegrees,
   ProductDetail,
   ProductListItem,
   ProductPhotosResponse,
+  ProductStatus,
   ReviewQueueCounts,
   StatusHistoryEntry,
 } from "../api/types";
@@ -51,6 +54,15 @@ interface Filters {
 }
 
 const INITIAL_FILTERS: Filters = { status: "DRAFT", q: "", storageBin: "" };
+
+/** Mirrors the backend's `LOCKED_PHOTO_STATUSES`: the photo set is frozen once published. */
+const LOCKED_PHOTO_STATUSES = new Set<ProductStatus>([
+  "PUBLISHING",
+  "PUBLISHED",
+  "SOLD",
+  "ENDED",
+  "ARCHIVED",
+]);
 
 /** Field-level messages the approval endpoint returns under `details.fields`. */
 function fieldErrorsFrom(error: unknown): Record<string, string> {
@@ -380,11 +392,16 @@ export function ReviewQueuePage() {
       try {
         const result = await productApi.excludePhoto(detail.id, photoId);
         applyPhotoSet(result);
-        setNotice(
-          result.promoted_photo_id
-            ? "Photo excluded; the next photo is now primary."
-            : "Photo excluded from the listing.",
-        );
+        if (result.unapproved) {
+          setNotice("Photo excluded. With no listing photos left, the product is back in DRAFT.");
+          await refreshDetail(detail.id);
+        } else {
+          setNotice(
+            result.promoted_photo_id
+              ? "Photo excluded; the next photo is now primary."
+              : "Photo excluded from the listing.",
+          );
+        }
         await refreshList();
       } catch (caught) {
         setError(describeError(caught));
@@ -392,7 +409,7 @@ export function ReviewQueuePage() {
         setBusy(false);
       }
     },
-    [applyPhotoSet, detail, refreshList],
+    [applyPhotoSet, detail, refreshDetail, refreshList],
   );
 
   const restorePhoto = useCallback(
@@ -412,6 +429,71 @@ export function ReviewQueuePage() {
       }
     },
     [applyPhotoSet, detail, refreshList],
+  );
+
+  const rotatePhoto = useCallback(
+    async (photoId: number, degrees: PhotoRotateDegrees) => {
+      if (!detail) return;
+      setBusy(true);
+      setError(null);
+      setNotice(null);
+      try {
+        applyPhotoSet(await productApi.rotatePhoto(detail.id, photoId, degrees));
+        setNotice("Photo rotated.");
+        await refreshList();
+      } catch (caught) {
+        setError(describeError(caught));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applyPhotoSet, detail, refreshList],
+  );
+
+  const cropPhoto = useCallback(
+    async (photoId: number, box: PhotoCropBox) => {
+      if (!detail) return;
+      setBusy(true);
+      setError(null);
+      setNotice(null);
+      try {
+        applyPhotoSet(await productApi.cropPhoto(detail.id, photoId, box));
+        setNotice("Photo cropped.");
+        await refreshList();
+      } catch (caught) {
+        setError(describeError(caught));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applyPhotoSet, detail, refreshList],
+  );
+
+  const deletePhoto = useCallback(
+    async (photoId: number) => {
+      if (!detail) return;
+      setBusy(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const result = await productApi.deletePhoto(detail.id, photoId);
+        applyPhotoSet(result);
+        if (result.unapproved) {
+          setNotice(
+            "Photo deleted. With no listing photos left, the product is back in DRAFT.",
+          );
+          await refreshDetail(detail.id);
+        } else {
+          setNotice("Photo deleted.");
+        }
+        await refreshList();
+      } catch (caught) {
+        setError(describeError(caught));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [applyPhotoSet, detail, refreshDetail, refreshList],
   );
 
   const bulkGenerate = useCallback(async () => {
@@ -573,6 +655,7 @@ export function ReviewQueuePage() {
                 photos={detail.photos}
                 excludedPhotos={detail.excluded_photos}
                 busy={busy}
+                editable={!LOCKED_PHOTO_STATUSES.has(detail.status)}
                 onReorder={(photoIds) => {
                   void reorderPhotos(photoIds);
                 }}
@@ -581,6 +664,15 @@ export function ReviewQueuePage() {
                 }}
                 onRestore={(photoId) => {
                   void restorePhoto(photoId);
+                }}
+                onRotate={(photoId, degrees) => {
+                  void rotatePhoto(photoId, degrees);
+                }}
+                onCrop={(photoId, box) => {
+                  void cropPhoto(photoId, box);
+                }}
+                onDelete={(photoId) => {
+                  void deletePhoto(photoId);
                 }}
               />
               {fieldErrors.photos ? (

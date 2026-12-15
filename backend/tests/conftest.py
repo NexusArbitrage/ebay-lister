@@ -69,6 +69,9 @@ os.environ.update(
         "EBAY_RETRY_BACKOFF_SECONDS": "0",
         "EBAY_REQUEST_TIMEOUT_SECONDS": "5",
         "EBAY_MERCHANT_LOCATION_KEY": "",
+        # Blank so the country derives from the pinned EBAY_US marketplace, never a
+        # developer's .env (e.g. EBAY_MERCHANT_LOCATION_COUNTRY=GB).
+        "EBAY_MERCHANT_LOCATION_COUNTRY": "",
         "EBAY_FULFILLMENT_POLICY_ID": "",
         "EBAY_PAYMENT_POLICY_ID": "",
         "EBAY_RETURN_POLICY_ID": "",

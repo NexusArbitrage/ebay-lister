@@ -329,8 +329,8 @@ def test_excluding_twice_conflicts_and_restore_appends(
     assert restored.photo.is_primary is False  # the current primary kept its place
     detail = listing_service.get_product_detail(db_session, seeded.product_id)
     assert [photo.id for photo in detail.photos] == [photos[0].id, secondary.id]
-    # Appended after the photos that stayed, so the existing ordering is untouched.
-    assert [photo.sort_index for photo in detail.photos] == [photos[0].sort_index, 2]
+    # Appended after the photos that stayed; active indices stay compact 0..n-1.
+    assert [photo.sort_index for photo in detail.photos] == [0, 1]
 
     with pytest.raises(ConflictError) as not_excluded:
         listing_service.restore_photo(db_session, seeded.product_id, secondary.id)

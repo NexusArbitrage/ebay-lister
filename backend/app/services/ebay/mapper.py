@@ -344,11 +344,12 @@ def _policy_hint(field: str) -> str:
 # Images
 # --------------------------------------------------------------------------- #
 def order_photos_for_listing(photos: Iterable[Photo]) -> list[Photo]:
-    """Primary photo first, then the reviewer's order (``sort_index``), de-duplicated."""
-    ordered = sorted(
-        photos,
-        key=lambda photo: (not photo.is_primary, photo.sort_index, photo.id),
-    )
+    """The reviewer's order (``sort_index``), de-duplicated.
+
+    ``sort_index`` is kept compact 0..n-1 with index 0 as the primary photo, so this matches
+    what ``/review`` shows and what the AI provider receives.
+    """
+    ordered = sorted(photos, key=lambda photo: (photo.sort_index, photo.id))
     seen: set[int] = set()
     unique: list[Photo] = []
     for photo in ordered:

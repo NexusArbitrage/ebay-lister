@@ -21,7 +21,10 @@ import type {
   OrphanAssignResponse,
   OrphanListResponse,
   Photo,
+  PhotoCropBox,
+  PhotoDeleteResponse,
   PhotoMutationResponse,
+  PhotoRotateDegrees,
   ProductActionResponse,
   ProductDetail,
   ProductPage,
@@ -264,6 +267,34 @@ export const productApi = {
   restorePhoto: (productId: number, photoId: number): Promise<PhotoMutationResponse> =>
     request<PhotoMutationResponse>(`/products/${productId}/photos/${photoId}/restore`, {
       method: "POST",
+    }),
+
+  /** Rotate the processed pixels clockwise; bumps the photo revision (new media URL). */
+  rotatePhoto: (
+    productId: number,
+    photoId: number,
+    degrees: PhotoRotateDegrees,
+  ): Promise<PhotoMutationResponse> =>
+    request<PhotoMutationResponse>(`/products/${productId}/photos/${photoId}/rotate`, {
+      method: "POST",
+      body: { degrees },
+    }),
+
+  /** Crop the processed pixels to a pixel box of the current image. */
+  cropPhoto: (
+    productId: number,
+    photoId: number,
+    box: PhotoCropBox,
+  ): Promise<PhotoMutationResponse> =>
+    request<PhotoMutationResponse>(`/products/${productId}/photos/${photoId}/crop`, {
+      method: "POST",
+      body: box,
+    }),
+
+  /** Delete the row and its local files; returns the refreshed photo set. */
+  deletePhoto: (productId: number, photoId: number): Promise<PhotoDeleteResponse> =>
+    request<PhotoDeleteResponse>(`/products/${productId}/photos/${photoId}`, {
+      method: "DELETE",
     }),
 
   approve: (productId: number): Promise<ProductActionResponse> =>

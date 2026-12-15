@@ -1,40 +1,53 @@
 /**
  * Photo carousel + curating controls for one draft.
  *
- * Three operations, all of which the backend owns: reorder (which also picks the primary
- * image), exclude a bad shot, and put an excluded shot back. "Set as primary" is just a
- * reorder with the chosen photo first, so there is exactly one code path that decides
+ * Every operation is owned by the backend: reorder (which also picks the primary image),
+ * destructive pixel edits (rotate / crop), delete, exclude and restore. "Set as primary" is
+ * just a reorder with the chosen photo first, so there is exactly one code path that decides
  * `sort_index` / `is_primary` — the invariant that matters when Step 6 builds the
  * `imageUrls` array for eBay.
  *
- * The QR label shot lives in `excludedPhotos` and is shown with a "QR label" tag but no
- * restore button: the backend refuses it, and the UI should not pretend otherwise.
+ * Once the product is published/archived/sold the backend locks the photo set
+ * (`409 PRODUCT_PHOTOS_LOCKED`); `editable={false}` mirrors that by disabling every mutation
+ * control. The QR label shot has no restore, edit or delete button: the backend refuses it,
+ * and the UI should not pretend otherwise.
  */
 
 import { useEffect, useMemo, useState } from "react";
 
 import { productApi } from "../../api/endpoints";
-import type { Photo } from "../../api/types";
+import type { Photo, PhotoCropBox, PhotoRotateDegrees } from "../../api/types";
+import { CropDialog } from "./CropDialog";
 
 interface PhotoCarouselProps {
   photos: Photo[];
   excludedPhotos: Photo[];
   busy?: boolean;
+  /** False while the product status locks the photo set (publishing/published/sold/…). */
+  editable?: boolean;
   onReorder: (photoIds: number[]) => void;
   onExclude: (photoId: number) => void;
   onRestore: (photoId: number) => void;
+  onRotate: (photoId: number, degrees: PhotoRotateDegrees) => void;
+  onCrop: (photoId: number, box: PhotoCropBox) => void;
+  onDelete: (photoId: number) => void;
 }
 
 export function PhotoCarousel({
   photos,
   excludedPhotos,
   busy = false,
+  editable = true,
   onReorder,
   onExclude,
   onRestore,
+  onRotate,
+  onCrop,
+  onDelete,
 }: PhotoCarouselProps) {
   const [selectedId, setSelectedId] = useState<number | null>(photos[0]?.id ?? null);
   const [showExcluded, setShowExcluded] = useState(false);
+  const [cropOpen, setCropOpen] = useState(false);
 
   const all = useMemo(() => [...photos, ...excludedPhotos], [photos, excludedPhotos]);
 
@@ -46,12 +59,43 @@ export function PhotoCarousel({
 
   const selected = all.find((photo) => photo.id === selectedId) ?? null;
 
+  // Switching photos closes any open crop dialog (it edits one specific photo).
+  useEffect(() => {
+    setCropOpen(false);
+  }, [selectedId]);
+
   const makePrimary = (photoId: number) => {
     const rest = photos.filter((photo) => photo.id !== photoId).map((photo) => photo.id);
     onReorder([photoId, ...rest]);
   };
 
+  const moveSelected = (delta: -1 | 1) => {
+    if (!selected) return;
+    const index = photos.findIndex((photo) => photo.id === selected.id);
+    const target = index + delta;
+    if (index < 0 || target < 0 || target >= photos.length) return;
+    const next = photos.map((photo) => photo.id);
+    [next[index], next[target]] = [next[target], next[index]];
+    onReorder(next);
+  };
+
+  const confirmDelete = (photo: Photo) => {
+    const warning = "This removes the local image files and cannot be undone.";
+    if (!window.confirm(`Delete ${photo.filename}? ${warning}`)) return;
+    onDelete(photo.id);
+  };
+
   const thumbnails = showExcluded ? all : photos;
+  const activeIndex = selected
+    ? photos.findIndex((photo) => photo.id === selected.id)
+    : -1;
+  const canEditSelected =
+    editable &&
+    selected !== null &&
+    selected.status !== "EXCLUDED" &&
+    !selected.is_qr_boundary;
+  const canDeleteSelected =
+    editable && selected !== null && !selected.is_qr_boundary;
 
   if (all.length === 0) {
     return (
@@ -84,7 +128,7 @@ export function PhotoCarousel({
             {selected.is_primary ? null : (
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || !editable}
                 onClick={() => makePrimary(selected.id)}
                 className="rounded-md bg-white/95 px-2.5 py-1 text-xs font-medium text-slate-700 shadow-sm ring-1 ring-slate-200 transition-colors hover:bg-white disabled:opacity-50"
               >
@@ -93,7 +137,7 @@ export function PhotoCarousel({
             )}
             <button
               type="button"
-              disabled={busy || photos.length <= 1}
+              disabled={busy || !editable || photos.length <= 1}
               title={photos.length <= 1 ? "A listing needs at least one photo" : undefined}
               onClick={() => onExclude(selected.id)}
               className="rounded-md bg-white/95 px-2.5 py-1 text-xs font-medium text-rose-600 shadow-sm ring-1 ring-rose-200 transition-colors hover:bg-rose-50 disabled:opacity-40"
@@ -106,7 +150,7 @@ export function PhotoCarousel({
           <div className="absolute inset-x-2 bottom-2 flex justify-end">
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !editable}
               onClick={() => onRestore(selected.id)}
               className="rounded-md bg-white/95 px-2.5 py-1 text-xs font-medium text-emerald-700 shadow-sm ring-1 ring-emerald-200 transition-colors hover:bg-emerald-50 disabled:opacity-50"
             >
@@ -115,6 +159,68 @@ export function PhotoCarousel({
           </div>
         ) : null}
       </div>
+
+      {selected && (canEditSelected || canDeleteSelected) ? (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <EditButton
+            disabled={busy || !canEditSelected}
+            onClick={() => onRotate(selected.id, 270)}
+            title="Rotate left 90°"
+          >
+            ↺ Rotate left
+          </EditButton>
+          <EditButton
+            disabled={busy || !canEditSelected}
+            onClick={() => onRotate(selected.id, 90)}
+            title="Rotate right 90°"
+          >
+            ↻ Rotate right
+          </EditButton>
+          <EditButton
+            disabled={busy || !canEditSelected}
+            onClick={() => onRotate(selected.id, 180)}
+            title="Rotate 180°"
+          >
+            180°
+          </EditButton>
+          <EditButton
+            disabled={busy || !canEditSelected}
+            onClick={() => setCropOpen(true)}
+            title="Crop this photo"
+          >
+            Crop
+          </EditButton>
+          <EditButton
+            disabled={busy || !canEditSelected || activeIndex <= 0}
+            onClick={() => moveSelected(-1)}
+            title="Move one place earlier"
+          >
+            ← Move
+          </EditButton>
+          <EditButton
+            disabled={busy || !canEditSelected || activeIndex < 0 || activeIndex >= photos.length - 1}
+            onClick={() => moveSelected(1)}
+            title="Move one place later"
+          >
+            Move →
+          </EditButton>
+          {canDeleteSelected ? (
+            <EditButton
+              disabled={busy}
+              onClick={() => confirmDelete(selected)}
+              title="Delete this photo and its local files"
+              tone="danger"
+            >
+              Delete
+            </EditButton>
+          ) : null}
+        </div>
+      ) : null}
+      {!editable ? (
+        <p className="mt-2 text-xs text-slate-500">
+          Photos are locked once the listing is publishing, published, sold or archived.
+        </p>
+      ) : null}
 
       <div className="mt-3 flex items-center justify-between gap-2">
         <p className="truncate text-xs text-slate-500">
@@ -173,7 +279,49 @@ export function PhotoCarousel({
           );
         })}
       </div>
+      {cropOpen && selected && canEditSelected ? (
+        <CropDialog
+          photo={selected}
+          busy={busy}
+          onCancel={() => setCropOpen(false)}
+          onApply={(box) => {
+            setCropOpen(false);
+            onCrop(selected.id, box);
+          }}
+        />
+      ) : null}
     </div>
+  );
+}
+
+function EditButton({
+  disabled,
+  onClick,
+  title,
+  tone = "default",
+  children,
+}: {
+  disabled: boolean;
+  onClick: () => void;
+  title: string;
+  tone?: "default" | "danger";
+  children: string;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      title={title}
+      className={[
+        "rounded-md bg-white px-2.5 py-1 text-xs font-medium shadow-sm ring-1 transition-colors disabled:opacity-40",
+        tone === "danger"
+          ? "text-rose-600 ring-rose-200 hover:bg-rose-50"
+          : "text-slate-700 ring-slate-200 hover:bg-slate-50",
+      ].join(" ")}
+    >
+      {children}
+    </button>
   );
 }
 

@@ -26,7 +26,8 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.core.paths import DataPaths, get_data_paths
-from app.db.enums import CapturedAtSource
+from app.db.base import utcnow
+from app.db.enums import CapturedAtSource, PhotoStatus
 from app.models.photo import Photo
 
 logger = get_logger("images")
@@ -228,6 +229,149 @@ def _save_jpeg(image: Image.Image, target: Path, quality: int) -> None:
     image.convert("RGB").save(target, format="JPEG", quality=quality, optimize=True)
 
 
+def _write_derivatives(
+    photo: Photo, normalized: Image.Image, *, paths: DataPaths, settings: Settings
+) -> None:
+    """Write the archive copy plus the thumbnail and vision copies from ``normalized``.
+
+    Kept in one place so ingestion and the in-app edits (rotate/crop) always agree on the
+    three-file layout and keep the row's size fields in sync with the archive on disk.
+    """
+    target = processed_file(paths, photo.stored_path)
+    _save_jpeg(normalized, target, settings.photo_jpeg_quality)
+
+    thumbnail_rel = thumbnail_relpath(photo.id)
+    _save_jpeg(
+        _fit(normalized, settings.thumbnail_max_dimension),
+        paths.derived / thumbnail_rel,
+        settings.photo_jpeg_quality,
+    )
+
+    _save_jpeg(
+        _fit(normalized, settings.ai_image_max_dimension),
+        paths.derived / ai_relpath(photo.id),
+        settings.photo_jpeg_quality,
+    )
+
+    photo.width, photo.height = normalized.size
+    photo.file_size_bytes = target.stat().st_size
+    photo.thumbnail_path = thumbnail_rel
+
+
+#: Clockwise degrees → the PIL transpose that produces them. ``ROTATE_90`` is counter-
+#: clockwise in Pillow, so a clockwise quarter turn is ``ROTATE_270``.
+_ROTATION_TRANSPOSE: dict[int, Image.Transpose] = {
+    90: Image.Transpose.ROTATE_270,
+    180: Image.Transpose.ROTATE_180,
+    270: Image.Transpose.ROTATE_90,
+    -90: Image.Transpose.ROTATE_90,
+}
+
+
+def rotate_image(image: Image.Image, degrees: int) -> Image.Image:
+    """Rotate ``image`` clockwise by ``degrees`` (90/180/270/-90) without resampling."""
+    try:
+        mode = _ROTATION_TRANSPOSE[degrees]
+    except KeyError as exc:  # pragma: no cover - guarded by the request schema
+        raise ValueError(f"Unsupported rotation: {degrees}") from exc
+    return image.transpose(mode)
+
+
+def clamp_crop_box(
+    image_size: tuple[int, int], box: tuple[int, int, int, int]
+) -> tuple[int, int, int, int]:
+    """Clamp a ``(left, top, right, bottom)`` box to the image; raise if it ends up empty."""
+    width, height = image_size
+    left, top, right, bottom = box
+    left = min(max(0, left), width)
+    top = min(max(0, top), height)
+    right = min(max(0, right), width)
+    bottom = min(max(0, bottom), height)
+    if right - left < 1 or bottom - top < 1:
+        raise ImageValidationError("The crop box does not overlap the image.")
+    return left, top, right, bottom
+
+
+def transform_processed_photo(
+    photo: Photo,
+    *,
+    rotate_degrees: int | None = None,
+    crop_box: tuple[int, int, int, int] | None = None,
+    paths: DataPaths | None = None,
+    settings: Settings | None = None,
+) -> ProcessedPhoto:
+    """Apply a rotation and/or crop to the archived pixels and rewrite every derivative.
+
+    This is a **destructive in-place rewrite** of ``processed/<SKU>/NN.jpg``: the camera
+    original in the inbox is already gone, so the edit becomes the photo. The row's
+    ``revision`` is bumped, which is what makes the media URL, R2 object key and AI input
+    hash change with the pixels; the source ``sha256`` is left alone because it is the
+    ingestion dedup key and the original bytes never come back.
+
+    Any cached R2 upload is invalidated (``r2_key``/``r2_url``/``r2_uploaded_at`` cleared and
+    ``UPLOADED`` downgraded to ``INGESTED``) so the publisher re-uploads the edited bytes.
+    """
+    paths = paths or get_data_paths()
+    settings = settings or get_settings()
+    source = processed_file(paths, photo.stored_path)
+    if not source.is_file():
+        raise ImageValidationError(f"Archived file for photo {photo.id} is missing: {source}")
+
+    image = validate_and_load_image(source)
+    if rotate_degrees is not None:
+        image = rotate_image(image, rotate_degrees)
+    if crop_box is not None:
+        image = image.crop(clamp_crop_box(image.size, crop_box))
+    normalized = _fit(image, settings.photo_max_dimension)
+
+    _write_derivatives(photo, normalized, paths=paths, settings=settings)
+
+    photo.revision = int(photo.revision or 0) + 1
+    photo.updated_at = utcnow()
+    photo.r2_key = None
+    photo.r2_url = None
+    photo.r2_uploaded_at = None
+    if photo.status is PhotoStatus.UPLOADED:
+        photo.status = PhotoStatus.INGESTED
+
+    logger.debug(
+        "Transformed photo %s → revision %s (%dx%d, rotate=%s, crop=%s)",
+        photo.id,
+        photo.revision,
+        photo.width,
+        photo.height,
+        rotate_degrees,
+        crop_box,
+    )
+    return ProcessedPhoto(
+        stored_path=photo.stored_path,
+        thumbnail_path=photo.thumbnail_path or thumbnail_relpath(photo.id),
+        ai_path=ai_relpath(photo.id),
+        width=photo.width or 0,
+        height=photo.height or 0,
+        file_size_bytes=photo.file_size_bytes,
+    )
+
+
+def remove_photo_files(photo: Photo, *, paths: DataPaths | None = None) -> None:
+    """Best-effort delete of a removed photo's archive copy and both derivatives.
+
+    Local files only — a photo already uploaded to R2 keeps its remote object (the bucket is
+    left untouched on delete); callers only lose the row that referenced it.
+    """
+    paths = paths or get_data_paths()
+    archive = processed_file(paths, photo.stored_path)
+    for candidate in (archive, thumbnail_file(paths, photo.id), ai_file(paths, photo.id)):
+        try:
+            candidate.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:  # pragma: no cover - best effort tidy-up
+            logger.warning("Could not remove photo file %s", candidate)
+    if archive.parent != paths.processed and archive.parent.name == UNASSIGNED_FOLDER:
+        _drop_empty_parent(archive, paths)
+
+
 def process_and_store_photo(
     photo: Photo,
     source: Path,
@@ -258,25 +402,10 @@ def process_and_store_photo(
     target.parent.mkdir(parents=True, exist_ok=True)
     if move_source and source.exists():
         shutil.move(str(source), str(target))
-    _save_jpeg(normalized, target, settings.photo_jpeg_quality)
+    _write_derivatives(photo, normalized, paths=paths, settings=settings)
 
     thumbnail_rel = thumbnail_relpath(photo.id)
-    _save_jpeg(
-        _fit(normalized, settings.thumbnail_max_dimension),
-        paths.derived / thumbnail_rel,
-        settings.photo_jpeg_quality,
-    )
-
     ai_rel = ai_relpath(photo.id)
-    _save_jpeg(
-        _fit(normalized, settings.ai_image_max_dimension),
-        paths.derived / ai_rel,
-        settings.photo_jpeg_quality,
-    )
-
-    photo.width, photo.height = normalized.size
-    photo.file_size_bytes = target.stat().st_size
-    photo.thumbnail_path = thumbnail_rel
 
     logger.debug(
         "Stored photo %s → %s (%dx%d)",
@@ -289,8 +418,8 @@ def process_and_store_photo(
         stored_path=photo.stored_path,
         thumbnail_path=thumbnail_rel,
         ai_path=ai_rel,
-        width=photo.width,
-        height=photo.height,
+        width=normalized.width,
+        height=normalized.height,
         file_size_bytes=photo.file_size_bytes,
     )
 

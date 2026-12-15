@@ -197,6 +197,43 @@ def test_cost_columns_are_guarded_against_negative_pence(engine) -> None:
                 )
 
 
+def test_photo_edit_migration_round_trips(tmp_path) -> None:
+    """``0009`` must upgrade, downgrade cleanly and upgrade again on a fresh database."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "roundtrip.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    def photo_columns() -> set[str]:
+        from sqlalchemy import create_engine
+
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                return {
+                    row[1]
+                    for row in connection.exec_driver_sql("PRAGMA table_info(photos)")
+                }
+        finally:
+            local.dispose()
+
+    command.upgrade(config, "head")
+    assert {"revision", "updated_at"} <= photo_columns()
+
+    command.downgrade(config, "0008")
+    assert not ({"revision", "updated_at"} & photo_columns())
+    assert "id" in photo_columns()
+
+    command.upgrade(config, "head")
+    assert {"revision", "updated_at"} <= photo_columns()
+
+
 def test_migration_seed_is_idempotent(engine, alembic_cfg) -> None:
     """Re-running the migration must not duplicate seed rows."""
     from alembic import command

@@ -10,9 +10,11 @@ Three responsibilities live here, and nowhere else:
 * **Editing** — :func:`update_product` applies only the fields the caller sent, and
   :func:`reorder_photos` owns ``sort_index`` / ``is_primary`` so exactly one photo is ever
   primary.
-* **Photo curation** — :func:`exclude_photo` / :func:`restore_photo` move a photo between
-  ``INGESTED`` and ``EXCLUDED``. Excluding the primary always promotes a successor, because
-  a listing with photos but no primary would make Step 6 send the wrong hero image.
+* **Photo curation** — :func:`exclude_photo` / :func:`restore_photo` / :func:`delete_photo`
+  move a photo between ``INGESTED`` and ``EXCLUDED`` or remove it, and
+  :func:`rotate_photo` / :func:`crop_photo` rewrite the archived pixels in place. All active
+  photos are kept freshly sequenced (``sort_index`` 0..n-1, ``is_primary`` iff index 0) so the
+  review queue, the AI provider and the eBay mapper all read the same order.
 
 Nothing here touches R2, eBay or Gemini: Step 5 is entirely local.
 """
@@ -28,13 +30,14 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
+from app.core.paths import get_data_paths
 from app.db.base import utcnow
 from app.db.enums import PhotoStatus, ProductStatus
 from app.models.ai import AiGeneration
 from app.models.photo import Photo
-from app.models.product import Product
+from app.models.product import Product, ProductStatusHistory
 from app.schemas.product import ProductUpdate
-from app.services import listing_rules, settings_service
+from app.services import image_service, listing_rules, settings_service
 
 DEFAULT_PAGE_SIZE: Final = 25
 MAX_PAGE_SIZE: Final = 200
@@ -42,6 +45,20 @@ MAX_PAGE_SIZE: Final = 200
 #: Photo statuses that belong to the listing. ``EXCLUDED`` and the upload-failure states do
 #: not, which is what makes "at least one photo" a meaningful approval rule.
 ACTIVE_PHOTO_STATUSES: Final = (PhotoStatus.INGESTED, PhotoStatus.UPLOADED)
+
+#: Statuses in which the photo set is frozen: eBay may already hold the image URLs, so a
+#: rotate/crop/delete/reorder would desync the live listing. ``DRAFT``, ``APPROVED`` and
+#: ``PUBLISH_FAILED`` stay editable (a failed publish can be fixed and retried).
+LOCKED_PHOTO_STATUSES: Final = (
+    ProductStatus.PUBLISHING,
+    ProductStatus.PUBLISHED,
+    ProductStatus.SOLD,
+    ProductStatus.ENDED,
+    ProductStatus.ARCHIVED,
+)
+
+#: History reason used when removing the last photo sends an APPROVED product back to DRAFT.
+AUTO_UNAPPROVE_REASON: Final = "All listing photos removed; product returned to DRAFT"
 
 SortKey = Literal["oldest", "newest", "updated", "title", "price"]
 
@@ -117,6 +134,15 @@ class PhotoMutation:
 
     photo: Photo
     promoted: Photo | None = None
+    unapproved: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PhotoDeletion:
+    """Outcome of a delete: the row is gone, so only its id and the status fallout remain."""
+
+    photo_id: int
+    unapproved: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -388,6 +414,7 @@ def active_photos(db: Session, product: Product) -> list[Photo]:
 def reorder_photos(db: Session, product_id: int, photo_ids: list[int]) -> list[Photo]:
     """Replace the listing order; index 0 becomes the primary image."""
     product = get_product(db, product_id)
+    _ensure_photos_editable(product)
     by_id = {photo.id: photo for photo in active_photos(db, product)}
 
     duplicates = sorted(pid for pid, count in Counter(photo_ids).items() if count > 1)
@@ -415,8 +442,13 @@ def reorder_photos(db: Session, product_id: int, photo_ids: list[int]) -> list[P
 
 
 def exclude_photo(db: Session, product_id: int, photo_id: int) -> PhotoMutation:
-    """Drop a photo from the listing, promoting a new primary if it was the primary."""
+    """Drop a photo from the listing, promoting a new primary if it was the primary.
+
+    Excluding the last active photo of an ``APPROVED`` product sends it back to ``DRAFT``
+    (via the shared helper), because an approved listing with no images cannot be published.
+    """
     product = get_product(db, product_id)
+    _ensure_photos_editable(product)
     photo = get_photo(db, product, photo_id)
     if photo.status is PhotoStatus.EXCLUDED:
         raise ConflictError(
@@ -428,8 +460,11 @@ def exclude_photo(db: Session, product_id: int, photo_id: int) -> PhotoMutation:
     was_primary = photo.is_primary
     photo.status = PhotoStatus.EXCLUDED
     photo.is_primary = False
-    promoted = _promote_next_primary(db, product, exclude_id=photo.id) if was_primary else None
-    return PhotoMutation(photo=photo, promoted=promoted)
+    db.flush()
+    remaining = _resequence_active(db, product)
+    promoted = remaining[0] if was_primary and remaining else None
+    unapproved = _auto_unapprove_without_photos(db, product) is not None
+    return PhotoMutation(photo=photo, promoted=promoted, unapproved=unapproved)
 
 
 def restore_photo(db: Session, product_id: int, photo_id: int) -> PhotoMutation:
@@ -439,6 +474,7 @@ def restore_photo(db: Session, product_id: int, photo_id: int) -> PhotoMutation:
     grouping, never a product photo, and letting it in would publish a picture of a label.
     """
     product = get_product(db, product_id)
+    _ensure_photos_editable(product)
     photo = get_photo(db, product, photo_id)
     if photo.is_qr_boundary:
         raise ValidationAppError(
@@ -460,8 +496,87 @@ def restore_photo(db: Session, product_id: int, photo_id: int) -> PhotoMutation:
     )
     photo.status = PhotoStatus.INGESTED
     photo.sort_index = (highest if highest is not None else -1) + 1
-    photo.is_primary = not _has_primary(db, product)
+    photo.is_primary = False
+    db.flush()
+    _resequence_active(db, product)
     return PhotoMutation(photo=photo)
+
+
+def delete_photo(db: Session, product_id: int, photo_id: int) -> PhotoDeletion:
+    """Delete a photo from the product: DB row, local files, and the photo order.
+
+    Deleting the last active photo of an ``APPROVED`` product auto-unapproves it (the
+    ``unapproved`` flag tells the UI). Remote R2 objects are deliberately left untouched —
+    a deleted photo's cloud copy is harmless and the bucket is never mutated from here.
+    """
+    product = get_product(db, product_id)
+    _ensure_photos_editable(product)
+    photo = get_photo(db, product, photo_id)
+    if photo.is_qr_boundary:
+        raise ValidationAppError(
+            "The QR label photo is the grouping marker and cannot be deleted.",
+            code="CANNOT_DELETE_LABEL_PHOTO",
+            details={"product_id": product.id, "photo_id": photo.id},
+        )
+
+    was_active = photo.status in ACTIVE_PHOTO_STATUSES
+    db.delete(photo)
+    db.flush()
+    if was_active:
+        _resequence_active(db, product)
+        unapproved = _auto_unapprove_without_photos(db, product) is not None
+    else:
+        unapproved = False
+
+    try:
+        image_service.remove_photo_files(photo, paths=get_data_paths())
+    except Exception:  # pragma: no cover - file cleanup is best effort
+        image_service.logger.warning("Could not remove local files for photo %s", photo_id)
+    return PhotoDeletion(photo_id=photo_id, unapproved=unapproved)
+
+
+def rotate_photo(db: Session, product_id: int, photo_id: int, degrees: int) -> Photo:
+    """Rotate an active listing photo clockwise by ``degrees`` and bump its revision."""
+    product = get_product(db, product_id)
+    _ensure_photos_editable(product)
+    photo = _get_editable_photo(db, product, photo_id)
+    return _apply_photo_edit(photo, rotate_degrees=degrees)
+
+
+def crop_photo(
+    db: Session,
+    product_id: int,
+    photo_id: int,
+    *,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+) -> Photo:
+    """Crop an active listing photo to ``(x, y, width, height)`` in processed pixels."""
+    product = get_product(db, product_id)
+    _ensure_photos_editable(product)
+    photo = _get_editable_photo(db, product, photo_id)
+    box = (x, y, x + width, y + height)
+    if photo.width and photo.height:
+        try:
+            box = image_service.clamp_crop_box((photo.width, photo.height), box)
+        except image_service.ImageValidationError as exc:
+            raise ValidationAppError(
+                str(exc),
+                code="INVALID_CROP_BOX",
+                details={
+                    "product_id": product.id,
+                    "photo_id": photo.id,
+                    "x": x,
+                    "y": y,
+                    "width": width,
+                    "height": height,
+                    "image_width": photo.width,
+                    "image_height": photo.height,
+                },
+            ) from exc
+    return _apply_photo_edit(photo, crop_box=box)
 
 
 # --------------------------------------------------------------------------- #
@@ -502,46 +617,111 @@ def _count(db: Session, *conditions: ColumnElement[bool]) -> int:
     return int(db.scalar(select(func.count()).select_from(Product).where(*conditions)) or 0)
 
 
-def _has_primary(db: Session, product: Product) -> bool:
-    return (
-        db.scalar(
-            select(Photo.id)
-            .where(
-                Photo.product_id == product.id,
-                Photo.status.in_(ACTIVE_PHOTO_STATUSES),
-                Photo.is_primary.is_(True),
-            )
-            .limit(1)
+def _ensure_photos_editable(product: Product) -> None:
+    """Raise ``409 PRODUCT_PHOTOS_LOCKED`` when the photo set is frozen by publication."""
+    if product.status in LOCKED_PHOTO_STATUSES:
+        raise ConflictError(
+            f"Photos cannot be changed while the product is {product.status.value}.",
+            code="PRODUCT_PHOTOS_LOCKED",
+            details={"product_id": product.id, "status": product.status.value},
         )
-        is not None
-    )
 
 
-def _promote_next_primary(db: Session, product: Product, *, exclude_id: int) -> Photo | None:
-    """Make the first remaining active photo primary; ``None`` when nothing is left."""
-    successor = db.scalar(
-        select(Photo)
+def _resequence_active(db: Session, product: Product) -> list[Photo]:
+    """Order active photos 0..n-1 and make index 0 the one and only primary.
+
+    Every ordering consumer (review queue, ``active_photos``, the AI provider and the eBay
+    mapper) reads ``(sort_index, id)``, so keeping ``is_primary`` equal to "is at index 0"
+    is what makes those views agree. Runs a fresh query, so callers must ``flush()`` first.
+    """
+    ordered = active_photos(db, product)
+    for index, photo in enumerate(ordered):
+        photo.sort_index = index
+        photo.is_primary = index == 0
+    return ordered
+
+
+def _auto_unapprove_without_photos(db: Session, product: Product) -> ProductStatusHistory | None:
+    """Send an ``APPROVED`` product back to ``DRAFT`` once it has no active photos left.
+
+    Shared by :func:`exclude_photo` and :func:`delete_photo`: an approved listing with no
+    image would fail publication, so the status follows the photo set. Returns the history
+    row when a transition happened, ``None`` otherwise.
+    """
+    if product.status is not ProductStatus.APPROVED:
+        return None
+    remaining = db.scalar(
+        select(Photo.id)
         .where(
             Photo.product_id == product.id,
             Photo.status.in_(ACTIVE_PHOTO_STATUSES),
             Photo.is_qr_boundary.is_(False),
-            Photo.id != exclude_id,
         )
-        .order_by(Photo.sort_index, Photo.id)
         .limit(1)
     )
-    if successor is None:
+    if remaining is not None:
         return None
-    successor.is_primary = True
-    return successor
+    # Local import: approval_service imports this module at top level.
+    from app.services import approval_service
+
+    return approval_service.record_status(
+        db, product, ProductStatus.DRAFT, reason=AUTO_UNAPPROVE_REASON
+    )
+
+
+def _get_editable_photo(db: Session, product: Product, photo_id: int) -> Photo:
+    """Fetch a photo that may be rotated/cropped: active listing photos only."""
+    photo = get_photo(db, product, photo_id)
+    if photo.is_qr_boundary:
+        raise ValidationAppError(
+            "The QR label photo is the grouping marker and cannot be edited.",
+            code="CANNOT_EDIT_LABEL_PHOTO",
+            details={"product_id": product.id, "photo_id": photo.id},
+        )
+    if photo.status not in ACTIVE_PHOTO_STATUSES:
+        raise ConflictError(
+            f"Photo {photo_id} is not part of the listing.",
+            code="PHOTO_NOT_ACTIVE",
+            details={"product_id": product.id, "photo_id": photo.id},
+        )
+    return photo
+
+
+def _apply_photo_edit(
+    photo: Photo,
+    *,
+    rotate_degrees: int | None = None,
+    crop_box: tuple[int, int, int, int] | None = None,
+) -> Photo:
+    paths = get_data_paths()
+    if not image_service.processed_file(paths, photo.stored_path).is_file():
+        raise NotFoundError(
+            f"Image file for photo {photo.id} is missing on disk.",
+            code="PHOTO_FILE_MISSING",
+            details={"photo_id": photo.id},
+        )
+    try:
+        image_service.transform_processed_photo(
+            photo, rotate_degrees=rotate_degrees, crop_box=crop_box, paths=paths
+        )
+    except image_service.ImageValidationError as exc:
+        raise ValidationAppError(
+            f"Photo {photo.id} could not be edited: {exc}",
+            code="PHOTO_EDIT_FAILED",
+            details={"photo_id": photo.id},
+        ) from exc
+    return photo
 
 
 __all__ = [
     "ACTIVE_PHOTO_STATUSES",
+    "AUTO_UNAPPROVE_REASON",
     "DEFAULT_PAGE_SIZE",
     "DEFAULT_SORT",
+    "LOCKED_PHOTO_STATUSES",
     "MAX_PAGE_SIZE",
     "SORT_KEYS",
+    "PhotoDeletion",
     "PhotoMutation",
     "ProductDetail",
     "ProductSummary",
@@ -549,6 +729,8 @@ __all__ = [
     "ReviewQueue",
     "active_photos",
     "clean_item_specifics",
+    "crop_photo",
+    "delete_photo",
     "exclude_photo",
     "get_photo",
     "get_product",
@@ -559,6 +741,7 @@ __all__ = [
     "queue_counts",
     "reorder_photos",
     "restore_photo",
+    "rotate_photo",
     "summarise",
     "update_product",
 ]

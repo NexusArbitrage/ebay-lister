@@ -452,7 +452,9 @@ def test_money_value_formats_cents_without_floats() -> None:
 # --------------------------------------------------------------------------- #
 # Images
 # --------------------------------------------------------------------------- #
-def test_image_urls_put_the_primary_first_and_cap_the_list() -> None:
+def test_image_urls_follow_sort_order_and_cap_the_list() -> None:
+    # The review queue keeps sort_index compact with index 0 as primary, so sort_index is
+    # the single source of truth for image order (the is_primary flag is informational).
     photos = [
         _photo(1, sort_index=0),
         _photo(2, sort_index=1, primary=True),
@@ -461,8 +463,8 @@ def test_image_urls_put_the_primary_first_and_cap_the_list() -> None:
     urls = mapper.image_urls(photos, make_settings(ebay_max_images_per_listing=2))
 
     assert urls == [
-        "https://cdn.example.com/ebay/SKU-0001/2.jpg",
         "https://cdn.example.com/ebay/SKU-0001/1.jpg",
+        "https://cdn.example.com/ebay/SKU-0001/2.jpg",
     ]
 
 
