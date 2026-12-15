@@ -21,6 +21,7 @@ from app.models.photo import Photo
 from app.services import ai_service, settings_service
 from app.services.vision import DEFAULT_SEO_RULES, SEO_RULES_KEY, AspectHint, VisionResult
 from app.services.vision.fake import FakeVisionProvider
+from app.services.vision.prompts import PROMPT_VERSION
 from sqlalchemy import func, select
 
 from ai_factory import seed_product
@@ -71,7 +72,7 @@ def test_generate_writes_a_successful_generation(client, inbox: Path) -> None:
     assert outcome.generation.status is AiGenerationStatus.SUCCESS
     assert outcome.generation.triggered_by is AiTrigger.MANUAL
     assert outcome.generation.provider == "fake"
-    assert outcome.generation.prompt_version == "v1"
+    assert outcome.generation.prompt_version == PROMPT_VERSION
     assert outcome.generation.photo_count == 1  # the label shot is EXCLUDED, not usable
     assert outcome.generation.photo_ids is not None
     assert len(outcome.generation.input_hash) == 64

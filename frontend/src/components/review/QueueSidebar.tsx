@@ -5,6 +5,10 @@
  * Each row carries a checkbox for the sticky batch bar, and the four quick-filter chips flip
  * between "missing AI copy", drafts, ready-to-publish and everything without retyping the
  * API filters. Bulk actions themselves live on the page (see `BatchActionBar`).
+ *
+ * Under the count badges sits the one backlog-wide action: "Generate AI for all missing
+ * drafts" works on every DRAFT without AI copy, not just the current page or filter. A row
+ * also shows a small "notes" pill when the seller left Notes for AI on that draft.
  */
 
 import { productApi } from "../../api/endpoints";
@@ -47,6 +51,8 @@ interface QueueSidebarProps {
   onToggleSelect: (productId: number, checked: boolean) => void;
   onToggleSelectPage: (checked: boolean) => void;
   onPageChange: (page: number) => void;
+  /** Backlog-wide: generate AI for every DRAFT without copy (ignores the current filters). */
+  onGenerateAllMissing: () => void;
 }
 
 export function QueueSidebar({
@@ -72,9 +78,11 @@ export function QueueSidebar({
   onToggleSelect,
   onToggleSelectPage,
   onPageChange,
+  onGenerateAllMissing,
 }: QueueSidebarProps) {
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const allSelected = items.length > 0 && items.every((item) => selectedIds.has(item.id));
+  const missingAiCount = counts?.draft_missing_ai_count ?? 0;
 
   return (
     <aside className="flex w-full shrink-0 flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3 lg:w-80">
@@ -87,9 +95,19 @@ export function QueueSidebar({
 
       <div className="grid grid-cols-3 gap-1.5 text-center">
         <Badge label="Drafts" value={counts?.draft_count ?? 0} tone="brand" />
-        <Badge label="No AI" value={counts?.draft_missing_ai_count ?? 0} tone="amber" />
+        <Badge label="No AI" value={missingAiCount} tone="amber" />
         <Badge label="Approved" value={counts?.approved_count ?? 0} tone="emerald" />
       </div>
+
+      <button
+        type="button"
+        disabled={busy || loading || missingAiCount === 0}
+        onClick={onGenerateAllMissing}
+        title="Runs AI generation for every DRAFT without copy — all pages, ignoring search and bin filters"
+        className="w-full rounded-lg border border-amber-200 bg-amber-50 px-2 py-1.5 text-xs font-medium text-amber-800 transition-colors hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-40"
+      >
+        Generate AI for all missing drafts{missingAiCount > 0 ? ` (${missingAiCount})` : ""}
+      </button>
 
       <div className="grid gap-1.5">
         <span className="text-xs font-medium text-slate-600">Quick filter</span>
@@ -220,6 +238,14 @@ export function QueueSidebar({
                       no ai
                     </span>
                   )}
+                  {item.has_notes ? (
+                    <span
+                      title="Has Notes for AI"
+                      className="rounded bg-sky-100 px-1 text-[10px] font-semibold uppercase text-sky-700"
+                    >
+                      notes
+                    </span>
+                  ) : null}
                 </span>
                 <span className="mt-0.5 block truncate text-xs text-slate-500">
                   {item.title ?? "Untitled draft"}

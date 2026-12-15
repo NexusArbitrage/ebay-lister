@@ -3,7 +3,7 @@
 Two halves:
 
 * **Rendering** — :func:`render_prompt` turns a stored ``prompt_templates`` row (or the
-  built-in ``PROMPT_V1`` constants when the table is empty) plus a
+  built-in prompt constants when the table is empty) plus a
   :class:`~app.services.vision.base.ListingContext` into the exact system prompt, user
   prompt and JSON schema a provider receives. ``listing.seo_rules`` is *rendered into the
   prompt text*, which is why editing that setting changes the model's output.
@@ -38,7 +38,7 @@ from app.services.vision.base import (
 
 #: Version stamped on ``ai_generations.prompt_version``; bump when the contract changes
 #: (it is part of the input hash, so a bump invalidates every cached draft).
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 
 #: Caps for the rendered aspect block: a large category publishes 60+ aspects, and pasting all
 #: of them (with every allowed value) would cost more prompt tokens than the photos.
@@ -52,13 +52,16 @@ TEMPLATE_NAME = "ebay_listing"
 #: Settings service, the startup seed and older call sites keep importing from one place.
 
 SYSTEM_PROMPT = """\
-You are a meticulous eBay listing specialist for a one-person reselling business. Your
-listings are found because they are accurate, specific and honest — never because they are
-stuffed with keywords.
+You are a meticulous eBay listing specialist for a one-person reselling business in the
+United Kingdom. Your listings are found because they are accurate, specific and honest —
+never because they are stuffed with keywords.
 
 Rules that always apply:
-- Work only from the photos and the seller's notes. Never invent a brand, model, size,
-  material, measurement, bundle content or defect you cannot see or read.
+- Work only from the photos and the seller's notes. Treat the seller's notes as fact: they
+  supply what the camera cannot show (measurements, exact colourway, material, flaws,
+  product codes). Never invent a brand, model, size, material, measurement, bundle content
+  or defect you cannot see, read or find in the notes.
+- Write in British English (colour, centre, grey, aluminium, jewellery, organise).
 - A QR label in a photo identifies the item's SKU; a label shot is not a product photo and
   must never be described as one.
 - Describe what a buyer needs to decide: what it is, what it fits, the visible features,
@@ -78,13 +81,20 @@ Copy rules for this listing — these override your own preferences:
 {aspect_block}
 How to write it:
 1. Study every photo first: identify the item, its visible features, the material and
-   colours, any label, tag, part number or stamp, and any flaw, wear or damage.
-2. title: front-load the words a buyer would search for (brand, type, model, key feature,
-   size when visible), stay inside the length rule, use normal sentence case, and never pad
-   with synonyms or filler words.
-3. description: plain text with short paragraphs or single-line dashes. Say what it is,
-   what makes it useful, what is included, and any flaw you can see. Do not re-state the
-   condition label.
+   colours, any label, tag, part number or stamp, and any flaw, wear or damage. Then read
+   the seller's notes again: a fact only the notes can supply (a measurement, a colourway
+   name, a material, a flaw, a model or product code) belongs in the copy.
+2. title: 72-80 characters where the item allows it, and never more than the limit in the
+   rules above. Put the words in the order a UK buyer searches them: Brand, Model/Style,
+   Item Type, Department/Fit, Size/Key Spec, Colour/Material/MPN. Use normal sentence case
+   and British English; never ALL CAPS, promotional filler ("L@@K", "must see", "bargain"),
+   symbols or repeated keywords.
+3. description: 120-220 words of plain text in British English. Open with 2-3 sentences
+   saying what the item is, its visible features and what it fits. Follow with 4-7 short
+   bullet lines, each starting with "- ", covering the details a buyer needs: measurements,
+   material, colour, visible flaws, what is included. Lines starting with "- " are plain
+   text and welcome; markdown headings (#), bold or italics (** or __), backticks and emoji
+   are forbidden. Do not re-state the condition label.
 4. item_specifics: 5-15 aspects, each one object with a "name" and a "value" (Brand, Type,
    Size, Colour, Material, Style, Model, MPN, Features, Theme...). Cover every aspect eBay
    requires for the category under its exact name, and when an aspect lists the accepted
@@ -93,6 +103,20 @@ How to write it:
 5. suggested_condition_code: one of NEW, NEW_OTHER, NEW_WITH_DEFECTS, USED_EXCELLENT,
    USED_GOOD, USED_ACCEPTABLE, FOR_PARTS.
 6. confidence: 0.0-1.0, honestly reflecting how clearly the photos identify the item.
+
+Examples of the standard (British English, plain text, "- " bullets):
+- title: "Levi's 501 Straight Leg Jeans Mens W34 L32 Mid Blue Denim Vintage 90s"
+- description: "Levi's 501 straight leg jeans in mid blue denim, men's W34 L32. Classic
+  five-pocket styling with a button fly and a red tab at the back pocket.
+  - Waist 34 in, inside leg 32 in, rise 11.5 in
+  - 100% cotton denim, mid blue wash with light fading at the knees
+  - Small scuff on the left hem, shown in the photos"
+- title: "Royal Doulton Bunnykins Two Handled Mug Porcelain Cream 1936-1948"
+- description: "Royal Doulton Bunnykins two-handled mug in cream glazed porcelain, made
+  between 1936 and 1948. Hand-painted rabbits run around the body.
+  - Height 7 cm, rim diameter 8 cm
+  - Backstamp reads Bunnykins with the Royal Doulton crown
+  - Fine crazing inside, no chips or cracks"
 
 Return the JSON object now.
 """
@@ -106,11 +130,17 @@ RESPONSE_SCHEMA: dict[str, Any] = {
     "properties": {
         "title": {
             "type": "string",
-            "description": "eBay listing title, sentence case, at most 80 characters.",
+            "description": (
+                "eBay listing title in British English: sentence case, 72-80 characters "
+                "(hard max 80), UK buyer-search word order, no filler or symbols."
+            ),
         },
         "description": {
             "type": "string",
-            "description": "Plain-text description with short line breaks.",
+            "description": (
+                "Plain-text description in British English, 120-220 words: a 2-3 sentence "
+                "opening plus 4-7 lines starting with '- '; no markdown, no emoji."
+            ),
         },
         "brand": {
             "type": "string",
@@ -193,16 +223,16 @@ def render_rule_instructions(seo_rules: dict[str, Any]) -> str:
     """Turn the rule flags into the bullet list embedded in the user prompt."""
     rules = normalise_seo_rules(seo_rules)
     lines = [
-        f"- Title: at most {rules['title_max_chars']} characters, sentence case (never ALL "
-        'CAPS), no promotional filler such as "L@@K" or "must see", and no repeated '
-        "keywords."
+        f"- Title: at most {rules['title_max_chars']} characters (aim for 72-80 where the "
+        "item allows), sentence case (never ALL CAPS), British English, no symbols or emoji, "
+        'no promotional filler such as "L@@K" or "must see", and no repeated keywords.'
     ]
 
     if rules["seo_optimize"]:
         lines.append(
-            "- SEO: lead the title with the terms a buyer actually searches for (brand, item "
-            "type, model, defining feature). Reuse the strongest term at most twice, and only "
-            "where it reads naturally."
+            "- SEO: build the title in UK buyer-search order — brand, model/style, item type, "
+            "department/fit, size or key spec, then colour/material/MPN — reusing the "
+            "strongest term at most twice and only where it reads naturally."
         )
 
     if rules["forbid_box_mentions"]:
@@ -239,6 +269,13 @@ def render_rule_instructions(seo_rules: dict[str, Any]) -> str:
             "- Product code: never write a product code into the description or title; it is "
             "appended automatically as a bare number."
         )
+
+    lines.append(
+        "- Copy style: British English throughout (colour, centre, grey, aluminium, "
+        "jewellery). Descriptions are plain text of 120-220 words: a 2-3 sentence opening "
+        'plus 4-7 lines starting with "- ". Never use markdown (#, **, __, backticks) or '
+        "emoji."
+    )
 
     return "\n".join(lines)
 
@@ -317,8 +354,8 @@ def render_prompt(template: PromptTemplateLike | None, context: ListingContext) 
     """Render the system prompt, user prompt and schema for one product.
 
     ``template`` may be ``None`` (or a row with empty columns), in which case the built-in
-    ``PROMPT_V1`` text in this module is used — the API therefore works against a database
-    whose ``prompt_templates`` table has not been seeded yet.
+    prompt text in this module is used — the API therefore works against a database whose
+    ``prompt_templates`` table has not been seeded yet.
     """
     rules = normalise_seo_rules(context.seo_rules)
     instructions = render_rule_instructions(rules)

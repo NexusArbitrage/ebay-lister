@@ -6,9 +6,10 @@ pipeline, a ``PATCH`` handler and the approval gate.
 
 The split is:
 
-* **Sanitising** — :func:`sanitize_listing_copy` rewrites model output (banned words,
-  condition claims, packaging promises, a Condition section nobody asked for, and the bare
-  product-code footer).
+* **Sanitising** — :func:`sanitize_listing_copy` rewrites model output (US spellings to
+  British English, markdown and emoji to plain text, banned words, condition claims,
+  packaging promises, a Condition section nobody asked for, and the bare product-code
+  footer).
 * **Validation** — :func:`listing_copy_errors` returns ``{field: message}`` for a human edit.
   A manual edit is never silently rewritten: the operator is told which term to remove.
 * **Facts** — :func:`notes_report_flaw` decides whether the optional flaw section may exist,
@@ -132,6 +133,64 @@ FLAW_TERMS: Final = (
     "creased",
 )
 
+#: American spellings the model still reaches for, mapped to British English. Whole-word
+#: matching with case kept, so "Color" becomes "Colour" and "COLOR" becomes "COLOUR".
+UK_SPELLING: Final[dict[str, str]] = {
+    "airplane": "aeroplane",
+    "aluminum": "aluminium",
+    "artifact": "artefact",
+    "artifacts": "artefacts",
+    "catalog": "catalogue",
+    "catalogs": "catalogues",
+    "center": "centre",
+    "centers": "centres",
+    "centered": "centred",
+    "centimeter": "centimetre",
+    "centimeters": "centimetres",
+    "color": "colour",
+    "colors": "colours",
+    "colored": "coloured",
+    "coloring": "colouring",
+    "cozy": "cosy",
+    "defense": "defence",
+    "favorite": "favourite",
+    "favorites": "favourites",
+    "fiber": "fibre",
+    "fibers": "fibres",
+    "fiberglass": "fibreglass",
+    "gray": "grey",
+    "grays": "greys",
+    "jewelry": "jewellery",
+    "labeled": "labelled",
+    "labeling": "labelling",
+    "liter": "litre",
+    "liters": "litres",
+    "millimeter": "millimetre",
+    "millimeters": "millimetres",
+    "modeled": "modelled",
+    "modeling": "modelling",
+    "mold": "mould",
+    "molds": "moulds",
+    "molded": "moulded",
+    "mustache": "moustache",
+    "neighbor": "neighbour",
+    "neighbors": "neighbours",
+    "organize": "organise",
+    "organized": "organised",
+    "organizing": "organising",
+    "pajama": "pyjama",
+    "pajamas": "pyjamas",
+    "plow": "plough",
+    "smolder": "smoulder",
+    "specialty": "speciality",
+    "theater": "theatre",
+    "tire": "tyre",
+    "tires": "tyres",
+    "traveled": "travelled",
+    "traveling": "travelling",
+    "woolen": "woollen",
+}
+
 #: Canonical rule set. A missing/partial ``listing.seo_rules`` row falls back here.
 DEFAULT_SEO_RULES: dict[str, Any] = {
     "title_max_chars": DEFAULT_TITLE_MAX_CHARS,
@@ -175,6 +234,26 @@ _SPACE_TIDY_RE = re.compile(r"[ \t]{2,}")
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+_UK_SPELLING_RE = re.compile(
+    r"\b(?:" + "|".join(sorted(UK_SPELLING, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+#: Emoji, pictographs, dingbats, arrows, variation selectors and keycap joiners.
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001f000-\U0001faff"
+    "\U00002600-\U000027bf"
+    "\U00002190-\U000021ff"
+    "\U00002b00-\U00002bff"
+    "\U0000fe00-\U0000fe0f"
+    "\u200d\u20e3"
+    "]"
+)
+_MD_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]*", re.MULTILINE)
+_MD_BULLET_RE = re.compile(r"^[ \t]*[*+\u2022][ \t]+", re.MULTILINE)
+_MD_EMPHASIS_RE = re.compile(r"\*\*|__|~~|`+")
+_MD_UNDERSCORE_EDGE_RE = re.compile(r"(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])")
 
 _FLAW_NOUN = (
     r"(?:flaws?|defects?|damage|marks?|scratches?|stains?|wear|tears?|holes?|cracks?|"
@@ -356,6 +435,49 @@ def _tidy(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def apply_uk_spelling(text: str) -> str:
+    """Rewrite American spellings in *text* to British English, keeping the original case."""
+    if not text:
+        return text
+
+    def replace(match: re.Match[str]) -> str:
+        source = match.group(0)
+        british = UK_SPELLING[source.lower()]
+        if source.isupper():
+            return british.upper()
+        if source[0].isupper():
+            return british[0].upper() + british[1:]
+        return british
+
+    return _UK_SPELLING_RE.sub(replace, text)
+
+
+def strip_markdown_and_emoji(text: str) -> str:
+    """Turn light markdown and emoji into the plain text eBay renders literally.
+
+    ``- `` bullet lines are kept (they are plain text); headings lose their ``#``, emphasis
+    loses its ``**``/``__``/backticks, ``*``/``+``/``•`` bullets become ``- `` and emoji are
+    dropped.
+    """
+    if not text:
+        return text
+    cleaned = _MD_HEADING_RE.sub("", text)
+    cleaned = _MD_BULLET_RE.sub("- ", cleaned)
+    cleaned = _MD_EMPHASIS_RE.sub("", cleaned)
+    cleaned = cleaned.replace("*", "")
+    cleaned = _MD_UNDERSCORE_EDGE_RE.sub("", cleaned)
+    cleaned = _EMOJI_RE.sub("", cleaned)
+    # Stripping symbols and emoji can leave double spaces or a space before punctuation.
+    cleaned = _SPACE_TIDY_RE.sub(" ", cleaned)
+    cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
+    return _tidy(cleaned)
+
+
+def tidy_listing_copy(text: str) -> str:
+    """Plain-text and British-English tidy for model-written copy (never for manual edits)."""
+    return apply_uk_spelling(strip_markdown_and_emoji(text or ""))
+
+
 def _meaningful_words(text: str) -> int:
     return sum(
         1
@@ -519,7 +641,9 @@ def sanitize_listing_copy(
     has_flaw = notes_report_flaw(notes)
     code = (product_code or "").strip()
 
-    cleaned_description = _strip_banned(description or "", banned)
+    # Tidy runs before the banned/condition/code passes so a bare product-code footer stays
+    # the last line and no markdown characters hide a banned word.
+    cleaned_description = _strip_banned(tidy_listing_copy(description or ""), banned)
     if rules["omit_condition_section_unless_flawed"] and not has_flaw:
         cleaned_description = strip_condition_sections(cleaned_description)
     if rules["forbid_condition_words_in_description"]:
@@ -531,7 +655,7 @@ def sanitize_listing_copy(
             cleaned_description, previous_code, code, enabled=True
         )
 
-    cleaned_title = _strip_banned(title or "", banned)
+    cleaned_title = _strip_banned(tidy_listing_copy(title or ""), banned)
     if rules["append_bare_product_code"]:
         cleaned_title = strip_product_code_from_title(cleaned_title, code)
     # Never fall back to the original here: if every word was a guardrail violation, the neutral
@@ -657,6 +781,8 @@ __all__ = [
     "PACKAGING_WORDS",
     "SEO_RULES_KEY",
     "TITLE_HARD_LIMIT",
+    "UK_SPELLING",
+    "apply_uk_spelling",
     "effective_banned_words",
     "has_condition_section",
     "listing_copy_errors",
@@ -665,8 +791,10 @@ __all__ = [
     "sanitize_listing_copy",
     "strip_condition_sections",
     "strip_condition_words",
+    "strip_markdown_and_emoji",
     "strip_packaging_sentences",
     "strip_product_code_from_title",
     "sync_product_code",
+    "tidy_listing_copy",
 ]
 

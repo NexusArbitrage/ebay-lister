@@ -1,9 +1,10 @@
-"""Insert the SEO rules row and the active ``PROMPT_V1`` template.
+"""Insert the SEO rules row and the active built-in prompt template.
 
 The API does this on startup (:func:`prompt_service.ensure_seeded`), so this script exists
 for the headless case — a migrated database that never boots the server, or a deploy where
 seeding must happen before the first request. It is idempotent: running it twice, or after
-the app already seeded, changes nothing.
+the app already seeded, changes nothing. A newer ``PROMPT_VERSION`` is seeded as the active
+row and the previous versions are kept, inactive, for rollback.
 
     python scripts/seed_prompt.py
 """

@@ -12,6 +12,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
+from app.services.listing_rules import (
+    apply_uk_spelling,
+    strip_markdown_and_emoji,
+    tidy_listing_copy,
+)
 from app.services.vision.base import AspectHint, ListingContext, VisionResult
 from app.services.vision.prompts import (
     DEFAULT_SEO_RULES,
@@ -458,3 +463,49 @@ def test_the_bare_product_code_footer_tracks_code_changes() -> None:
     assert "111" not in cleaned.description
     assert cleaned.description.endswith("\n\n222")
     assert cleaned.description.count("222") == 1
+
+
+# --------------------------------------------------------------------------- #
+# v2 copy tidy: plain text + British English
+# --------------------------------------------------------------------------- #
+def test_tidy_listing_copy_turns_markdown_into_plain_british_text() -> None:
+    messy = (
+        "## Vintage Tee\n\n"
+        "**Soft** cotton in a classic gray color with _centre_ seam.\n\n"
+        "* Comfortable fit\n"
+        "* Bold 80s print 👕\n"
+    )
+
+    tidy = tidy_listing_copy(messy)
+
+    assert tidy == (
+        "Vintage Tee\n\n"
+        "Soft cotton in a classic grey colour with centre seam.\n\n"
+        "- Comfortable fit\n"
+        "- Bold 80s print"
+    )
+    # Idempotent: running it again changes nothing.
+    assert tidy_listing_copy(tidy) == tidy
+
+
+def test_uk_spelling_keeps_case_and_leaves_substrings_alone() -> None:
+    assert apply_uk_spelling("Color, COLOR, Center seam.") == "Colour, COLOUR, Centre seam."
+    assert apply_uk_spelling("Colorful character") == "Colorful character"
+    assert strip_markdown_and_emoji("Plain **bold** text 🔥.") == "Plain bold text."
+
+
+def test_enforcement_tidies_model_copy_before_the_code_footer() -> None:
+    draft = result(
+        title="**Vintage** Gray Tee 👕",
+        description="## Details\n\n**Soft** cotton, *gray* color.\n\n* Clean hem\n* No holes",
+    )
+
+    cleaned = enforce_listing_rules(draft, DEFAULT_SEO_RULES, "774920", notes=None)
+
+    assert cleaned.title == "Vintage Grey Tee"
+    assert "*" not in cleaned.title
+    assert "#" not in cleaned.description
+    assert "Soft cotton, grey colour." in cleaned.description
+    assert "- Clean hem" in cleaned.description
+    assert "- No holes" in cleaned.description
+    assert cleaned.description.endswith("\n\n774920")

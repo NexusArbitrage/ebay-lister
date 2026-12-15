@@ -60,6 +60,14 @@ LOCKED_PHOTO_STATUSES: Final = (
 #: History reason used when removing the last photo sends an APPROVED product back to DRAFT.
 AUTO_UNAPPROVE_REASON: Final = "All listing photos removed; product returned to DRAFT"
 
+#: Statuses in which the seller's "Notes for AI" may still be edited. Once the item is
+#: published (or on its way out), the notes that shaped the live copy are frozen with it.
+EDITABLE_NOTES_STATUSES: Final = (
+    ProductStatus.DRAFT,
+    ProductStatus.APPROVED,
+    ProductStatus.PUBLISH_FAILED,
+)
+
 SortKey = Literal["oldest", "newest", "updated", "title", "price"]
 
 #: Accepted ``sort`` values for ``GET /api/v1/products``.
@@ -259,6 +267,21 @@ def queue_counts(db: Session) -> QueueCounts:
     )
 
 
+def missing_ai_products(db: Session) -> list[tuple[int, str]]:
+    """Every ``DRAFT`` product without AI copy, oldest first, across all pages.
+
+    This is the selection behind the bulk "Generate AI for all missing drafts" button: the
+    same predicate as ``draft_missing_ai_count``, returned as ``(product_id, sku_code)`` so
+    the batch result panel can label each row. No filter (search/bin) narrows it.
+    """
+    rows = db.execute(
+        select(Product.id, Product.sku_code)
+        .where(Product.status == ProductStatus.DRAFT, Product.ai_generated_at.is_(None))
+        .order_by(Product.created_at.asc(), Product.id.asc())
+    ).all()
+    return [(int(row[0]), str(row[1])) for row in rows]
+
+
 def get_product_detail(db: Session, product_id: int) -> ProductDetail:
     """The whole review card: columns, ordered photos and the newest AI attempt."""
     product = get_product(db, product_id)
@@ -347,6 +370,17 @@ def update_product(db: Session, product_id: int, patch: ProductUpdate) -> Produc
     """
     product = get_product(db, product_id)
     changes = patch.changes()
+    if "notes" in changes and product.status not in EDITABLE_NOTES_STATUSES:
+        # The editor sends every field on a save, so an *unchanged* notes value rides along
+        # with any other edit to a live listing; only a real change is refused. The unchanged
+        # key is dropped so the locked record is not rewritten.
+        if (changes["notes"] or "").strip() != (product.notes or "").strip():
+            raise ConflictError(
+                "Notes for AI are locked once the product is published or archived.",
+                code="PRODUCT_NOTES_LOCKED",
+                details={"product_id": product.id, "status": product.status.value},
+            )
+        changes.pop("notes")
     if "item_specifics" in changes:
         changes["item_specifics"] = clean_item_specifics(changes["item_specifics"])
 
@@ -727,6 +761,7 @@ __all__ = [
     "AUTO_UNAPPROVE_REASON",
     "DEFAULT_PAGE_SIZE",
     "DEFAULT_SORT",
+    "EDITABLE_NOTES_STATUSES",
     "LOCKED_PHOTO_STATUSES",
     "MAX_PAGE_SIZE",
     "SORT_KEYS",
@@ -746,6 +781,7 @@ __all__ = [
     "get_product_detail",
     "get_review_queue",
     "list_products",
+    "missing_ai_products",
     "normalise_pagination",
     "queue_counts",
     "reorder_photos",

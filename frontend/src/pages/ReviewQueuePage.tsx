@@ -13,6 +13,8 @@
  *   the *stored* draft and report errors for fields the operator already fixed.
  * * **`j` / `k` / `a`.** Keyboard stepping only makes sense with the list, the selection and
  *   the approve action in one place, and it must not fire while a text field has focus.
+ * * **Notes save on blur.** "Notes for AI" is persisted alone — only `notes` is merged back
+ *   into the open detail, so flushing a note never discards an unsaved title or price.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -24,6 +26,7 @@ import type {
   AiJob,
   BatchActionResponse,
   BatchItemResult,
+  MissingAiIdsResponse,
   PhotoCropBox,
   PhotoRotateDegrees,
   ProductDetail,
@@ -54,12 +57,15 @@ import {
   payloadFromForm,
   type ListingForm,
 } from "../components/review/listingForm";
+import { emptyToNull } from "../components/review/reviewOptions";
 
 const PAGE_SIZE = 25;
 const SEARCH_DEBOUNCE_MS = 250;
 const JOB_POLL_MS = 1_500;
 /** `POST /ai/jobs` caps a job at 20 products (`ai_service.MAX_JOB_PRODUCTS`). */
 const AI_JOB_LIMIT = 20;
+/** The backlog-wide AI button asks for confirmation above this many drafts. */
+const AI_CONFIRM_ABOVE = 20;
 const PUBLISH_POLL_MS = 1_500;
 const PUBLISH_POLL_MAX_ATTEMPTS = 200;
 const TERMINAL_RUN_STATUSES = new Set<PublishRunDetail["status"]>([
@@ -99,6 +105,16 @@ const LOCKED_PHOTO_STATUSES = new Set<ProductStatus>([
   "SOLD",
   "ENDED",
   "ARCHIVED",
+]);
+
+/**
+ * Mirrors the backend's `EDITABLE_NOTES_STATUSES`: "Notes for AI" stays editable while the
+ * listing can still change, and freezes once it is live (the API answers 409 after that).
+ */
+const NOTES_EDITABLE_STATUSES = new Set<ProductStatus>([
+  "DRAFT",
+  "APPROVED",
+  "PUBLISH_FAILED",
 ]);
 
 /** Field-level messages the approval endpoint returns under `details.fields`. */
@@ -178,6 +194,9 @@ export function ReviewQueuePage() {
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const [notesSaving, setNotesSaving] = useState(false);
+  /** Product id whose notes-only save just succeeded (drives the subtle "Saved" hint). */
+  const [notesSavedFor, setNotesSavedFor] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   //: Bumped after a mutation so the detail effect re-reads whatever is selected now.
@@ -330,6 +349,7 @@ export function ReviewQueuePage() {
   }, [selectedId, detailVersion]);
 
   const onFormChange = (patch: Partial<ListingForm>) => {
+    if (patch.notes !== undefined) setNotesSavedFor(null);
     setForm((current) => (current ? { ...current, ...patch } : current));
   };
 
@@ -347,6 +367,7 @@ export function ReviewQueuePage() {
       setDetail(updated);
       setForm(formFromProduct(updated));
       setFieldErrors({});
+      setNotesSavedFor(null);
       setNotice("Draft saved.");
       await refreshList();
       refreshBins();
@@ -359,6 +380,53 @@ export function ReviewQueuePage() {
       setSaving(false);
     }
   }, [detail, form, refreshBins, refreshList]);
+
+  /**
+   * Save "Notes for AI" alone, on blur.
+   *
+   * Only `notes` (and `updated_at`) is merged back into the open detail — never the whole
+   * PATCH response through `formFromProduct`, which would throw away unsaved title/price
+   * edits the operator is still typing. Returns `false` when the save failed (or is refused
+   * because the listing is live), so the bulk-AI flush can stop before generating.
+   */
+  const saveNotes = useCallback(async (): Promise<boolean> => {
+    if (!detail || !form) return true;
+    if (!NOTES_EDITABLE_STATUSES.has(detail.status)) return true;
+    const stored = formFromProduct(detail).notes;
+    if (form.notes === stored) return true;
+    const productId = detail.id;
+    setNotesSaving(true);
+    setError(null);
+    try {
+      const updated = await productApi.update(productId, { notes: emptyToNull(form.notes) });
+      const saved = updated.notes ?? "";
+      setDetail((current) =>
+        current === null || current.id !== productId
+          ? current
+          : { ...current, notes: updated.notes, updated_at: updated.updated_at },
+      );
+      // Normalise the trimmed value in the form only when the operator has not typed on.
+      setForm((current) =>
+        current === null || current.notes.trim() !== saved ? current : { ...current, notes: saved },
+      );
+      setNotesSavedFor(productId);
+      await refreshList();
+      return true;
+    } catch (caught) {
+      setError(describeError(caught));
+      return false;
+    } finally {
+      setNotesSaving(false);
+    }
+  }, [detail, form, refreshList]);
+
+  /** Persist any unsaved notes before an action reads the stored row (bulk AI). */
+  const flushNotes = useCallback(async (): Promise<boolean> => {
+    if (!detail || !form) return true;
+    if (!NOTES_EDITABLE_STATUSES.has(detail.status)) return true;
+    if (form.notes === formFromProduct(detail).notes) return true;
+    return saveNotes();
+  }, [detail, form, saveNotes]);
 
   const approve = useCallback(async () => {
     if (!detail) return;
@@ -651,22 +719,31 @@ export function ReviewQueuePage() {
   }, []);
 
   /**
-   * Batch AI: slice the selection into sequential ≤20-item jobs (the backend's per-job cap)
-   * and poll each one to completion before starting the next. "Stop after current batch"
-   * flips `aiStopRef`; the remaining slices are reported as skipped, never silently dropped.
+   * Batch AI: slice a list of product ids into sequential ≤20-item jobs (the backend's
+   * per-job cap) and poll each one to completion before starting the next. "Stop after
+   * current batch" flips `aiStopRef`; the remaining slices are reported as skipped, never
+   * silently dropped.
+   *
+   * Shared by the ticked-selection action and the backlog-wide "Generate AI for all missing
+   * drafts" button, so it takes its ids (and their SKU labels) as arguments. Deliberately a
+   * plain function: both callers are click handlers, so there is nothing to memoise.
    */
-  const runBatchGenerate = useCallback(async () => {
-    if (selectedOrderedIds.length === 0) return;
+  const runBatchAi = async (
+    productIds: number[],
+    skuById: Map<number, string>,
+    title: string,
+    force: boolean,
+  ) => {
+    if (productIds.length === 0) return;
     setBatchBusy("generate");
     setError(null);
     setNotice(null);
     setBatchResult(null);
     aiStopRef.current = false;
     setAiStopping(false);
-    const skuById = new Map(items.map((item) => [item.id, item.sku_code]));
     const slices: number[][] = [];
-    for (let index = 0; index < selectedOrderedIds.length; index += AI_JOB_LIMIT) {
-      slices.push(selectedOrderedIds.slice(index, index + AI_JOB_LIMIT));
+    for (let index = 0; index < productIds.length; index += AI_JOB_LIMIT) {
+      slices.push(productIds.slice(index, index + AI_JOB_LIMIT));
     }
     const results: BatchItemResult[] = [];
     let doneBefore = 0;
@@ -691,15 +768,15 @@ export function ReviewQueuePage() {
           batch,
           batches: slices.length,
           done: doneBefore,
-          total: selectedOrderedIds.length,
+          total: productIds.length,
         });
-        const job = await productApi.createJob(slice, batchForce);
+        const job = await productApi.createJob(slice, force);
         const finished = await pollJob(job.id, (completed) => {
           setAiProgress({
             batch,
             batches: slices.length,
-            done: Math.min(selectedOrderedIds.length, doneBefore + completed),
-            total: selectedOrderedIds.length,
+            done: Math.min(productIds.length, doneBefore + completed),
+            total: productIds.length,
           });
         });
         for (const item of finished.items) {
@@ -729,7 +806,7 @@ export function ReviewQueuePage() {
       const skipped = results.filter((row) => row.outcome === "SKIPPED").length;
       const failed = results.filter((row) => row.outcome === "FAILED").length;
       setBatchResult({
-        title: "Batch AI generation",
+        title,
         result: {
           action: "GENERATE_AI",
           total: results.length,
@@ -751,7 +828,59 @@ export function ReviewQueuePage() {
       setAiProgress(null);
       setAiStopping(false);
     }
-  }, [batchForce, items, reloadDetail, refreshList, selectedOrderedIds]);
+  };
+
+  /** Batch AI for the ticked rows on this page. */
+  const runBatchGenerate = () => {
+    if (selectedOrderedIds.length === 0) return;
+    const skuById = new Map(items.map((item) => [item.id, item.sku_code]));
+    return runBatchAi(selectedOrderedIds, skuById, "Batch AI generation", batchForce);
+  };
+
+  /**
+   * Backlog-wide: every DRAFT without AI copy, across all pages (the sidebar button).
+   *
+   * The set comes from `GET /products/missing-ai/ids`, so the current search/bin filter does
+   * not narrow it — that is the point (it matches the "No AI" count). Above 20 drafts the
+   * operator confirms first; unsaved notes on the open draft are flushed before the jobs run.
+   */
+  const generateAllMissing = async () => {
+    if (batchBusy !== null) return;
+    let selection: MissingAiIdsResponse;
+    try {
+      selection = await productApi.missingAiIds();
+    } catch (caught) {
+      setError(describeError(caught));
+      return;
+    }
+    if (selection.total === 0) {
+      setNotice("Every draft already has AI copy.");
+      return;
+    }
+    if (
+      selection.total > AI_CONFIRM_ABOVE &&
+      !window.confirm(
+        `Generate AI copy for ${selection.total} drafts? It runs in batches of ` +
+          `${AI_JOB_LIMIT} and can take several minutes; use "Stop after current batch" ` +
+          "to pause between batches.",
+      )
+    ) {
+      return;
+    }
+    if (!(await flushNotes())) return;
+    // `sku_by_id` arrives as a JSON object (string keys); the job rows key on the product id.
+    const skuById = new Map<number, string>(
+      Object.entries(selection.sku_by_id).map(([id, sku]): [number, string] => [Number(id), sku]),
+    );
+    // Never force here: every id is a draft without AI copy, so there is nothing to reroll —
+    // and the batch bar's "force" checkbox belongs to the ticked-selection run, not this one.
+    await runBatchAi(
+      selection.product_ids,
+      skuById,
+      `Generate AI for all missing drafts (${selection.total})`,
+      false,
+    );
+  };
 
   const assignPostage = useCallback(async () => {
     if (selectedOrderedIds.length === 0 || presetChoice === "") return;
@@ -937,6 +1066,9 @@ export function ReviewQueuePage() {
           onToggleSelect={toggleSelect}
           onToggleSelectPage={toggleSelectPage}
           onPageChange={setPageNumber}
+          onGenerateAllMissing={() => {
+            void generateAllMissing();
+          }}
         />
 
         <main className="min-w-0 flex-1 space-y-4">
@@ -1008,7 +1140,13 @@ export function ReviewQueuePage() {
                 saving={saving}
                 generating={generating}
                 dirty={dirty}
+                notesEditable={NOTES_EDITABLE_STATUSES.has(detail.status)}
+                notesSaving={notesSaving}
+                notesSaved={notesSavedFor === detail.id}
                 onFormChange={onFormChange}
+                onNotesBlur={() => {
+                  void saveNotes();
+                }}
                 onSave={() => {
                   void save();
                 }}

@@ -24,6 +24,7 @@ from app.schemas.product import (
     BatchApproveRequest,
     BinAssignRequest,
     BinAssignResponse,
+    MissingAiIdsResponse,
     PhotoCropRequest,
     PhotoDeleteResponse,
     PhotoMutationResponse,
@@ -194,6 +195,26 @@ def list_storage_bins(db: DbSession) -> list[str]:
     return bin_service.list_bins(db)
 
 
+@router.get(
+    "/products/missing-ai/ids",
+    response_model=MissingAiIdsResponse,
+    summary="Ids of every DRAFT product still missing AI copy (0 eBay calls)",
+)
+def list_missing_ai_ids(db: DbSession) -> MissingAiIdsResponse:
+    """The bulk "Generate AI for all missing drafts" selection.
+
+    Deliberately global: no search/bin filter and no page size applies, because the queue
+    button works on the whole backlog (the same set the ``No AI`` badge counts). Oldest
+    first, so the batch runs in queue order.
+    """
+    rows = listing_service.missing_ai_products(db)
+    return MissingAiIdsResponse(
+        product_ids=[product_id for product_id, _ in rows],
+        total=len(rows),
+        sku_by_id=dict(rows),
+    )
+
+
 @router.post(
     "/products/bins/assign",
     response_model=BinAssignResponse,
@@ -315,9 +336,11 @@ def update_product(product_id: int, payload: ProductUpdate, db: DbSession) -> Pr
 
     ``storage_bin`` and ``product_code`` are editable in *any* status — including after the
     item is published (plan A3) — because a shelf position changes without the listing
-    changing. Copy fields are checked against the same guardrails the generator enforces; a
-    rejected edit changes nothing and returns ``422 LISTING_COPY_INVALID`` with
-    ``details.fields`` keyed by input name.
+    changing. ``notes`` (the "Notes for AI" field) is editable on ``DRAFT``, ``APPROVED``
+    and ``PUBLISH_FAILED`` only; on a published/sold/ended/archived item it is frozen and
+    returns ``409 PRODUCT_NOTES_LOCKED``. Copy fields are checked against the same
+    guardrails the generator enforces; a rejected edit changes nothing and returns
+    ``422 LISTING_COPY_INVALID`` with ``details.fields`` keyed by input name.
     """
     listing_service.update_product(db, product_id, payload)
     db.commit()

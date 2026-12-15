@@ -11,10 +11,11 @@ from pathlib import Path
 
 import pytest
 from app.db.base import get_session_factory
+from app.models.ai import PromptTemplate
 from app.models.photo import Photo
-from app.services import ai_job_service, ai_service
+from app.services import ai_job_service, ai_service, prompt_service
 from app.services.vision.fake import DEFAULT_PAYLOAD, FakeVisionProvider
-from app.services.vision.prompts import DEFAULT_SEO_RULES
+from app.services.vision.prompts import DEFAULT_SEO_RULES, PROMPT_VERSION, TEMPLATE_NAME
 from sqlalchemy import delete
 
 from ai_factory import seed_product
@@ -51,7 +52,7 @@ def test_generate_drafts_the_listing(client, inbox: Path) -> None:
     assert body["cached"] is False
     assert body["provider_calls"] == 1
     assert body["generation"]["status"] == "SUCCESS"
-    assert body["generation"]["prompt_version"] == "v1"
+    assert body["generation"]["prompt_version"] == PROMPT_VERSION
     assert body["generation"]["result"]["title"].startswith("Vintage Band Graphic T-Shirt")
     assert body["product"]["title"] == body["generation"]["result"]["title"]
     assert body["product"]["category_name"] == "Men's T-Shirts"
@@ -222,7 +223,7 @@ def test_preview_renders_the_prompt_without_calling_the_model(client, inbox: Pat
     assert response.status_code == 200, response.text
     body = response.json()
     assert f"SKU: {seeded.sku_code}" in body["user_prompt"]
-    assert body["prompt_version"] == "v1"
+    assert body["prompt_version"] == PROMPT_VERSION
     assert body["template_name"] == "ebay_listing"
     assert body["seo_rules"] == DEFAULT_SEO_RULES
     assert len(body["photo_ids"]) == 1
@@ -290,8 +291,8 @@ def test_prompt_templates_are_seeded_and_switchable(client) -> None:
     active = body["active_id"]
     assert active is not None
     assert body["items"]
-    assert body["items"][0]["name"] == "ebay_listing"
-    assert body["items"][0]["version"] == "v1"
+    assert body["items"][0]["name"] == TEMPLATE_NAME
+    assert body["items"][0]["version"] == PROMPT_VERSION
     assert body["items"][0]["is_active"] is True
 
     switched = client.put(TEMPLATES, json={"template_id": active})
@@ -300,6 +301,73 @@ def test_prompt_templates_are_seeded_and_switchable(client) -> None:
     assert switched.json()["active_id"] == active
 
     assert client.put(TEMPLATES, json={"template_id": 999_999}).status_code == 404
+
+
+def test_a_new_prompt_version_is_seeded_active_and_the_old_row_survives(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bumping ``PROMPT_VERSION`` activates the new copy; older rows stay, untouched."""
+    with get_session_factory()() as db:
+        current = prompt_service.active_template(db)
+        assert current is not None
+        assert current.version == PROMPT_VERSION
+        current_id = current.id
+        legacy = PromptTemplate(
+            name=TEMPLATE_NAME,
+            version="v1",
+            provider="gemini",
+            system_prompt="hand-edited v1 copy",
+            user_prompt_template="legacy {sku_code}",
+            response_schema={},
+            is_active=False,
+        )
+        db.add(legacy)
+        db.commit()
+        legacy_id = legacy.id
+
+    monkeypatch.setattr(prompt_service, "PROMPT_VERSION", "v99")
+    try:
+        with get_session_factory()() as db:
+            seeded = prompt_service.seed_default_template(db)
+            db.commit()
+            rows = {row.version: row for row in prompt_service.list_templates(db)}
+            active = prompt_service.active_template(db)
+
+        assert seeded.version == "v99"
+        assert active is not None and active.version == "v99"
+        assert rows["v99"].is_active is True
+        assert rows[PROMPT_VERSION].id == current_id
+        assert rows[PROMPT_VERSION].is_active is False
+        assert rows["v1"].id == legacy_id
+        assert rows["v1"].is_active is False
+        assert rows["v1"].system_prompt == "hand-edited v1 copy"
+    finally:
+        # ``prompt_templates`` is not wiped between tests, so put the seeded state back.
+        with get_session_factory()() as db:
+            for row in prompt_service.list_templates(db):
+                if row.id != current_id:
+                    db.delete(row)
+            db.flush()
+            prompt_service.activate_template(db, current_id)
+            db.commit()
+
+
+def test_seeding_never_overwrites_a_hand_edited_template(client) -> None:
+    with get_session_factory()() as db:
+        template = prompt_service.active_template(db)
+        assert template is not None
+        original = template.system_prompt
+        try:
+            template.system_prompt = "Custom hand edit."
+            db.commit()
+            prompt_service.seed_default_template(db)
+            db.commit()
+            active = prompt_service.active_template(db)
+            assert active is not None
+            assert active.system_prompt == "Custom hand edit."
+        finally:
+            template.system_prompt = original
+            db.commit()
 
 
 def remove_photos(product_id: int) -> None:

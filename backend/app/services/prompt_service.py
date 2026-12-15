@@ -1,8 +1,8 @@
 """Seeding and selection of the versioned ``prompt_templates`` rows.
 
-The *text* of ``PROMPT_V1`` lives in :mod:`app.services.vision.prompts`; this module only
-persists it, so swapping a prompt is a data change (edit the row, activate it) rather than a
-deploy. Every function is idempotent — the startup hook and
+The *text* of the built-in prompt lives in :mod:`app.services.vision.prompts`; this module
+only persists it, so swapping a prompt is a data change (edit the row, activate it) rather
+than a deploy. Every function is idempotent — the startup hook and
 ``python scripts/seed_prompt.py`` can both run without side effects.
 """
 
@@ -58,7 +58,13 @@ def active_template(db: Session) -> PromptTemplate | None:
 
 
 def seed_default_template(db: Session) -> PromptTemplate:
-    """Insert ``PROMPT_V1`` when absent and make sure something is active."""
+    """Insert the built-in prompt when absent and make sure something is active.
+
+    A newly seeded version (``PROMPT_VERSION``) becomes the active row and the older rows
+    stay in the table, inactive, so a rollback is one ``activate`` call away. An existing
+    row is never overwritten: a hand-edited template survives a deploy, and a manual
+    rollback to an older version is not undone on the next startup.
+    """
     template = db.scalar(
         select(PromptTemplate).where(
             PromptTemplate.name == TEMPLATE_NAME,
@@ -74,11 +80,15 @@ def seed_default_template(db: Session) -> PromptTemplate:
             system_prompt=SYSTEM_PROMPT,
             user_prompt_template=USER_PROMPT_TEMPLATE,
             response_schema=build_response_schema(),
-            is_active=active_template(db) is None,
+            is_active=True,
         )
+        for other in db.scalars(select(PromptTemplate).where(PromptTemplate.is_active.is_(True))):
+            other.is_active = False
         db.add(template)
         db.flush()
-        logger.info("Seeded prompt template %s (%s)", TEMPLATE_NAME, PROMPT_VERSION)
+        logger.info(
+            "Seeded prompt template %s (%s) as the active version", TEMPLATE_NAME, PROMPT_VERSION
+        )
         return template
 
     if active_template(db) is None:

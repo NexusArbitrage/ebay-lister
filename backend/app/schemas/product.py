@@ -129,6 +129,9 @@ class ProductUpdate(BaseModel):
     #: override so the item inherits the account default again.
     postage_preset: PresetStr | None = None
     fulfillment_policy_id: PolicyIdStr | None = None
+    #: "Notes for AI": facts the camera cannot show (measurements, colourway, material,
+    #: flaws, product code). Fed to the generator as fact, never published verbatim.
+    #: Editable on DRAFT / APPROVED / PUBLISH_FAILED only (409 PRODUCT_NOTES_LOCKED after).
     notes: str | None = None
 
     def changes(self) -> dict[str, Any]:
@@ -167,6 +170,9 @@ class ProductListItem(BaseModel):
     primary_photo_id: int | None = None
 
     ai_generated_at: UtcDatetime | None = None
+    #: ``True`` when the seller left "Notes for AI" on the draft (the sidebar shows a pill;
+    #: the full text is only on ``ProductRead``/``ProductDetail``).
+    has_notes: bool = False
     created_at: UtcDatetime
     updated_at: UtcDatetime
 
@@ -198,6 +204,7 @@ class ProductListItem(BaseModel):
             active_photo_count=active_photo_count,
             primary_photo_id=primary_photo_id,
             ai_generated_at=product.ai_generated_at,
+            has_notes=bool(str(product.notes or "").strip()),
             created_at=product.created_at,
             updated_at=product.updated_at,
         )
@@ -210,6 +217,19 @@ class ProductPage(BaseModel):
     total: int
     page: int
     page_size: int
+
+
+class MissingAiIdsResponse(BaseModel):
+    """Every ``DRAFT`` product without AI copy (``GET /api/v1/products/missing-ai/ids``).
+
+    ``product_ids`` is the bulk-generate selection, oldest first and across all pages;
+    ``sku_by_id`` lets the batch result panel label each row without another round trip.
+    ``total`` is ``len(product_ids)``.
+    """
+
+    product_ids: list[int] = Field(default_factory=list)
+    total: int = 0
+    sku_by_id: dict[int, str] = Field(default_factory=dict)
 
 
 class BinAssignRequest(BaseModel):

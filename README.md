@@ -168,7 +168,8 @@ data/
 |---|---|---|
 | GET | `/api/v1/products` | filter `status`, `q`, `storage_bin` (exact, trimmed/upper-cased), `has_bin` (`false` = unassigned), `has_ai`, `sort`, paginate (archived hidden unless asked for) |
 | GET | `/api/v1/products/{product_id}` | full draft: every column + ordered photos + excluded photos + latest AI attempt |
-| PATCH | `/api/v1/products/{product_id}` | partial edit (`title`, `description`, `brand`, `product_code`, taxonomy, `item_specifics`, price, condition, `storage_bin`, `notes`) |
+| PATCH | `/api/v1/products/{product_id}` | partial edit (`title`, `description`, `brand`, `product_code`, taxonomy, `item_specifics`, price, condition, `storage_bin`, `notes`); `notes` (Notes for AI) is editable on DRAFT/APPROVED/PUBLISH_FAILED only, a real change after that is `409 PRODUCT_NOTES_LOCKED` |
+| GET | `/api/v1/products/missing-ai/ids` | every DRAFT product with no AI copy, across all pages and ignoring search/bin filters → `{product_ids, total, sku_by_id}` (the backlog button's selection) |
 | GET | `/api/v1/products/bins` | distinct storage bins, canonicalised (`UPPER(TRIM(storage_bin))`) and in natural shelf order (`A-2` before `A-10`) |
 | POST | `/api/v1/products/bins/assign` | `{product_ids (1–500), storage_bin}` (`null` clears) → bulk put-away/relocation; all-or-nothing (`404` with `details.missing_ids`), 0 eBay calls, any status |
 | POST | `/api/v1/products/postage-preset/assign` | `{product_ids (1–500), postage_preset}` (`null` clears) → batch parcel class; returns a per-SKU ledger (`SUCCEEDED`/`SKIPPED`/`FAILED` + code/message); skips locked statuses and pinned `fulfillment_policy_id` (`POLICY_PINNED`), 0 eBay calls |
@@ -338,6 +339,10 @@ written twice and the model's raw JSON is always kept for auditing (`raw_respons
 
 * **Prompt = data, not code.** `prompt_templates` holds versioned system/user prompts and
   the response schema; `GET/PUT /ai/prompt-templates` swaps the active one without a deploy.
+  Bumping `PROMPT_VERSION` seeds the new row as the active one and leaves the previous
+  version in place, inactive, so rolling back is one `PUT` (an already-seeded row is never
+  overwritten, so a hand-edited template survives a deploy). Seeding is idempotent: startup,
+  `scripts/seed_prompt.py` and the tests can all run it.
   `listing.seo_rules` is rendered into the prompt *and* enforced afterwards by
   `enforce_listing_rules` (`app/services/listing_rules.py`): the title is clamped to
   `title_max_chars`, banned words are removed as whole words (the hard floor `rep`, `reps`,
@@ -349,6 +354,19 @@ written twice and the model's raw JSON is always kept for auditing (`raw_respons
   at approval/publish time. Manual edits are never silently rewritten: `PATCH /products/{id}`,
   `PATCH /inventory/{id}` and approval return a field-mapped `422 LISTING_COPY_INVALID` naming
   the offending term, while the product-code footer is auto-synced because it is derived data.
+* **v2 copy contract (UK, plain text).** The active prompt (`v2`) asks for titles of 72–80
+  characters (hard cap 80) in a UK slot order, British English throughout, no ALL CAPS or
+  symbols, and descriptions of 120–220 words as plain text with 4–7 `- ` bullets. Model output
+  is then tidied deterministically by `tidy_listing_copy` — light markdown and emoji stripped,
+  `*`/`+`/`•` bullets turned into `- `, US spellings mapped to UK (`color` → `colour`,
+  `center` → `centre`, case kept) — *before* the banned-word, condition and product-code
+  passes, so the bare code footer stays the last line and no markdown hides a banned term.
+  The tidy only touches AI output; manual edits are still validated, never rewritten.
+* **Notes for AI are facts, not copy.** `products.notes` is the free-text field the seller
+  uses for things the camera cannot see (measurements, material, colourway, flaws, code).
+  It is rendered into the prompt as “Seller's notes — treat as fact”, fed to the input hash
+  (so editing it invalidates the cache), and never published verbatim. It is the only thing
+  that can justify a Condition/Flaw section.
 * **Cache on the input hash.** Photos (`id` + hash, in order), notes, product code, prompt
   version and the SEO rules all feed the hash. Re-generating an unchanged product returns the
   stored draft with `cached: true` and costs no call; `{"force": true}` always rerolls, and
@@ -406,6 +424,13 @@ one fully, and approves it for Step 6 to publish. Every call it makes is local.
 * **History is append-only.** Approve, unapprove and archive each write one
   `product_status_history` row with `actor=USER`, which `/products/{id}/history` returns in
   chronological order.
+* **Notes for AI save on their own.** The *Notes for AI* box sits at the top of the editor
+  (the same `products.notes` column the prompt reads). It saves on blur via a notes-only
+  `PATCH /products/{id}` that merges just `notes` (and `updated_at`) into the open detail, so
+  flushing a note never discards a half-typed title or price, and a small "Saved" hint
+  confirms it. Editable on `DRAFT`, `APPROVED` and `PUBLISH_FAILED`; read-only after that
+  (the API answers `409 PRODUCT_NOTES_LOCKED`). List rows carry a `has_notes` flag so the
+  queue can show a `notes` pill without fetching each detail.
 * **AI from the queue.** The editor's *Generate AI / Regenerate* calls
   `POST /products/{id}/generate` (saving unsaved edits first) and the history picker
   re-applies an older draft. The sidebar's four quick-filter chips ("No AI draft", "Drafts",
@@ -415,6 +440,11 @@ one fully, and approves it for Step 6 to publish. Every call it makes is local.
   render the per-SKU ledger (click a SKU to open it); AI runs as sequential ≤20-item
   `POST /ai/jobs` slices with a "Stop after current batch" control; publishing calls
   `POST /publish/run` with the selected ids and `trigger="REVIEW_BATCH"` and polls the run.
+* **Generate all missing drafts.** Under the sidebar counters, *Generate AI for all missing
+  drafts (n)* works the whole backlog: it reads `GET /products/missing-ai/ids` (every DRAFT
+  without AI copy, ignoring the current search/bin filter and page), asks for confirmation
+  when more than 20 items are queued, flushes any open draft notes first, and then runs the
+  same sequential job slices and per-SKU result panel as the batch bar.
 * **Keyboard:** `j` / `k` step through the queue, `a` approves — all ignored while a text
   field has focus, so typing a title never triggers them.
 * `/stats` reports the live per-status counters plus `orphan_photos`, so the dashboard and

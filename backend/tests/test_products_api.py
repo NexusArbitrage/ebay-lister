@@ -10,7 +10,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from app.db.enums import ProductStatus
+from app.models.product import Product
 from app.services import approval_service
+from sqlalchemy.orm import Session
 
 from photo_factory import write_photo
 from product_factory import (
@@ -54,6 +57,35 @@ def test_list_filters_searches_and_paginates(client, inbox: Path) -> None:
 
     binned = client.get(f"{PRODUCTS}?storage_bin=bin-1").json()
     assert [item["id"] for item in binned["items"]] == [first.product_id]
+
+
+def test_missing_ai_ids_lists_every_draft_without_copy(client, inbox: Path) -> None:
+    first = make_product(client, inbox, title="Awaiting AI one", storage_bin="BIN-A1")
+    second = make_product(client, inbox, title="Awaiting AI two")
+    generated = make_product(client, inbox, title="Already drafted")
+    approved = make_product(client, inbox, title="Already approved")
+    assert (
+        client.post(
+            f"{PRODUCTS}/{generated.product_id}/generate", json={"force": False}
+        ).status_code
+        == 200
+    )
+    assert client.post(f"{PRODUCTS}/{approved.product_id}/approve").status_code == 200
+
+    body = client.get(f"{PRODUCTS}/missing-ai/ids").json()
+
+    assert body["product_ids"] == [first.product_id, second.product_id]
+    assert body["total"] == 2
+    assert body["sku_by_id"] == {
+        str(first.product_id): first.sku_code,
+        str(second.product_id): second.sku_code,
+    }
+    # The queue badge counts exactly the same backlog.
+    assert client.get(QUEUE).json()["counts"]["draft_missing_ai_count"] == 2
+
+    # Search and bin filters are irrelevant to the backlog button: it covers every page.
+    filtered = client.get(f"{PRODUCTS}/missing-ai/ids?q=two&storage_bin=BIN-A1&page_size=1")
+    assert filtered.json()["product_ids"] == [first.product_id, second.product_id]
 
 
 def test_has_ai_filter_reflects_generated_copy(client, inbox: Path) -> None:
@@ -324,6 +356,63 @@ def test_review_queue_orders_fifo_and_reports_counts(client, inbox: Path) -> Non
 # --------------------------------------------------------------------------- #
 # Edits
 # --------------------------------------------------------------------------- #
+def _set_status(db: Session, product_id: int, status: ProductStatus) -> None:
+    """Move a product's status directly: publishing needs eBay, this test does not."""
+    product = db.get(Product, product_id)
+    assert product is not None
+    product.status = status
+    db.commit()
+
+
+def test_notes_are_editable_until_published_then_locked(
+    client, inbox: Path, db_session: Session
+) -> None:
+    draft = make_product(client, inbox, title="Draft tee", notes="small repair at the left cuff")
+    bare = make_product(client, inbox, title="No notes tee")
+    published = make_product(client, inbox, title="Published tee", notes="original notes")
+    failed = make_product(client, inbox, title="Failed publish tee")
+    _set_status(db_session, published.product_id, ProductStatus.PUBLISHED)
+    _set_status(db_session, failed.product_id, ProductStatus.PUBLISH_FAILED)
+
+    # ``has_notes`` lets a queue row show its pill without fetching every detail.
+    rows = {row["id"]: row for row in client.get(PRODUCTS).json()["items"]}
+    assert rows[draft.product_id]["has_notes"] is True
+    assert rows[published.product_id]["has_notes"] is True
+    assert rows[bare.product_id]["has_notes"] is False
+
+    # A notes-only PATCH leaves the rest of the draft alone.
+    edited = client.patch(f"{PRODUCTS}/{draft.product_id}", json={"notes": "100% cotton"})
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["notes"] == "100% cotton"
+    assert edited.json()["title"] == "Draft tee"
+    assert edited.json()["price_cents"] == DEFAULT_PRICE_CENTS
+
+    # APPROVED and PUBLISH_FAILED are still editable.
+    assert client.post(f"{PRODUCTS}/{draft.product_id}/approve").status_code == 200
+    approved = client.patch(f"{PRODUCTS}/{draft.product_id}", json={"notes": "freshly cleaned"})
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["notes"] == "freshly cleaned"
+    retried = client.patch(f"{PRODUCTS}/{failed.product_id}", json={"notes": "retry notes"})
+    assert retried.status_code == 200, retried.text
+
+    # The editor sends every field, so an unchanged notes value may ride along with another
+    # edit to a live listing...
+    same_notes = client.patch(
+        f"{PRODUCTS}/{published.product_id}",
+        json={"notes": "original notes", "storage_bin": "BIN-P1"},
+    )
+    assert same_notes.status_code == 200, same_notes.text
+    assert same_notes.json()["storage_bin"] == "BIN-P1"
+
+    # ...but a real change after publishing is a 409 and writes nothing.
+    locked = client.patch(f"{PRODUCTS}/{published.product_id}", json={"notes": "new facts"})
+    assert locked.status_code == 409
+    error = locked.json()["error"]
+    assert error["code"] == "PRODUCT_NOTES_LOCKED"
+    assert error["details"]["status"] == "PUBLISHED"
+    assert detail(client, published.product_id)["notes"] == "original notes"
+
+
 def test_patch_persists_edits_across_a_reload(client, inbox: Path) -> None:
     seeded = make_product(client, inbox)
     before = detail(client, seeded.product_id)
@@ -700,6 +789,7 @@ def test_openapi_lists_the_step_5_routes(client) -> None:
     for suffix in (
         "/products",
         "/products/{product_id}",
+        "/products/missing-ai/ids",
         "/products/postage-preset/assign",
         "/products/approve-batch",
         "/products/{product_id}/photos/order",

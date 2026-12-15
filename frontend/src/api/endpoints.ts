@@ -20,6 +20,7 @@ import type {
   IngestionRunPage,
   LayoutsResponse,
   LocationSyncResponse,
+  MissingAiIdsResponse,
   OrphanAssignRequest,
   OrphanAssignResponse,
   OrphanDeleteResponse,
@@ -297,6 +298,13 @@ export const productApi = {
     request<ReviewQueueResponse>(
       `/review-queue${queryString({ page, page_size: pageSize })}`,
     ),
+
+  /**
+   * Every DRAFT product without AI copy, oldest first and across all pages — the selection
+   * behind the sidebar's "Generate AI for all missing drafts" button.
+   */
+  missingAiIds: (): Promise<MissingAiIdsResponse> =>
+    request<MissingAiIdsResponse>("/products/missing-ai/ids"),
 
   /** Replace the whole order; index 0 becomes the primary image. */
   reorderPhotos: (productId: number, photoIds: number[]): Promise<ProductPhotosResponse> =>

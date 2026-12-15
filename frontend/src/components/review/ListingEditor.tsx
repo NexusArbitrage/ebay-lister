@@ -1,10 +1,12 @@
 /**
  * The listing form: what the operator edits, and the buttons that change its state.
  *
- * Layout follows the order a reviewer actually works in — title, then the long description,
+ * Layout follows the order a reviewer actually works in — "Notes for AI" (the facts the
+ * camera misses, read by the model and never published), then title, the long description,
  * then price/condition/postage/taxonomy, then the physical facts (bin, product code), then
  * aspects. Nothing here calls the API directly: the page owns the requests so that "save
- * before approve" and the keyboard shortcuts have a single implementation.
+ * before approve", the notes save-on-blur and the keyboard shortcuts have a single
+ * implementation.
  */
 
 import type { AiGeneration, ProductDetail, StatusHistoryEntry } from "../../api/types";
@@ -38,7 +40,14 @@ interface ListingEditorProps {
   saving: boolean;
   generating: boolean;
   dirty: boolean;
+  /** `false` once the listing is live: the backend refuses a notes edit (409). */
+  notesEditable: boolean;
+  notesSaving: boolean;
+  /** `true` right after a notes-only save succeeded (the subtle "Saved" hint). */
+  notesSaved: boolean;
   onFormChange: (patch: Partial<ListingForm>) => void;
+  /** Save the notes alone, keeping other unsaved edits in the form. */
+  onNotesBlur: () => void;
   onSave: () => void;
   onApprove: () => void;
   onUnapprove: () => void;
@@ -69,7 +78,11 @@ export function ListingEditor({
   saving,
   generating,
   dirty,
+  notesEditable,
+  notesSaving,
+  notesSaved,
   onFormChange,
+  onNotesBlur,
   onSave,
   onApprove,
   onUnapprove,
@@ -190,6 +203,37 @@ export function ListingEditor({
 
       <section className="rounded-xl border border-slate-200 bg-white p-4">
         <label className="grid gap-1">
+          <span className="flex items-baseline justify-between gap-2 text-xs font-medium text-slate-600">
+            Notes for AI
+            <span className="text-xs font-normal text-emerald-600">
+              {notesSaving ? "Saving…" : notesSaved ? "Saved" : ""}
+            </span>
+          </span>
+          <textarea
+            value={form.notes}
+            disabled={busy}
+            readOnly={!notesEditable}
+            rows={2}
+            placeholder="A flaw on the hem, pit-to-pit 21in, no original box…"
+            onChange={(event) => onFormChange({ notes: event.target.value })}
+            onBlur={onNotesBlur}
+            className={[
+              "rounded-lg border px-3 py-2 text-sm text-slate-900 outline-none focus:ring-2",
+              notesEditable
+                ? "border-slate-300 focus:border-brand-500 focus:ring-brand-100"
+                : "border-slate-200 bg-slate-50 text-slate-500",
+            ].join(" ")}
+          />
+          <span className="text-[11px] font-normal text-slate-400">
+            {notesEditable
+              ? "Facts the camera misses — flaws, measurements, what's included. The AI reads these as true; they are saved on blur and never published."
+              : "Locked — notes on a live listing stay as they were when it was published."}
+          </span>
+        </label>
+      </section>
+
+      <section className="rounded-xl border border-slate-200 bg-white p-4">
+        <label className="grid gap-1">
           <span className="flex items-baseline justify-between text-xs font-medium text-slate-600">
             Title
             <span className={`text-xs tabular-nums ${titleTone}`}>
@@ -275,8 +319,8 @@ export function ListingEditor({
           <FieldError message={fieldErrors.description} />
           <p className="text-[11px] text-slate-400">
             Guardrails remove rep/replica, condition claims and packaging promises. A
-            Condition/Flaw section needs a real flaw in Notes; the product code is added as the
-            last line automatically.
+            Condition/Flaw section needs a real flaw in Notes for AI; the product code is added
+            as the last line automatically.
           </p>
         </div>
       </section>
@@ -489,20 +533,6 @@ export function ListingEditor({
             </span>
           </label>
 
-          <label className="grid gap-1 text-xs font-medium text-slate-600">
-            Notes <span className="font-normal text-slate-400">(internal)</span>
-            <input
-              type="text"
-              value={form.notes}
-              disabled={busy}
-              placeholder="Visible only to you"
-              onChange={(event) => onFormChange({ notes: event.target.value })}
-              className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
-            />
-            <span className="text-[11px] font-normal text-slate-400">
-              Mention a real flaw here to allow a Condition/Flaw section in the description.
-            </span>
-          </label>
         </div>
 
         <div className="mt-3">

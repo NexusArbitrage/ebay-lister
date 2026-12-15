@@ -431,6 +431,8 @@ export interface ProductListItem {
   active_photo_count: number;
   primary_photo_id: number | null;
   ai_generated_at: string | null;
+  /** `true` when the seller left "Notes for AI" on the draft (the full text is on the detail). */
+  has_notes: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -604,6 +606,17 @@ export interface ReviewQueueCounts {
   draft_count: number;
   draft_missing_ai_count: number;
   approved_count: number;
+}
+
+/**
+ * `GET /products/missing-ai/ids` — every DRAFT product still without AI copy, across all
+ * pages and ignoring the queue's search/bin filters (the bulk-generate selection).
+ */
+export interface MissingAiIdsResponse {
+  product_ids: number[];
+  total: number;
+  /** Labels for the batch result panel without another round trip per product. */
+  sku_by_id: Record<number, string>;
 }
 
 export interface ReviewQueueResponse {
