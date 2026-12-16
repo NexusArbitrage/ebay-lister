@@ -73,9 +73,18 @@ interface InventoryKpiBarProps {
   counts: InventoryCounts;
   active: Filter;
   onSelect: (filter: Filter) => void;
+  /** `true` while the table is filtered to Seller Hub content drift. */
+  driftActive?: boolean;
+  onToggleDrift?: () => void;
 }
 
-export function InventoryKpiBar({ counts, active, onSelect }: InventoryKpiBarProps) {
+export function InventoryKpiBar({
+  counts,
+  active,
+  onSelect,
+  driftActive = false,
+  onToggleDrift,
+}: InventoryKpiBarProps) {
   const margin = counts.margin;
   return (
     <div className="grid gap-2">
@@ -139,6 +148,33 @@ export function InventoryKpiBar({ counts, active, onSelect }: InventoryKpiBarPro
           </span>
         ) : null}
       </div>
+
+      {counts.with_drift > 0 || counts.missing_on_ebay > 0 || driftActive ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/40 px-3 py-2 text-xs">
+          <span className="text-[11px] font-medium uppercase tracking-wide text-amber-700">
+            Seller Hub
+          </span>
+          <button
+            type="button"
+            aria-pressed={driftActive}
+            disabled={!onToggleDrift}
+            onClick={onToggleDrift}
+            title="Only listings whose copy differs from eBay (flag-only; use Sync / the drawer to resolve)"
+            className={`rounded-full px-2.5 py-1 text-[11px] font-medium ${
+              driftActive
+                ? "bg-amber-600 text-white"
+                : "bg-white text-amber-800 ring-1 ring-inset ring-amber-200 hover:bg-amber-100"
+            }`}
+          >
+            {counts.with_drift} drifted{driftActive ? " · showing only drifted" : " · show only drifted"}
+          </button>
+          {counts.missing_on_ebay > 0 ? (
+            <span className="rounded-full bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-700">
+              {counts.missing_on_ebay} missing on eBay (grace window)
+            </span>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

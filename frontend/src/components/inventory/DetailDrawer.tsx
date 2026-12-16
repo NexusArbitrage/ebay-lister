@@ -19,6 +19,9 @@ import type {
   InventoryDetail,
   InventoryItem,
   InventoryUpdatePayload,
+  SyncChange,
+  SyncChangeList,
+  SyncChangeResolveAction,
 } from "../../api/types";
 import { ItemSpecificsEditor } from "../review/ItemSpecificsEditor";
 import { MoneyInput } from "../review/MoneyInput";
@@ -95,6 +98,19 @@ function fieldMessages(error: ApiError): string[] {
     .filter((value): value is string => typeof value === "string")
     .map((value) => value.trim())
     .filter((value) => value.length > 0);
+}
+
+/** Short, readable rendering of a change value (string, number or JSON object). */
+function formatChangeValue(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "—";
+  if (typeof value === "string") return value.length > 90 ? `${value.slice(0, 87)}…` : value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  try {
+    const text = JSON.stringify(value);
+    return text.length > 90 ? `${text.slice(0, 87)}…` : text;
+  } catch {
+    return String(value);
+  }
 }
 
 function errorMessage(error: unknown): string {
@@ -234,6 +250,8 @@ function Field({
 export function DetailDrawer({ productId, onClose, onSaved, onEnd, onRefresh }: DetailDrawerProps) {
   const [detail, setDetail] = useState<InventoryDetail | null>(null);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
+  const [changes, setChanges] = useState<SyncChangeList | null>(null);
+  const [changeBusyId, setChangeBusyId] = useState<number | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
@@ -242,9 +260,13 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd, onRefresh }: 
   const load = useCallback(async (id: number) => {
     setLoading(true);
     try {
-      const next = await inventoryApi.get(id);
+      const [next, changeList] = await Promise.all([
+        inventoryApi.get(id),
+        inventoryApi.changes(id),
+      ]);
       setDetail(next);
       setForm(toForm(next));
+      setChanges(changeList);
     } catch (error) {
       setMessage({ tone: "error", text: errorMessage(error) });
     } finally {
@@ -257,6 +279,7 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd, onRefresh }: 
     if (productId === null) {
       setDetail(null);
       setForm(EMPTY_FORM);
+      setChanges(null);
       return;
     }
     setDetail(null);
@@ -337,18 +360,53 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd, onRefresh }: 
     setBusy("sync");
     setMessage(null);
     try {
-      const outcome = await inventoryApi.syncOne(detail.product_id);
+      // Row sync skips the orders feed: 2 calls (item GET + offer lookup), not 3.
+      const outcome = await inventoryApi.syncOne(detail.product_id, { include_orders: false });
       await load(detail.product_id);
+      const notes: string[] = [];
+      if (outcome.conflicts > 0) notes.push(`${outcome.conflicts} conflict(s)`);
+      if (outcome.drift_detected > 0) notes.push(`${outcome.drift_detected} drifted`);
+      if (outcome.missing_listings > 0) notes.push(`${outcome.missing_listings} missing`);
+      if (outcome.skipped.length > 0) {
+        notes.push(outcome.skipped.map((skip) => `skipped (${skip.code})`).join(", "));
+      }
       setMessage({
         tone: outcome.orders_error ? "error" : "ok",
         text:
           `Refreshed in ${outcome.ebay_calls} eBay call(s).` +
+          (notes.length > 0 ? ` ${notes.join("; ")}.` : "") +
           (outcome.orders_error ? ` ${outcome.orders_error}` : ""),
       });
     } catch (error) {
       setMessage({ tone: "error", text: errorMessage(error) });
     } finally {
       setBusy(null);
+    }
+  };
+
+  /** Resolve one open Seller Hub change (Use eBay / Keep mine / Ignore / Mark ended). */
+  const resolveChange = async (change: SyncChange, action: SyncChangeResolveAction) => {
+    if (!detail) return;
+    setChangeBusyId(change.id);
+    setMessage(null);
+    try {
+      const response = await inventoryApi.resolveChange(change.id, action);
+      if (response.item) {
+        setDetail(response.item);
+        setForm(toForm(response.item));
+        onSaved(response.item, response.ebay_calls);
+      }
+      setChanges(await inventoryApi.changes(detail.product_id));
+      setMessage({
+        tone: "ok",
+        text:
+          `${response.message ?? "Resolved."}` +
+          (response.ebay_calls > 0 ? ` (${response.ebay_calls} eBay call(s))` : ""),
+      });
+    } catch (error) {
+      setMessage({ tone: "error", text: errorMessage(error) });
+    } finally {
+      setChangeBusyId(null);
     }
   };
 
@@ -503,6 +561,108 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd, onRefresh }: 
                   </div>
                 ) : null}
               </dl>
+
+              {changes ? (
+                <div className="rounded-lg border border-slate-200 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                      Seller Hub changes
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      {changes.open_count} open · {changes.total} recorded
+                    </span>
+                  </div>
+                  {changes.items.length === 0 ? (
+                    <p className="mt-1 text-[11px] text-slate-400">
+                      No differences recorded yet.
+                    </p>
+                  ) : (
+                    <ul className="mt-2 space-y-1.5">
+                      {[...changes.items]
+                        .sort(
+                          (left, right) =>
+                            (left.resolution === "CONFLICT" ? 0 : 1) -
+                              (right.resolution === "CONFLICT" ? 0 : 1) || left.id - right.id,
+                        )
+                        .map((change) => {
+                          const open = change.resolution === "CONFLICT";
+                          const busyChange = changeBusyId === change.id;
+                          return (
+                            <li
+                              key={change.id}
+                              className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                                open ? "border-amber-200 bg-amber-50/40" : "border-slate-200"
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-medium text-slate-800">
+                                  {change.kind.replace("_", " ").toLowerCase()}
+                                  {change.field
+                                    ? ` · ${change.field.replace("_", " ")}`
+                                    : ""}
+                                </span>
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                                  {change.resolution.replace(/_/g, " ").toLowerCase()}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-slate-500">
+                                eBay:{" "}
+                                <span className="font-mono">
+                                  {formatChangeValue(change.ebay_value)}
+                                </span>{" "}
+                                · local:{" "}
+                                <span className="font-mono">
+                                  {formatChangeValue(change.local_value)}
+                                </span>
+                              </p>
+                              {open ? (
+                                <div className="mt-1.5 flex flex-wrap gap-1">
+                                  {change.kind === "LISTING_MISSING" ? (
+                                    <button
+                                      type="button"
+                                      disabled={busyChange}
+                                      onClick={() => void resolveChange(change, "MARK_ENDED")}
+                                      className="rounded-md bg-brand-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-brand-700 disabled:opacity-40"
+                                    >
+                                      Mark ended
+                                    </button>
+                                  ) : (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={busyChange}
+                                        onClick={() => void resolveChange(change, "PULL_LOCALLY")}
+                                        className="rounded-md bg-brand-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-brand-700 disabled:opacity-40"
+                                      >
+                                        Use eBay
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={busyChange}
+                                        onClick={() => void resolveChange(change, "PUSH_LOCAL")}
+                                        className="rounded-md border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                                      >
+                                        Keep mine
+                                      </button>
+                                    </>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={busyChange}
+                                    onClick={() => void resolveChange(change, "ACKNOWLEDGE")}
+                                    className="rounded-md border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                                  >
+                                    Ignore
+                                  </button>
+                                </div>
+                              ) : null}
+                            </li>
+                          );
+                        })}
+                    </ul>
+                  )}
+                </div>
+              ) : null}
 
               <div className="grid gap-3">
                 <Field label="Title" hint={`${titleLength}/${TITLE_MAX_CHARS} characters`}>

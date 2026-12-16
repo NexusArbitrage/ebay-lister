@@ -27,6 +27,7 @@ import type {
   InventoryRefreshRequest,
   InventorySort,
   InventoryState,
+  InventorySyncRequest,
   InventoryUpdatePayload,
 } from "../api/types";
 import { EmptyState } from "../components/EmptyState";
@@ -40,6 +41,8 @@ import {
   RefreshListingsDialog,
   type RefreshTarget,
 } from "../components/inventory/RefreshListingsDialog";
+import { SellerHubChangesPanel } from "../components/inventory/SellerHubChangesPanel";
+import { SyncDialog, type SyncTarget } from "../components/inventory/SyncDialog";
 import { useStorageBins } from "../hooks/useStorageBins";
 
 const PAGE_SIZE = 25;
@@ -66,6 +69,8 @@ const EMPTY_COUNTS: InventoryCounts = {
   ended: 0,
   sold: 0,
   not_listed: 0,
+  with_drift: 0,
+  missing_on_ebay: 0,
   margin: {
     currency: "GBP",
     items: 0,
@@ -118,13 +123,19 @@ export function InventoryPage() {
   const [state, setState] = useState<InventoryState | "ALL">("ALL");
   const [binFilter, setBinFilter] = useState<string>("");
   const [staleDays, setStaleDays] = useState(0);
+  const [hasDriftOnly, setHasDriftOnly] = useState(false);
   const [sort, setSort] = useState<InventorySort>("updated");
 
   const [busyId, setBusyId] = useState<number | null>(null);
-  const [syncing, setSyncing] = useState(false);
+  const [syncBusy, setSyncBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
+
+  // Two-way Seller Hub sync: the dialog quotes first (0 calls), then executes.
+  const [syncTarget, setSyncTarget] = useState<SyncTarget | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [summaryRunId, setSummaryRunId] = useState<number | null>(null);
 
   // Page-scoped bulk put-away: tick rows, type or pick a bin, move them all in one local write.
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
@@ -165,6 +176,7 @@ export function InventoryPage() {
         storageBin: binFilter && binFilter !== UNASSIGNED_FILTER ? binFilter : undefined,
         hasBin: binFilter === UNASSIGNED_FILTER ? false : undefined,
         staleDays: staleDays > 0 ? staleDays : undefined,
+        hasDrift: hasDriftOnly ? true : undefined,
         sort,
       })
       .then((result) => {
@@ -188,7 +200,7 @@ export function InventoryPage() {
     return () => {
       active = false;
     };
-  }, [page, search, state, binFilter, staleDays, sort, reloadToken]);
+  }, [page, search, state, binFilter, staleDays, hasDriftOnly, sort, reloadToken]);
 
   const inlineUpdate = async (item: InventoryItem, patch: InventoryUpdatePayload) => {
     setBusyId(item.product_id);
@@ -270,26 +282,65 @@ export function InventoryPage() {
   const toggleSelectAll = (selected: boolean) =>
     setSelectedIds(selected ? new Set(items.map((item) => item.product_id)) : new Set());
 
-  const syncAll = async () => {
-    setSyncing(true);
+  const openSyncCatalogue = () => {
+    setSyncError(null);
+    setSyncTarget({
+      includeOrdersDefault: true,
+      label: "Every tracked listing — protected rows are skipped before any eBay call.",
+    });
+  };
+
+  const openSyncForItem = (item: InventoryItem) => {
+    setSyncError(null);
+    setSyncTarget({
+      productIds: [item.product_id],
+      includeOrdersDefault: false,
+      label: `${item.title || item.sku_code} · ${item.sku_code}`,
+    });
+  };
+
+  const openSyncSelected = () => {
+    if (selectedIds.size === 0) return;
+    setSyncError(null);
+    setSyncTarget({
+      productIds: [...selectedIds],
+      includeOrdersDefault: false,
+      label: `Sync ${selectedIds.size} selected listing(s) on this page.`,
+    });
+  };
+
+  const confirmSync = async (payload: InventorySyncRequest) => {
+    setSyncBusy(true);
+    setSyncError(null);
     setMessage(null);
     try {
-      const outcome = await inventoryApi.sync();
+      const outcome = await inventoryApi.sync(payload);
       const degraded = Boolean(outcome.orders_error) || outcome.errors.length > 0;
+      const notes = [
+        `${outcome.products_updated} updated`,
+        `${outcome.listings_updated} listing row(s)`,
+        `${outcome.sold_skus} with sales`,
+        `${outcome.dispatch_units} pick row(s)`,
+      ];
+      if (outcome.conflicts > 0) notes.push(`${outcome.conflicts} conflict(s)`);
+      if (outcome.drift_detected > 0) notes.push(`${outcome.drift_detected} drifted`);
+      if (outcome.missing_listings > 0) notes.push(`${outcome.missing_listings} missing`);
+      if (outcome.skipped.length > 0) notes.push(`${outcome.skipped.length} skipped`);
       setMessage({
         tone: degraded ? "error" : "ok",
         text:
           `Synced ${outcome.products_scanned} item(s) in ${outcome.ebay_calls} eBay call(s) — ` +
-          `${outcome.products_updated} updated, ${outcome.listings_updated} listing row(s), ` +
-          `${outcome.sold_skus} with sales, ${outcome.dispatch_units} pick row(s).` +
+          `${notes.join(", ")}.` +
           (outcome.orders_error ? ` ${outcome.orders_error}` : "") +
           (outcome.errors.length > 0 ? ` ${outcome.errors.join(" ")}` : ""),
       });
+      setSummaryRunId(outcome.run_id);
+      setSyncTarget(null);
       reload();
     } catch (error) {
-      setMessage({ tone: "error", text: errorMessage(error) });
+      setSyncError(errorMessage(error));
     } finally {
-      setSyncing(false);
+      setSyncBusy(false);
     }
   };
 
@@ -393,18 +444,18 @@ export function InventoryPage() {
             <button
               type="button"
               onClick={() => reload()}
-              disabled={loading || syncing}
+              disabled={loading || syncBusy}
               className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
             >
               Refresh
             </button>
             <button
               type="button"
-              onClick={() => void syncAll()}
-              disabled={syncing}
+              onClick={openSyncCatalogue}
+              disabled={syncBusy}
               className="rounded-lg bg-brand-600 px-4 py-1.5 text-sm font-semibold text-white hover:bg-brand-700 disabled:opacity-50"
             >
-              {syncing ? "Syncing…" : "Sync from eBay"}
+              {syncBusy ? "Syncing…" : "Sync from eBay"}
             </button>
           </div>
         }
@@ -413,6 +464,11 @@ export function InventoryPage() {
       <InventoryKpiBar
         counts={counts}
         active={state}
+        driftActive={hasDriftOnly}
+        onToggleDrift={() => {
+          setHasDriftOnly((current) => !current);
+          setPage(1);
+        }}
         onSelect={(filter) => {
           setState(filter);
           setPage(1);
@@ -553,6 +609,15 @@ export function InventoryPage() {
           </button>
           <button
             type="button"
+            disabled={bulkBusy || syncBusy}
+            onClick={openSyncSelected}
+            title="Sync the selected listings (quoted first; no orders feed)"
+            className="rounded-lg border border-brand-300 bg-white px-3 py-1.5 text-xs font-semibold text-brand-700 hover:bg-brand-50 disabled:opacity-50"
+          >
+            Sync selected
+          </button>
+          <button
+            type="button"
             onClick={() => setSelectedIds(new Set())}
             className="ml-auto rounded-lg px-2 py-1 text-xs font-medium text-slate-500 hover:text-slate-800"
           >
@@ -570,6 +635,14 @@ export function InventoryPage() {
           {message.text}
         </p>
       ) : null}
+
+      <SellerHubChangesPanel
+        runId={summaryRunId}
+        labelById={Object.fromEntries(
+          items.map((item) => [item.product_id, `${item.title || item.sku_code} · ${item.sku_code}`]),
+        )}
+        onResolved={reload}
+      />
 
       <section className="mt-4">
         {items.length === 0 ? (
@@ -601,6 +674,7 @@ export function InventoryPage() {
             onOpen={(item) => setSelectedId(item.product_id)}
             onInlineUpdate={(item, patch) => void inlineUpdate(item, patch)}
             onInlineBinUpdate={(item, storageBin) => void inlineBinUpdate(item, storageBin)}
+            onSync={openSyncForItem}
             onEnd={(item) => {
               setEndError(null);
               setEndTarget(item);
@@ -674,6 +748,19 @@ export function InventoryPage() {
             setRefreshError(null);
           }}
           onConfirm={(payload) => void confirmRefresh(payload)}
+        />
+      ) : null}
+
+      {syncTarget ? (
+        <SyncDialog
+          target={syncTarget}
+          busy={syncBusy}
+          error={syncError}
+          onCancel={() => {
+            setSyncTarget(null);
+            setSyncError(null);
+          }}
+          onConfirm={(payload) => void confirmSync(payload)}
         />
       ) : null}
     </>

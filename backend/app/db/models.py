@@ -13,6 +13,8 @@ from app.models.ebay import (
     EbayCategorySuggestion,
     EbayNotification,
     EbayPolicy,
+    InventorySyncRun,
+    ListingSyncChange,
     ProductListing,
 )
 from app.models.ingestion import IngestionRun
@@ -43,6 +45,8 @@ MODEL_TABLES: tuple[str, ...] = (
     EbayNotification.__tablename__,
     AppSetting.__tablename__,
     DispatchUnit.__tablename__,
+    InventorySyncRun.__tablename__,
+    ListingSyncChange.__tablename__,
 )
 
 __all__ = [
@@ -56,6 +60,8 @@ __all__ = [
     "EbayNotification",
     "EbayPolicy",
     "IngestionRun",
+    "InventorySyncRun",
+    "ListingSyncChange",
     "MODEL_TABLES",
     "Photo",
     "Product",

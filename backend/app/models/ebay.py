@@ -17,6 +17,11 @@ from app.db.enums import (
     ListingFormat,
     NotificationProcessStatus,
     OfferStatus,
+    SyncChangeKind,
+    SyncChangeResolution,
+    SyncRunStatus,
+    SyncScope,
+    SyncTrigger,
     enum_type,
 )
 
@@ -192,6 +197,13 @@ class ProductListing(Base):
     last_synced_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     #: Why the last refresh of *this* row could not complete (the run itself keeps going).
     last_sync_error: Mapped[str | None] = mapped_column(sa.Text)
+    #: Seller Hub content fields that no longer match eBay (title/description/aspects/…).
+    #: Flag-only by default: sync never overwrites copy without an explicit pull.
+    drift_fields: Mapped[list[str] | None] = mapped_column(sa.JSON)
+    #: When the current drift was first detected (``None`` when the listing is in step).
+    drift_detected_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    #: When eBay stopped answering for a still-published listing. Cleared if it reappears.
+    missing_on_ebay_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     raw: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
     created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -216,6 +228,115 @@ class ProductListing(Base):
         sa.Index("ix_product_listings_ebay_listing_id", "ebay_listing_id"),
         #: The inventory list filters on this column (live / ended / sold).
         sa.Index("ix_product_listings_offer_status", "offer_status"),
+    )
+
+
+class InventorySyncRun(Base):
+    """One inventory sync audit row — what was read, what changed and what it cost."""
+
+    __tablename__ = "inventory_sync_runs"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    scope: Mapped[SyncScope] = mapped_column(
+        enum_type(SyncScope, "ck_inventory_sync_runs_scope"),
+        nullable=False,
+        default=SyncScope.CATALOGUE,
+        server_default=SyncScope.CATALOGUE.value,
+    )
+    triggered_by: Mapped[SyncTrigger] = mapped_column(
+        enum_type(SyncTrigger, "ck_inventory_sync_runs_triggered_by"),
+        nullable=False,
+        default=SyncTrigger.MANUAL,
+        server_default=SyncTrigger.MANUAL.value,
+    )
+    status: Mapped[SyncRunStatus] = mapped_column(
+        enum_type(SyncRunStatus, "ck_inventory_sync_runs_status"),
+        nullable=False,
+        default=SyncRunStatus.RUNNING,
+        server_default=SyncRunStatus.RUNNING.value,
+    )
+    marketplace_id: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    #: Set for a single-row run; ``requested_ids`` carries the selected ids.
+    product_id: Mapped[int | None] = mapped_column(sa.Integer)
+    requested_ids: Mapped[list[int] | None] = mapped_column(sa.JSON)
+    products_scanned: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    products_updated: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    listings_updated: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    skipped: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    conflicts: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    drift_detected: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    missing_listings: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    changes_recorded: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    ebay_calls: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    orders_error: Mapped[str | None] = mapped_column(sa.Text)
+    errors: Mapped[list[str] | None] = mapped_column(sa.JSON)
+    started_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+
+    __table_args__ = (
+        sa.Index("ix_inventory_sync_runs_started_at", "started_at"),
+        sa.Index("ix_inventory_sync_runs_status", "status"),
+    )
+
+
+class ListingSyncChange(Base):
+    """One Seller Hub difference for one listing, with the conflict-resolution audit trail."""
+
+    __tablename__ = "listing_sync_changes"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    sync_run_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("inventory_sync_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    product_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("products.id", ondelete="CASCADE"), nullable=False
+    )
+    listing_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("product_listings.id", ondelete="SET NULL"), nullable=True
+    )
+    kind: Mapped[SyncChangeKind] = mapped_column(
+        enum_type(SyncChangeKind, "ck_listing_sync_changes_kind"), nullable=False
+    )
+    #: The drifted field for CONTENT rows (``title``, ``description``, …), else ``None``.
+    field: Mapped[str | None] = mapped_column(sa.String(64))
+    #: The value eBay reported, and the local value it was compared against.
+    ebay_value: Mapped[Any] = mapped_column(sa.JSON)
+    local_value: Mapped[Any] = mapped_column(sa.JSON)
+    resolution: Mapped[SyncChangeResolution] = mapped_column(
+        enum_type(SyncChangeResolution, "ck_listing_sync_changes_resolution"),
+        nullable=False,
+        default=SyncChangeResolution.CONFLICT,
+        server_default=SyncChangeResolution.CONFLICT.value,
+    )
+    message: Mapped[str | None] = mapped_column(sa.Text)
+    resolved_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime, nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+    __table_args__ = (
+        sa.Index("ix_listing_sync_changes_product_resolution", "product_id", "resolution"),
+        sa.Index("ix_listing_sync_changes_run", "sync_run_id"),
+        sa.Index("ix_listing_sync_changes_kind", "kind"),
     )
 
 

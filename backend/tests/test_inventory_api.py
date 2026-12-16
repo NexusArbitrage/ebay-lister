@@ -1023,4 +1023,126 @@ def test_pick_on_an_unknown_unit_is_a_404(client) -> None:
     assert response.json()["error"]["code"] == "NOT_FOUND"
 
 
+# --------------------------------------------------------------------------- #
+# Two-way Seller Hub sync: estimate, scopes, runs and change resolution
+# --------------------------------------------------------------------------- #
+def test_sync_estimate_is_zero_calls_and_reports_the_call_shape(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    _published(client, inbox, 1)
+    before = len(fake.requests)
+
+    response = client.post(f"{INVENTORY}/sync/estimate", json={})
+
+    assert response.status_code == 200, response.text
+    assert len(fake.requests) == before
+    body = response.json()
+    assert body["scope"] == "CATALOGUE"
+    assert body["eligible"] == 1
+    assert body["skipped"] == 0
+    assert (body["inventory_calls"], body["offer_lookups"], body["orders_calls"]) == (1, 1, 1)
+    assert body["ebay_calls"] == 3
+
+    without_orders = client.post(
+        f"{INVENTORY}/sync/estimate", json={"include_orders": False}
+    )
+    assert without_orders.status_code == 200, without_orders.text
+    assert without_orders.json()["orders_calls"] == 0
+    assert without_orders.json()["ebay_calls"] == 2
+    assert len(fake.requests) == before
+
+
+def test_sync_one_without_orders_costs_two_calls_and_records_a_run(
+    client, inbox, ebay
+) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    _ebay_state(fake, sku, quantity=3)
+
+    response = client.post(
+        f"{INVENTORY}/{product_id}/sync", json={"include_orders": False}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["scope"] == "SINGLE"
+    assert body["ebay_calls"] == 2
+    assert body["run_id"] is not None
+    assert fake.count(ORDERS_PATH) == 0
+    assert _item(client, product_id)["quantity"] == 3
+
+    runs = client.get(f"{INVENTORY}/sync/runs")
+    assert runs.status_code == 200, runs.text
+    page = runs.json()
+    assert page["total"] >= 1
+    assert page["items"][0]["id"] == body["run_id"]
+    assert page["items"][0]["scope"] == "SINGLE"
+    assert page["items"][0]["status"] == "COMPLETED"
+
+    detail = client.get(f"{INVENTORY}/sync/runs/{body['run_id']}")
+    assert detail.status_code == 200, detail.text
+    kinds = {(row["kind"], row["resolution"]) for row in detail.json()["changes"]}
+    assert ("QUANTITY", "APPLIED_FROM_EBAY") in kinds
+
+
+def test_sync_change_summary_and_resolution_over_http(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    _ebay_state(fake, sku, quantity=2)
+
+    synced = client.post(f"{INVENTORY}/sync", json={"include_orders": False})
+    assert synced.status_code == 200, synced.text
+    assert synced.json()["drift_detected"] == 1
+
+    drifted = client.get(INVENTORY, params={"has_drift": "true"})
+    assert drifted.status_code == 200, drifted.text
+    assert drifted.json()["total"] == 1
+    assert drifted.json()["counts"]["with_drift"] == 1
+    row = drifted.json()["items"][0]
+    assert "title" in row["drift_fields"]
+    assert row["has_drift"] is True
+
+    changes = client.get(f"{INVENTORY}/{product_id}/changes")
+    assert changes.status_code == 200, changes.text
+    body = changes.json()
+    assert body["open_count"] >= 1
+    title_change = next(
+        change
+        for change in body["items"]
+        if change["kind"] == "CONTENT"
+        and change["field"] == "title"
+        and change["resolution"] == "CONFLICT"
+    )
+
+    resolved = client.post(
+        f"{INVENTORY}/changes/{title_change['id']}/resolve",
+        json={"action": "ACKNOWLEDGE"},
+    )
+
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["change"]["resolution"] == "ACKNOWLEDGED"
+    assert resolved.json()["ebay_calls"] == 0
+    assert "title" not in resolved.json()["item"]["drift_fields"]
+
+    after = client.get(INVENTORY, params={"has_drift": "true"})
+    assert after.json()["total"] == 0
+
+
+def test_sync_policy_setting_is_editable_from_the_api(client) -> None:
+    response = client.put(
+        "/api/v1/settings/ebay.sync_policy",
+        json={
+            "value": {
+                "auto_pull_content": False,
+                "auto_end_missing": True,
+                "missing_grace_minutes": 30,
+            }
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["value"]["missing_grace_minutes"] == 30
+
+
 

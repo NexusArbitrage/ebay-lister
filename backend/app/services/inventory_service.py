@@ -185,6 +185,26 @@ class InventoryRow:
         """``True`` when a refresh withdrew the offer and never republished (see the helper)."""
         return refresh_pending(self.product, self.listing)
 
+    @property
+    def drift_fields(self) -> list[str]:
+        """Seller Hub content fields that no longer match eBay (empty when in step)."""
+        if self.listing is None:
+            return []
+        raw = self.listing.drift_fields
+        return [str(field) for field in raw] if isinstance(raw, list) else []
+
+    @property
+    def has_drift(self) -> bool:
+        return bool(self.drift_fields)
+
+    @property
+    def missing_on_ebay_at(self) -> datetime | None:
+        return self.listing.missing_on_ebay_at if self.listing is not None else None
+
+    @property
+    def missing_on_ebay(self) -> bool:
+        return self.missing_on_ebay_at is not None
+
 
 @dataclass(frozen=True, slots=True)
 class InventoryEditOutcome:
@@ -343,6 +363,7 @@ def list_inventory(
     storage_bin: str | None = None,
     has_bin: bool | None = None,
     stale_days: int | None = None,
+    has_drift: bool | None = None,
     sort: str = DEFAULT_SORT,
     page: int = 1,
     page_size: int = DEFAULT_PAGE_SIZE,
@@ -367,6 +388,7 @@ def list_inventory(
             storage_bin=storage_bin,
             has_bin=has_bin,
             stale_days=stale_days,
+            has_drift=has_drift,
         )
     ]
     ordered = _sorted(matching, sort)
@@ -460,6 +482,8 @@ def _counts(rows: list[InventoryRow], *, margin: pricing.MarginSummary) -> Inven
         ended=tally[STATE_ENDED],
         sold=tally[STATE_SOLD],
         not_listed=tally[STATE_NOT_LISTED],
+        with_drift=sum(1 for row in rows if row.has_drift),
+        missing_on_ebay=sum(1 for row in rows if row.missing_on_ebay),
         margin=MarginSummaryRead.model_validate(margin),
     )
 
@@ -472,9 +496,14 @@ def _matches(
     storage_bin: str | None = None,
     has_bin: bool | None = None,
     stale_days: int | None = None,
+    has_drift: bool | None = None,
 ) -> bool:
-    """State, bin and staleness filters plus a search over the fields an operator scans."""
+    """State, bin, staleness and drift filters plus a search over the fields an operator scans."""
     if state and state != "ALL" and row.state != state:
+        return False
+    if has_drift is True and not row.has_drift:
+        return False
+    if has_drift is False and row.has_drift:
         return False
     if stale_days is not None:
         # ``LIVE`` only — an ended or out-of-stock row is not stock a refresh would act on

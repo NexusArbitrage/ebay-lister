@@ -223,6 +223,10 @@ class Settings(BaseSettings):
     #: pull-only: eBay is read when the operator presses Sync, never on a timer, so an idle app
     #: spends no metered calls. Any positive value starts :mod:`app.workers.ebay_sync`.
     ebay_background_sync_minutes: int = 0
+    #: How many minutes a listing that disappeared from eBay stays flagged before the sync
+    #: auto-marks it ``ENDED``. This is the fallback for the editable
+    #: ``app_settings['ebay.sync_policy'].missing_grace_minutes`` value.
+    ebay_sync_missing_grace_minutes: int = 60
 
     # --- Cloudflare R2 ---------------------------------------------------
     r2_account_id: str = ""

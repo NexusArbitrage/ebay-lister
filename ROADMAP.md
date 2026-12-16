@@ -93,6 +93,23 @@ are additive. Each priority is independently shippable and independently testabl
       (`refresh_pending`), so the next run resumes at stage 2 with no second withdraw call; the
       test fake enforces withdraw-before-repricing (`25109`) and republish listing ids (`-2`).
 
+- [x] **P8 — Two-way Seller Hub sync (manual eBay edits reconcile back):** Reconcile price,
+      quantity, externally ended offers, content drift and missing listings back into
+      `products` + `product_listings` with conflict safety and an audit trail. — shipped as
+      migration `0013_seller_hub_sync` (`inventory_sync_runs`, `listing_sync_changes`,
+      `product_listings.drift_fields`/`drift_detected_at`/`missing_on_ebay_at`,
+      `app_settings['ebay.sync_policy']`), the two-way `sync_inventory()` in
+      `app/services/inventory_sync.py` (catalogue / selected ≤25 / single scopes, app-linked
+      offer lookups with `include_untracked` opt-in, `include_orders` toggle, 0-call
+      `skipped[]` codes, 3-way price/quantity merge, flag-only content drift with optional
+      `auto_pull_content`, external-end id/ad cleanup, missing-listing grace + self-heal),
+      `app/services/sync_changes.py` (change ledger + `ACKNOWLEDGE`/`PULL_LOCALLY`/`PUSH_LOCAL`/
+      `MARK_ENDED` resolver), `POST /inventory/sync/estimate`, `GET /inventory/sync/runs[/{id}]`,
+      `GET /inventory/{id}/changes`, `POST /inventory/changes/{id}/resolve`, `?has_drift=` on
+      `GET /inventory`, the `SyncDialog` + `SellerHubChangesPanel` + drawer change section +
+      Settings → Seller Hub sync policy card, and `tests/test_inventory_sync_drift.py` (including
+      `EBAY_GB`/`GBP` currency and call-count assertions).
+
 ## Production Cutover Checklist
 
 Run this **once**, after every priority above is either done or explicitly deferred, and

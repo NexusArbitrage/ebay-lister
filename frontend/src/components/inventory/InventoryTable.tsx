@@ -99,6 +99,7 @@ interface InventoryTableProps {
   onOpen: (item: InventoryItem) => void;
   onInlineUpdate: (item: InventoryItem, patch: InventoryUpdatePayload) => void;
   onInlineBinUpdate: (item: InventoryItem, storageBin: string | null) => void;
+  onSync: (item: InventoryItem) => void;
   onEnd: (item: InventoryItem) => void;
   onRefresh: (item: InventoryItem) => void;
 }
@@ -113,6 +114,7 @@ export function InventoryTable({
   onOpen,
   onInlineUpdate,
   onInlineBinUpdate,
+  onSync,
   onEnd,
   onRefresh,
 }: InventoryTableProps) {
@@ -233,6 +235,26 @@ export function InventoryTable({
                         refresh pending
                       </span>
                     ) : null}
+                    {item.has_drift ? (
+                      <span
+                        className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700"
+                        title={`Seller Hub copy differs from the local listing: ${item.drift_fields.join(", ")}`}
+                      >
+                        drift: {item.drift_fields.join(", ")}
+                      </span>
+                    ) : null}
+                    {item.missing_on_ebay ? (
+                      <span
+                        className="rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700"
+                        title={`eBay did not return this listing${
+                          item.missing_on_ebay_at
+                            ? ` since ${formatSyncTime(item.missing_on_ebay_at)}`
+                            : ""
+                        } — it will auto-end after the grace window.`}
+                      >
+                        missing on eBay
+                      </span>
+                    ) : null}
                   </div>
                 </td>
                 <td className="w-28 px-2 py-2">
@@ -301,6 +323,15 @@ export function InventoryTable({
                   <div className="flex items-center justify-end gap-1">
                     <button
                       type="button"
+                      onClick={() => onSync(item)}
+                      disabled={busy}
+                      title="Sync this row from eBay — quoted first; 2 calls without the orders feed"
+                      className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-300 disabled:hover:bg-transparent"
+                    >
+                      Sync
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onOpen(item)}
                       className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                     >
@@ -340,7 +371,10 @@ export function InventoryTable({
         in the drawer, which costs two: the inventory item is replaced, then the offer. A
         purchase cost is local money — saving one alone costs nothing. Recreate withdraws the
         offer and republishes it as a new listing (1–3 calls, quoted in the dialog before it
-        runs); the age chip counts from the last publish or refresh.
+        runs); the age chip counts from the last publish or refresh. Sync compares with Seller
+        Hub: eBay-only price/quantity changes apply, both-changed conflicts stay local and are
+        flagged, draft copy drift is flag-only, and missing listings are flagged before the
+        grace window ends them.
       </p>
     </div>
   );

@@ -1,4 +1,4 @@
-"""Schema-level guarantees: 19 tables, WAL, foreign keys and the seeded defaults."""
+"""Schema-level guarantees: 21 tables, WAL, foreign keys and the seeded defaults."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ EXPECTED_TABLES = {
     "ebay_notifications",
     "ebay_policies",
     "ingestion_runs",
+    "inventory_sync_runs",
+    "listing_sync_changes",
     "photos",
     "product_listings",
     "product_status_history",
@@ -38,14 +40,15 @@ EXPECTED_SETTING_KEYS = {
     "ebay.default_policies",
     "ebay.postage_presets",
     "ebay.promoted_listings",
+    "ebay.sync_policy",
     "pricing.margin_defaults",
     "labels.defaults",
     "ingest.photos",
 }
 
 
-def test_model_registry_declares_nineteen_tables() -> None:
-    assert len(MODEL_TABLES) == 19
+def test_model_registry_declares_twenty_one_tables() -> None:
+    assert len(MODEL_TABLES) == 21
     assert set(MODEL_TABLES) == EXPECTED_TABLES
 
 
@@ -190,6 +193,28 @@ def test_seeded_promoted_listings_are_readable(engine) -> None:
     # No campaign linked yet, but auto-advertise is ready for when one is.
     assert row.value["campaign_id"] == ""
     assert row.value["auto_advertise"] is True
+
+
+def test_seeded_sync_policy_is_readable(engine) -> None:
+    """The 0013 seed must be exactly the document ``settings_service`` normalises (0 calls)."""
+    from app.db.base import get_session_factory
+    from app.models.settings import AppSetting
+    from app.services import settings_service
+    from sqlalchemy import select
+
+    with get_session_factory()() as session:
+        row = session.execute(
+            select(AppSetting).where(AppSetting.key == "ebay.sync_policy")
+        ).scalar_one()
+
+    assert isinstance(row.value, dict)
+    assert (
+        settings_service.normalise_sync_policy(row.value)
+        == settings_service.default_sync_policy()
+    )
+    assert row.value["auto_pull_content"] is False
+    assert row.value["auto_end_missing"] is True
+    assert row.value["missing_grace_minutes"] == 60
 
 
 def test_ad_rate_pct_is_guarded_to_zero_hundred(engine) -> None:
@@ -456,3 +481,64 @@ def test_stock_refresh_migration_round_trips(tmp_path) -> None:
 
     command.upgrade(config, "head")
     assert added <= product_columns()
+
+
+def test_seller_hub_sync_migration_round_trips(tmp_path) -> None:
+    """``0013`` must upgrade, downgrade cleanly and upgrade again on a fresh database."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "sync_policy.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    added = {"drift_fields", "drift_detected_at", "missing_on_ebay_at"}
+    new_tables = {"inventory_sync_runs", "listing_sync_changes"}
+
+    def describe() -> tuple[set[str], set[str], set[str]]:
+        from sqlalchemy import create_engine
+
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                tables = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                listing_columns = {
+                    row[1]
+                    for row in connection.exec_driver_sql(
+                        "PRAGMA table_info(product_listings)"
+                    )
+                }
+                setting_keys = {
+                    row[0]
+                    for row in connection.exec_driver_sql("SELECT key FROM app_settings")
+                }
+        finally:
+            local.dispose()
+        return tables, listing_columns, setting_keys
+
+    command.upgrade(config, "head")
+    tables, listing_columns, setting_keys = describe()
+    assert new_tables <= tables
+    assert added <= listing_columns
+    assert "ebay.sync_policy" in setting_keys
+
+    command.downgrade(config, "0012")
+    tables, listing_columns, setting_keys = describe()
+    assert not (new_tables & tables)
+    assert not (added & listing_columns)
+    assert "ebay.sync_policy" not in setting_keys
+    assert "id" in listing_columns
+
+    command.upgrade(config, "head")
+    tables, listing_columns, setting_keys = describe()
+    assert new_tables <= tables
+    assert added <= listing_columns
+    assert "ebay.sync_policy" in setting_keys

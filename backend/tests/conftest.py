@@ -62,6 +62,7 @@ os.environ.update(
         "EBAY_SYNC_PAGE_SIZE": "100",
         "EBAY_SYNC_MAX_PAGES": "20",
         "EBAY_SALES_LOOKBACK_DAYS": "60",
+        "EBAY_SYNC_MISSING_GRACE_MINUTES": "60",
         # The poller is opt-in; a developer's `.env` that enables it must not start a thread here.
         "EBAY_BACKGROUND_SYNC_MINUTES": "0",
         # No sleeps and no long hangs: the fake transports answer immediately.
@@ -164,6 +165,8 @@ _MUTABLE_TABLES = (
     "ai_generations",
     "publish_items",
     "product_status_history",
+    "listing_sync_changes",
+    "inventory_sync_runs",
     "product_listings",
     "dispatch_units",
     "ebay_notifications",
@@ -261,6 +264,14 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
             marketing.PROMOTED_LISTINGS_KEY,
             marketing.default_promoted_listings(),
             description=marketing.PROMOTED_LISTINGS_DESCRIPTION,
+        )
+        # The two-way sync policy (migration 0013) is one global row too: a test that edits
+        # the grace window or auto-pull switch must not change the next test's sync.
+        settings_service.set_value(
+            db,
+            settings_service.SYNC_POLICY_KEY,
+            settings_service.default_sync_policy(),
+            description=settings_service.SYNC_POLICY_DESCRIPTION,
         )
         prompt_service.seed_default_template(db)
 

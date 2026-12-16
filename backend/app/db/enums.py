@@ -207,3 +207,49 @@ class AspectMode(enum.StrEnum):
 class AspectCardinality(enum.StrEnum):
     SINGLE = "SINGLE"
     MULTI = "MULTI"
+
+
+class SyncScope(enum.StrEnum):
+    """Which slice of the catalogue one inventory sync reconciled."""
+
+    CATALOGUE = "CATALOGUE"
+    SELECTED = "SELECTED"
+    SINGLE = "SINGLE"
+
+
+class SyncRunStatus(enum.StrEnum):
+    """Lifecycle of one ``inventory_sync_runs`` audit row."""
+
+    RUNNING = "RUNNING"
+    COMPLETED = "COMPLETED"
+    COMPLETED_WITH_ERRORS = "COMPLETED_WITH_ERRORS"
+    FAILED = "FAILED"
+
+
+class SyncTrigger(enum.StrEnum):
+    """Who kicked off a sync run: an operator or the background worker."""
+
+    MANUAL = "MANUAL"
+    WORKER = "WORKER"
+
+
+class SyncChangeKind(enum.StrEnum):
+    """What kind of Seller Hub difference one ``listing_sync_changes`` row describes."""
+
+    PRICE = "PRICE"
+    QUANTITY = "QUANTITY"
+    STATUS = "STATUS"
+    CONTENT = "CONTENT"
+    LISTING_MISSING = "LISTING_MISSING"
+
+
+class SyncChangeResolution(enum.StrEnum):
+    """How a recorded change was settled (``CONFLICT`` is the one still-open state)."""
+
+    APPLIED_FROM_EBAY = "APPLIED_FROM_EBAY"
+    CONFLICT = "CONFLICT"
+    ACKNOWLEDGED = "ACKNOWLEDGED"
+    PULLED_LOCALLY = "PULLED_LOCALLY"
+    PUSHED_TO_EBAY = "PUSHED_TO_EBAY"
+    MARKED_ENDED = "MARKED_ENDED"
+    AUTO_RESOLVED = "AUTO_RESOLVED"

@@ -237,7 +237,7 @@ data/
 
 | Method | Path | Purpose | eBay calls |
 |---|---|---|---|
-| GET | `/api/v1/inventory` | `?q=&state=&storage_bin=&has_bin=&stale_days=&sort=&page=&page_size=` → rows + KPI counts for every derived state (`sort=bin` = natural shelf order, unassigned last; `sort=stale` = stalest first; `stale_days=` keeps only `LIVE` listings at least that old) | 0 |
+| GET | `/api/v1/inventory` | `?q=&state=&storage_bin=&has_bin=&stale_days=&has_drift=&sort=&page=&page_size=` → rows + KPI counts for every derived state (`sort=bin` = natural shelf order, unassigned last; `sort=stale` = stalest first; `stale_days=` keeps only `LIVE` listings at least that old; `has_drift=true` keeps Seller Hub content drift only; rows carry `drift_fields`, `drift_detected_at`, `missing_on_ebay_at`, `has_drift`, `missing_on_ebay`) | 0 |
 | GET | `/api/v1/inventory/{product_id}` | one row plus its listing photos (the drawer) | 0 |
 | PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → inventory item + offer; `storage_bin`/`cost_cents`/`postage_cost_cents`/`ad_rate_pct` are local data → nothing sent | 1, 2 or 0 |
 | POST | `/api/v1/inventory/{product_id}/end` | withdraw the offer; product → `ENDED` with an audit row (`409` when already ended/sold) | 1 |
@@ -246,8 +246,13 @@ data/
 | POST | `/api/v1/inventory/{product_id}/ad` | apply the resolved Promoted Listings rate to a live listing → `{item, ad, outcome, code, message, ebay_calls}`; skips/refusals are typed `409` (`NO_RATE`, `RATE_ZERO`, `NO_LISTING_ID`, `STATUS_LOCKED`, `AD_CAMPAIGN_NOT_CONFIGURED`, `MARKETING_SCOPE_MISSING`) | 1 (0 on a skip) |
 | DELETE | `/api/v1/inventory/{product_id}/ad` | remove the listing's ad by inventory reference (`product_listings.ad_status` → `REMOVED`); `409 NO_AD` when nothing is on record | 1 (0 on a skip) |
 | POST | `/api/v1/inventory/{product_id}/ads/sync` | read `adId` / bid % / status back from eBay and mirror them locally | 1 |
-| POST | `/api/v1/inventory/sync` | reconcile every listing: item pages, one offer lookup per SKU, order pages | `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` |
-| POST | `/api/v1/inventory/{product_id}/sync` | reconcile one listing | 3 |
+| POST | `/api/v1/inventory/sync/estimate` | `{product_ids? (≤ 25), include_untracked?, include_orders?}` → per-row eligible/skip plan + `inventory_calls`/`offer_lookups`/`orders_calls`/`ebay_calls`; **0 calls**, the sync dialog quotes with it | 0 |
+| GET | `/api/v1/inventory/sync/runs` | newest-first `inventory_sync_runs` audit rows (scope, trigger, status, counts, calls) | 0 |
+| GET | `/api/v1/inventory/sync/runs/{run_id}` | one run plus the `listing_sync_changes` rows it wrote (`404` when unknown) | 0 |
+| POST | `/api/v1/inventory/sync` | `{product_ids? (≤ 25), include_untracked?, include_orders?}` → catalogue (item pages + offer lookups only for app-linked SKUs unless `include_untracked`, + orders unless `include_orders: false`) or selected batch; 3-way merge, drift flags, missing-listing grace, `skipped[]`/`conflicts`/`drift_detected`/`missing_listings` in the response | catalogue `item pages + linked SKUs + orders`; selected `2 × rows (+1 orders)` |
+| POST | `/api/v1/inventory/{product_id}/sync` | reconcile one listing (2 calls without the orders feed); a protected row returns `skipped[]` with **0 calls** instead of `409` | 2, or 3 with orders |
+| GET | `/api/v1/inventory/{product_id}/changes` | the product's change ledger, oldest first, plus `open_count` (resolution `CONFLICT`) | 0 |
+| POST | `/api/v1/inventory/changes/{change_id}/resolve` | `{action}` = `ACKNOWLEDGE` / `PULL_LOCALLY` / `PUSH_LOCAL` / `MARK_ENDED` → updated change + refreshed item + calls spent; `409 SYNC_CHANGE_NOT_OPEN` when already resolved | 0 (pull/ack/end), 1 (price/qty push), 2 (copy push) |
 | GET | `/api/v1/inventory/dispatch` | the open picks (one row per order and SKU, shelf-walk order: natural bin order, unassigned last, oldest parcel first inside a bin) + `total`/`units`/`orders`/`short` | 0 |
 | POST | `/api/v1/inventory/dispatch/{unit_id}/pick` | stamp `picked_at`; idempotent (`already_picked`) and reports `remaining` | 0 |
 
@@ -256,7 +261,7 @@ data/
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/v1/settings` | every `app_settings` row, ordered by key |
-| PUT | `/api/v1/settings/{key}` | edit a whitelisted key (`listing.defaults`, `listing.seo_rules`, `ebay.default_policies`, `ebay.marketplace`, `ebay.postage_presets`, `pricing.margin_defaults`, `ebay.promoted_listings`); anything else is `422 SETTING_NOT_EDITABLE` |
+| PUT | `/api/v1/settings/{key}` | edit a whitelisted key (`listing.defaults`, `listing.seo_rules`, `ebay.default_policies`, `ebay.marketplace`, `ebay.postage_presets`, `pricing.margin_defaults`, `ebay.promoted_listings`, `ebay.sync_policy`); anything else is `422 SETTING_NOT_EDITABLE` |
 | POST | `/api/v1/settings/storage/test` | `put` → `head` → `delete` on `_healthcheck/ping.txt`; reports `{ok, backend, url, error, latency_ms}` |
 
 All errors share one envelope:
@@ -780,6 +785,65 @@ stage 2 stores the new price only after eBay accepted the `PUT`; stage 3 writes 
 resumes at stage 2 with **no second withdraw call** — whether the product status is `PUBLISHED`
 (a crash between stages) or `ENDED` (a failed republish).
 
+### Two-way Seller Hub sync (P8)
+
+Manual eBay-side edits now reconcile back into `products` + `product_listings` without silently
+overwriting the operator's work. Migration `0013_seller_hub_sync` adds `inventory_sync_runs`,
+`listing_sync_changes`, `product_listings.drift_fields` / `drift_detected_at` /
+`missing_on_ebay_at` and seeds `app_settings['ebay.sync_policy']`.
+
+**Scopes and calls.** A catalogue run walks the item collection once and looks offers up only
+for app-linked SKUs (`include_untracked=true` opts into eBay-only SKUs); an orders page is read
+unless `include_orders=false`. A selected run (`product_ids`, ≤25) and a single-row run are
+targeted: one item GET + one offer lookup per listing (2 calls; +1 only with the orders feed).
+`POST /inventory/sync/estimate` is local and costs **0 calls**, so the `/inventory` dialog quotes
+the exact count before it runs. The UI passes `include_orders: false` for row and selected sync;
+the catalogue dialog defaults it on (it also refreshes the pick list).
+
+**Skip codes (checked first, 0 calls):** `STATUS_LOCKED` (DRAFT/APPROVED/ARCHIVED),
+`PUBLISH_IN_FLIGHT` (queued in an active publish run), `REFRESH_PENDING` (a refresh withdrew and
+never republished), `NOT_LISTED` (no offer), `NO_SKU`. `PUBLISHING`/`PUBLISH_FAILED` without an
+active run stay in scope. A skipped row is reported in `skipped[]` — a single-row sync of a
+protected product returns `skipped[]` with 0 calls rather than `409`.
+
+**3-way merge for price and quantity.** `product_listings.price_cents` / `quantity` is the
+common ancestor, so local-only changes are a no-op, eBay-only changes are applied (+ an
+`APPLIED_FROM_EBAY` change row) and a both-sides change is a `CONFLICT` that keeps the local
+value and opens one row (refreshed, never duplicated, on later syncs). Legacy rows with
+`last_synced_at IS NULL` adopt eBay's values as the baseline. Anything else local-only —
+`cost_cents`, `postage_cost_cents`, `storage_bin`, `notes`, `postage_preset`, `ad_rate_pct`,
+`product_code`, category names, photos, `fulfillment_policy_id` — is never written by sync.
+
+**Content drift is flag-only by default.** Title, description, item specifics (Brand/MPN are
+excluded — they mirror `brand`/`product_code`), condition and category are compared with eBay's
+answer. By default each drifted field is flagged on the listing (`drift_fields`) and as an open
+`CONTENT` row in the change ledger; nothing is overwritten. Setting
+`ebay.sync_policy.auto_pull_content = true` (Settings → Seller Hub sync policy) applies the eBay
+value locally instead. Reverting the listing on eBay self-heals the flag: open rows close as
+`AUTO_RESOLVED` and `drift_fields` clears.
+
+**Externally ended offers.** A PUBLISHED listing that comes back `UNPUBLISHED` (or with
+`listingStatus` `ENDED`/`INACTIVE`) is treated as ended on eBay: product `ENDED` (audited,
+`actor=EBAY`), listing `offer_status = ENDED`, the dead listing id archived into
+`previous_listing_id`, `ebay_listing_id` cleared, and any Promoted Listings ad cleared
+(`ad_id = NULL`, `ad_status = ENDED`). It never lights up `refresh_pending`.
+
+**Missing listings and grace.** When eBay returns neither an item nor an offer for a still
+`PUBLISHED` listing it is flagged `missing_on_ebay_at` with an open `LISTING_MISSING` row
+(already `ENDED`/`SOLD` items are never re-flagged). If it reappears, the flag clears and the
+row auto-resolves. After the grace window (`ebay.sync_policy.missing_grace_minutes`, default 60,
+falling back to `EBAY_SYNC_MISSING_GRACE_MINUTES`; 0 ends on the first miss) the sync marks it
+`ENDED` with the same cleanup; `auto_end_missing = false` keeps it flagged instead. The policy is
+read at runtime, so a Settings edit applies on the next sync without a restart.
+
+**Resolving changes.** Open rows (`resolution == CONFLICT`) are listed in the expandable
+**Seller Hub changes** panel and in the drawer's **Seller Hub changes** section. **Use eBay**
+(`PULL_LOCALLY`, 0 calls) updates product + listing ancestor without running copy/aspect
+validators and recomputes `drift_fields`; **Keep mine** (`PUSH_LOCAL`) writes eBay first (1 call
+price/quantity, 2 calls copy), marks `PUSHED_TO_EBAY` and recomputes drift; **Ignore**
+(`ACKNOWLEDGE`, 0 calls) closes the row and keeps the local value; **Mark ended** (`MARK_ENDED`)
+ends a missing listing with the id/ad cleanup.
+
 ### Smoke checklist
 
 | Check | Expected |
@@ -799,6 +863,16 @@ resumes at stage 2 with **no second withdraw call** — whether the product stat
 | `POST /inventory/refresh` with a markdown | `ebay_calls=3`, fake call log shows `withdraw → PUT → bulk_publish_offer`, the listing id becomes `…-2`, `refresh_count=1`, `previous_listing_id` is the old id |
 | Refresh whose republish is refused | row `FAILED PUBLISH_FAILED`, product `ENDED`, `refresh_pending=true`, offer id kept; the next refresh spends **1** call (publish only) and returns it to `LIVE` |
 | `GET /inventory?stale_days=30` | only `LIVE` rows at least 30 days old (an out-of-stock or ended row is excluded), 0 eBay requests |
+| `POST /inventory/sync/estimate` | 0 eBay requests; `eligible`/`skipped` per row and pooled `inventory_calls`/`offer_lookups`/`orders_calls` |
+| `POST /inventory/{id}/sync` with `include_orders:false` | `ebay_calls=2`, no orders request, `run_id` recorded and visible in `GET /inventory/sync/runs` |
+| Sync a row with a local-only price change | local price kept, `products_updated=0`, no `PRICE` change row |
+| Sync a row where both sides changed the price | local price kept, `conflicts=1`, one open `PRICE` `CONFLICT` row (not duplicated on the next sync) |
+| Sync a row whose eBay title/description changed | product copy unchanged, `drift_fields` lists the fields, `GET /inventory?has_drift=true` returns it; reverting on eBay clears the flag |
+| Sync a PUBLISHED row whose offer comes back `UNPUBLISHED` | product `ENDED`, listing `ENDED`, no `refresh_pending`, listing id archived, ad cleared |
+| Sync a missing PUBLISHED row, then restore it on eBay | flagged + open `LISTING_MISSING`; on reappearance `missing_on_ebay_at` clears and the row is `AUTO_RESOLVED` |
+| Missing row with `missing_grace_minutes=0` (policy) | auto-`ENDED` with id/ad cleanup, `LISTING_MISSING` → `MARKED_ENDED`, `STATUS` row recorded |
+| Resolve a `PRICE` conflict with `PULL_LOCALLY` / `PUSH_LOCAL` | pull: product + listing ancestor updated (0 calls); push: 1 `bulkUpdatePriceQuantity` call, `PUSHED_TO_EBAY` |
+| Single sync of a DRAFT/refresh-pending row | `200` with `skipped[]` and `ebay_calls=0`, no eBay requests |
 
 ## Database
 ## COGS, margin and eBay UK comps (ROADMAP P5)

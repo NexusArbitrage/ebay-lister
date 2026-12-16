@@ -160,19 +160,37 @@ def test_sync_stops_at_max_pages(db_session, fake, sync_client) -> None:
     assert outcome.ebay_calls == 5
 
 
-def test_sync_asks_about_a_sku_only_ebay_knows_once(db_session, fake, sync_client) -> None:
+def test_sync_skips_untracked_skus_by_default(db_session, fake, sync_client) -> None:
     settings, client = sync_client
     _seed(db_session, sku="SKU-0001")
-    # SKU-9999 exists on eBay but not in our catalogue: it is still looked up (once) and
-    # then simply matches no product.
+    # SKU-9999 exists on eBay but not in our catalogue: by default no offer lookup is spent on
+    # it (include_untracked=False), which keeps a catalogue sync bounded to app-linked SKUs.
     fake.inventory_items = [_item("SKU-0001", 2), _item("SKU-9999", 1)]
     fake.all_offers = [_offer("SKU-0001")]
 
     outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
 
-    assert [row["sku"] for row in fake.offer_lookups] == ["SKU-0001", "SKU-9999"]
+    assert [row["sku"] for row in fake.offer_lookups] == ["SKU-0001"]
     assert outcome.inventory_items == 2
     assert outcome.products_scanned == 1
+
+
+def test_sync_asks_about_a_sku_only_ebay_knows_when_opted_in(
+    db_session, fake, sync_client
+) -> None:
+    settings, client = sync_client
+    _seed(db_session, sku="SKU-0001")
+    fake.inventory_items = [_item("SKU-0001", 2), _item("SKU-9999", 1)]
+    fake.all_offers = [_offer("SKU-0001")]
+
+    outcome = inventory_sync.sync_inventory(
+        db_session, client, settings=settings, include_untracked=True
+    )
+
+    assert [row["sku"] for row in fake.offer_lookups] == ["SKU-0001", "SKU-9999"]
+    assert outcome.products_scanned == 1
+    # One item page + two offer lookups + one orders page.
+    assert outcome.ebay_calls == 4
 
 
 def test_sync_matches_a_sku_through_surrounding_whitespace(db_session, fake, sync_client) -> None:
@@ -193,7 +211,14 @@ def test_sync_matches_a_sku_through_surrounding_whitespace(db_session, fake, syn
 # --------------------------------------------------------------------------- #
 def test_sync_reads_an_offer_less_item_as_not_listed(db_session, fake, sync_client) -> None:
     settings, client = sync_client
-    product = _seed(db_session, sku="SKU-0001", offer_status=OfferStatus.CREATED)
+    # A run that died before publishing leaves a CREATED offer on a PUBLISHING product — not
+    # a refresh_pending row (those are PUBLISHED/ENDED), so sync still reads the item.
+    product = _seed(
+        db_session,
+        sku="SKU-0001",
+        status=ProductStatus.PUBLISHING,
+        offer_status=OfferStatus.CREATED,
+    )
     # The inventory item exists but no offer was ever created: eBay answers 404, which is a
     # state (NOT_LISTED), not a problem worth reporting.
     fake.inventory_items = [_item("SKU-0001", 3)]

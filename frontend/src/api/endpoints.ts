@@ -64,8 +64,15 @@ import type {
   InventoryRefreshResponse,
   InventorySort,
   InventoryState,
+  InventorySyncEstimate,
+  InventorySyncRequest,
   InventorySyncResponse,
   InventoryUpdatePayload,
+  SyncChangeList,
+  SyncChangeResolveAction,
+  SyncChangeResolveResponse,
+  SyncRunDetail,
+  SyncRunPage,
   AspectSyncResponse,
   CategorySyncResponse,
   EbayAspectListResponse,
@@ -455,6 +462,8 @@ export interface InventoryListQuery extends PageQuery {
   hasBin?: boolean;
   /** Only `LIVE` listings at least this many days stale (a server-side filter). */
   staleDays?: number;
+  /** Only rows whose Seller Hub copy drifted from the local listing (or only rows in step). */
+  hasDrift?: boolean;
   sort?: InventorySort;
 }
 
@@ -474,6 +483,7 @@ export const inventoryApi = {
     storageBin,
     hasBin,
     staleDays,
+    hasDrift,
     sort = "updated",
   }: InventoryListQuery = {}): Promise<InventoryPage> =>
     request<InventoryPage>(
@@ -485,6 +495,7 @@ export const inventoryApi = {
         storage_bin: storageBin,
         has_bin: hasBin === undefined ? undefined : String(hasBin),
         stale_days: staleDays,
+        has_drift: hasDrift === undefined ? undefined : String(hasDrift),
         sort,
       })}`,
     ),
@@ -501,19 +512,58 @@ export const inventoryApi = {
     }),
 
   /**
-   * Reconcile every listing with eBay: one page per 100 inventory items, one offer lookup per
-   * SKU (eBay cannot page the offer collection) and one page per 100 orders.
+   * Reconcile listings with eBay — the catalogue, a selected batch or one row.
+   *
+   * A catalogue run is one page per 100 items + one offer lookup per app-linked SKU (+ orders
+   * unless `include_orders` is false). Row/selected sync passes `include_orders: false`, so it
+   * costs 2 calls per listing instead of 3.
    */
-  sync: (): Promise<InventorySyncResponse> =>
+  sync: (payload: InventorySyncRequest = {}): Promise<InventorySyncResponse> =>
     request<InventorySyncResponse>("/inventory/sync", {
       method: "POST",
+      body: payload,
       timeoutMs: INVENTORY_SYNC_TIMEOUT_MS,
     }),
 
-  /** Reconcile one listing (3 calls: inventory item, offer lookup, orders page). */
-  syncOne: (productId: number): Promise<InventorySyncResponse> =>
+  /** Price a sync before running it — **0 eBay calls**. */
+  estimateSync: (payload: InventorySyncRequest = {}): Promise<InventorySyncEstimate> =>
+    request<InventorySyncEstimate>("/inventory/sync/estimate", {
+      method: "POST",
+      body: payload,
+      timeoutMs: 30_000,
+    }),
+
+  /** Recent sync runs (local read, 0 eBay calls). */
+  runs: ({ page = 1, pageSize = 10 }: PageQuery = {}): Promise<SyncRunPage> =>
+    request<SyncRunPage>(`/inventory/sync/runs${queryString({ page, page_size: pageSize })}`),
+
+  /** One run plus the change rows it wrote (local read, 0 eBay calls). */
+  run: (runId: number): Promise<SyncRunDetail> =>
+    request<SyncRunDetail>(`/inventory/sync/runs/${runId}`),
+
+  /** Reconcile one listing (2 calls, or 3 with the orders page). */
+  syncOne: (
+    productId: number,
+    payload: InventorySyncRequest = {},
+  ): Promise<InventorySyncResponse> =>
     request<InventorySyncResponse>(`/inventory/${productId}/sync`, {
       method: "POST",
+      body: payload,
+      timeoutMs: 60_000,
+    }),
+
+  /** One product's Seller Hub change ledger (local read, 0 eBay calls). */
+  changes: (productId: number): Promise<SyncChangeList> =>
+    request<SyncChangeList>(`/inventory/${productId}/changes`),
+
+  /** Settle one open change: acknowledge, pull locally, push local or mark ended. */
+  resolveChange: (
+    changeId: number,
+    action: SyncChangeResolveAction,
+  ): Promise<SyncChangeResolveResponse> =>
+    request<SyncChangeResolveResponse>(`/inventory/changes/${changeId}/resolve`, {
+      method: "POST",
+      body: { action },
       timeoutMs: 60_000,
     }),
 

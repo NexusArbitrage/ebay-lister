@@ -11,6 +11,8 @@ from app.models.ebay import (
     EbayCategoryAspect,
     EbayNotification,
     EbayPolicy,
+    InventorySyncRun,
+    ListingSyncChange,
     ProductListing,
 )
 from app.models.ingestion import IngestionRun
@@ -29,6 +31,8 @@ __all__ = [
     "EbayNotification",
     "EbayPolicy",
     "IngestionRun",
+    "InventorySyncRun",
+    "ListingSyncChange",
     "Photo",
     "Product",
     "ProductListing",

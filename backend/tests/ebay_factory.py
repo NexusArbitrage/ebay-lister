@@ -89,6 +89,61 @@ MARKETING_SCOPE = "https://api.ebay.com/oauth/api_scope/sell.marketing"
 FUNDING_MODEL_CPS = "COST_PER_SALE"
 
 
+def seller_hub_item(
+    sku: str,
+    *,
+    quantity: int | None = None,
+    title: str | None = None,
+    description: str | None = None,
+    aspects: dict[str, Any] | None = None,
+    condition: str | None = None,
+) -> dict[str, Any]:
+    """One ``GET /inventory_item`` row as a Seller Hub edit could have left it."""
+    item: dict[str, Any] = {"sku": sku, "product": {}}
+    if title is not None:
+        item["product"]["title"] = title
+    if description is not None:
+        item["product"]["description"] = description
+    if aspects is not None:
+        item["product"]["aspects"] = aspects
+    if condition is not None:
+        item["condition"] = condition
+    if quantity is not None:
+        item["availability"] = {"shipToLocationAvailability": {"quantity": quantity}}
+    return item
+
+
+def seller_hub_offer(
+    sku: str,
+    *,
+    offer_id: str | None = None,
+    status: str = "PUBLISHED",
+    price: str = "24.50",
+    currency: str = "USD",
+    marketplace_id: str = "EBAY_US",
+    listing_id: str | None = None,
+    category_id: str | None = None,
+    listing_status: str | None = None,
+) -> dict[str, Any]:
+    """One ``GET /offer`` row as a Seller Hub edit (or external end) could have left it."""
+    listing: dict[str, Any] = {
+        "listingId": listing_id or f"LISTING-{offer_id or f'OFFER-{sku}'}"
+    }
+    if listing_status is not None:
+        listing["listingStatus"] = listing_status
+    row: dict[str, Any] = {
+        "offerId": offer_id or f"OFFER-{sku}",
+        "sku": sku,
+        "status": status,
+        "marketplaceId": marketplace_id,
+        "pricingSummary": {"price": {"value": price, "currency": currency}},
+        "listing": listing,
+    }
+    if category_id is not None:
+        row["categoryId"] = category_id
+    return row
+
+
 def campaign_row(
     campaign_id: str = "CAMPAIGN-1",
     *,
@@ -423,6 +478,35 @@ class FakeEbay:
 
     requests: list[httpx.Request] = field(default_factory=list)
 
+    # -- Seller Hub mutations ------------------------------------------- #
+    def set_quantity(self, sku: str, quantity: int) -> None:
+        """Set (or add) the inventory item row's available quantity for ``sku``."""
+        for item in self.inventory_items:
+            if str(item.get("sku") or "") == sku:
+                item.setdefault("availability", {})["shipToLocationAvailability"] = {
+                    "quantity": quantity
+                }
+                return
+        self.inventory_items.append(seller_hub_item(sku, quantity=quantity))
+
+    def set_offer(self, sku: str, **changes: Any) -> None:
+        """Change fields on the offer row for ``sku`` (creating the row when absent)."""
+        for row in self.all_offers:
+            if str(row.get("sku") or "") == sku:
+                row.update(changes)
+                return
+        row = seller_hub_offer(sku)
+        row.update(changes)
+        self.all_offers.append(row)
+
+    def remove_listing(self, sku: str) -> None:
+        """Forget a SKU entirely: both the item GET and the offer lookup answer 404."""
+        self.inventory_items = [
+            item for item in self.inventory_items if str(item.get("sku") or "") != sku
+        ]
+        self.all_offers = [
+            row for row in self.all_offers if str(row.get("sku") or "") != sku
+        ]
 
     # -- assertions ------------------------------------------------------ #
     @property
@@ -1195,6 +1279,7 @@ def make_settings(**overrides: Any) -> Settings:
         "ebay_sync_page_size": 100,
         "ebay_sync_max_pages": 20,
         "ebay_sales_lookback_days": 60,
+        "ebay_sync_missing_grace_minutes": 60,
         "ebay_max_retries": 1,
         "ebay_retry_backoff_seconds": 0.0,
         "ebay_max_images_per_listing": 12,
@@ -1259,5 +1344,7 @@ __all__ = [
     "make_client",
     "make_settings",
     "make_storage",
+    "seller_hub_item",
+    "seller_hub_offer",
 ]
 

@@ -21,9 +21,12 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query
+from sqlalchemy import func, select
 
 from app.api.deps import DbSession, EbayClientDep, SettingsDep
 from app.core.exceptions import ConflictError, ExternalServiceError, NotFoundError
+from app.db.enums import SyncChangeResolution, SyncScope
+from app.models.ebay import InventorySyncRun, ListingSyncChange
 from app.models.photo import Photo
 from app.schemas.inventory import (
     DispatchPickList,
@@ -42,11 +45,30 @@ from app.schemas.inventory import (
     InventoryRefreshRow,
     InventorySyncResponse,
     InventoryUpdate,
+    SyncChangeResolveResponse,
 )
 from app.schemas.photo import PhotoRead
-from app.services import dispatch_service, inventory_refresh, inventory_service, listing_service
+from app.schemas.sync import (
+    InventorySyncEstimate,
+    InventorySyncEstimateItem,
+    InventorySyncRequest,
+    SyncChangeList,
+    SyncChangeRead,
+    SyncChangeResolveRequest,
+    SyncRunDetail,
+    SyncRunPage,
+    SyncRunRead,
+    SyncSkipRead,
+)
+from app.services import (
+    dispatch_service,
+    inventory_refresh,
+    inventory_service,
+    listing_service,
+    sync_changes,
+)
 from app.services.ebay import marketing
-from app.services.inventory_sync import SyncOutcome, sync_inventory
+from app.services.inventory_sync import SyncOutcome, SyncPlan, plan_sync, sync_inventory
 
 router = APIRouter(tags=["inventory"])
 
@@ -60,6 +82,9 @@ HasBinQuery = Annotated[bool | None, Query(description="true=has a bin, false=un
 StaleDaysQuery = Annotated[
     int | None,
     Query(ge=1, le=3650, description="Only LIVE listings at least this many days stale"),
+]
+HasDriftQuery = Annotated[
+    bool | None, Query(description="true=Seller Hub content drift only, false=in step")
 ]
 StateFilter = Literal["ALL", "LIVE", "OUT_OF_STOCK", "ENDED", "SOLD", "NOT_LISTED"]
 StateQuery = Annotated[StateFilter | None, Query(description="Derived listing state")]
@@ -102,6 +127,8 @@ def _detail(db: DbSession, product_id: int, settings: Any) -> InventoryDetail:
 def _sync_response(outcome: SyncOutcome) -> InventorySyncResponse:
     return InventorySyncResponse(
         marketplace_id=outcome.marketplace_id,
+        run_id=outcome.run_id,
+        scope=outcome.scope,
         inventory_items=outcome.inventory_items,
         offers_seen=outcome.offers_seen,
         orders_seen=outcome.orders_seen,
@@ -111,10 +138,51 @@ def _sync_response(outcome: SyncOutcome) -> InventorySyncResponse:
         sold_skus=outcome.sold_skus,
         dispatch_units=outcome.dispatch_units,
         ebay_calls=outcome.ebay_calls,
+        skipped=[
+            SyncSkipRead(
+                product_id=skip.product_id,
+                sku_code=skip.sku_code,
+                code=skip.code,
+                message=skip.message,
+            )
+            for skip in outcome.skipped
+        ],
+        conflicts=outcome.conflicts,
+        drift_detected=outcome.drift_detected,
+        missing_listings=outcome.missing_listings,
+        changes_recorded=outcome.changes_recorded,
         started_at=outcome.started_at,
         finished_at=outcome.finished_at,
         orders_error=outcome.orders_error,
         errors=list(outcome.errors),
+    )
+
+
+def _sync_estimate(plan: SyncPlan) -> InventorySyncEstimate:
+    """The 0-call sync estimate as the JSON the dialog previews."""
+    return InventorySyncEstimate(
+        marketplace_id=plan.marketplace_id,
+        scope=SyncScope(plan.scope),
+        include_untracked=plan.include_untracked,
+        include_orders=plan.include_orders,
+        items=[
+            InventorySyncEstimateItem(
+                product_id=item.product_id,
+                sku_code=item.sku_code,
+                title=item.title,
+                eligible=item.eligible,
+                code=item.code,
+                message=item.message,
+                calls=item.calls,
+            )
+            for item in plan.items
+        ],
+        eligible=plan.eligible,
+        skipped=plan.skipped,
+        inventory_calls=plan.inventory_calls,
+        offer_lookups=plan.offer_lookups,
+        orders_calls=plan.orders_calls,
+        ebay_calls=plan.ebay_calls,
     )
 
 
@@ -240,6 +308,7 @@ def list_inventory(
     storage_bin: BinQuery = None,
     has_bin: HasBinQuery = None,
     stale_days: StaleDaysQuery = None,
+    has_drift: HasDriftQuery = None,
     sort: SortQuery = inventory_service.DEFAULT_SORT,
     page: PageQuery = 1,
     page_size: PageSizeQuery = inventory_service.DEFAULT_PAGE_SIZE,
@@ -252,6 +321,7 @@ def list_inventory(
         storage_bin=storage_bin,
         has_bin=has_bin,
         stale_days=stale_days,
+        has_drift=has_drift,
         sort=sort,
         page=page,
         page_size=page_size,
@@ -282,17 +352,144 @@ def list_inventory(
 
 
 @router.post(
+    "/inventory/sync/estimate",
+    response_model=InventorySyncEstimate,
+    summary="Price a sync before running it (0 eBay calls)",
+    responses={
+        404: {"description": "No such product"},
+        422: {"description": "No targets, ambiguous target or more than 25 selected ids"},
+    },
+)
+def estimate_sync(
+    db: DbSession,
+    settings: SettingsDep,
+    payload: InventorySyncRequest | None = None,
+) -> InventorySyncEstimate:
+    """What a sync would touch and cost, from local rows only — no call is spent."""
+    body = payload or InventorySyncRequest()
+    plan = plan_sync(
+        db,
+        product_ids=body.product_ids,
+        include_untracked=body.include_untracked,
+        include_orders=body.include_orders,
+        settings=settings,
+    )
+    return _sync_estimate(plan)
+
+
+@router.get(
+    "/inventory/sync/runs",
+    response_model=SyncRunPage,
+    summary="Recent inventory sync runs (0 eBay calls)",
+)
+def list_sync_runs(
+    db: DbSession,
+    page: PageQuery = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> SyncRunPage:
+    """Newest-first audit trail of sync runs (the change ledger is per run and per product)."""
+    total = int(db.scalar(select(func.count()).select_from(InventorySyncRun)) or 0)
+    rows = list(
+        db.scalars(
+            select(InventorySyncRun)
+            .order_by(InventorySyncRun.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    )
+    return SyncRunPage(
+        items=[SyncRunRead.from_run(run) for run in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get(
+    "/inventory/sync/runs/{run_id}",
+    response_model=SyncRunDetail,
+    summary="One sync run plus the changes it wrote (0 eBay calls)",
+    responses={404: {"description": "No such sync run"}},
+)
+def get_sync_run(run_id: int, db: DbSession) -> SyncRunDetail:
+    run = db.get(InventorySyncRun, run_id)
+    if run is None:
+        raise NotFoundError(
+            f"Sync run {run_id} does not exist.", details={"run_id": run_id}
+        )
+    changes = list(
+        db.scalars(
+            select(ListingSyncChange)
+            .where(ListingSyncChange.sync_run_id == run_id)
+            .order_by(ListingSyncChange.id)
+        )
+    )
+    summary = SyncRunRead.from_run(run)
+    return SyncRunDetail(
+        **summary.model_dump(),
+        changes=[SyncChangeRead.from_change(change) for change in changes],
+    )
+
+
+@router.post(
     "/inventory/sync",
     response_model=InventorySyncResponse,
-    summary="Reconcile every listing with eBay (item pages + one offer lookup per SKU + orders)",
+    summary="Reconcile listings with eBay (catalogue, selected batch, or one product)",
+    responses={
+        404: {"description": "No such product"},
+        422: {"description": "More than 25 selected ids, invalid target or empty selection"},
+    },
 )
 def sync_all(
-    db: DbSession, settings: SettingsDep, client: EbayClientDep
+    db: DbSession,
+    settings: SettingsDep,
+    client: EbayClientDep,
+    payload: InventorySyncRequest | None = None,
 ) -> InventorySyncResponse:
-    """Pull quantity, price, offer status and units sold for the whole catalogue."""
-    outcome = sync_inventory(db, client, settings=settings)
+    """Reconcile the catalogue (or ``product_ids``) with eBay's Seller Hub state."""
+    body = payload or InventorySyncRequest()
+    outcome = sync_inventory(
+        db,
+        client,
+        settings=settings,
+        product_ids=body.product_ids,
+        include_untracked=body.include_untracked,
+        include_orders=body.include_orders,
+    )
     db.commit()
     return _sync_response(outcome)
+
+
+@router.post(
+    "/inventory/changes/{change_id}/resolve",
+    response_model=SyncChangeResolveResponse,
+    summary="Resolve one open Seller Hub change (0–2 eBay calls)",
+    responses={
+        404: {"description": "No such change or product"},
+        409: {"description": "Already resolved, not live, or the action does not apply"},
+        502: {"description": "eBay rejected the push"},
+    },
+)
+def resolve_change(
+    change_id: int,
+    payload: SyncChangeResolveRequest,
+    db: DbSession,
+    settings: SettingsDep,
+    client: EbayClientDep,
+) -> SyncChangeResolveResponse:
+    """Acknowledge, pull locally, push the local value or mark the listing ended."""
+    outcome = sync_changes.resolve_change(
+        db, change_id, payload.action, settings=settings, client=client
+    )
+    db.commit()
+    change = SyncChangeRead.from_change(outcome.change)
+    item = _detail(db, outcome.product.id, settings)
+    return SyncChangeResolveResponse(
+        change=change,
+        item=item,
+        ebay_calls=outcome.ebay_calls,
+        message=outcome.message,
+    )
 
 
 @router.get(
@@ -403,6 +600,23 @@ def refresh_listings(
 
 
 @router.get(
+    "/inventory/{product_id}/changes",
+    response_model=SyncChangeList,
+    summary="Seller Hub change ledger for one product (0 eBay calls)",
+    responses={404: {"description": "No such product"}},
+)
+def list_product_changes(product_id: int, db: DbSession) -> SyncChangeList:
+    """Every recorded difference for this product, oldest first, open ones counted."""
+    listing_service.get_product(db, product_id)
+    rows = sync_changes.list_changes(db, product_id)
+    items = [SyncChangeRead.from_change(row) for row in rows]
+    open_count = sum(
+        1 for row in rows if row.resolution is SyncChangeResolution.CONFLICT
+    )
+    return SyncChangeList(items=items, total=len(items), open_count=open_count)
+
+
+@router.get(
     "/inventory/{product_id}",
     response_model=InventoryDetail,
     summary="One inventory row with its photos (0 eBay calls)",
@@ -461,14 +675,25 @@ def update_inventory_item(
 @router.post(
     "/inventory/{product_id}/sync",
     response_model=InventorySyncResponse,
-    summary="Reconcile one listing with eBay (3 calls)",
+    summary="Reconcile one listing with eBay (2 calls, or 3 with the orders page)",
     responses={404: {"description": "No such product"}},
 )
 def sync_one(
-    product_id: int, db: DbSession, settings: SettingsDep, client: EbayClientDep
+    product_id: int,
+    db: DbSession,
+    settings: SettingsDep,
+    client: EbayClientDep,
+    payload: InventorySyncRequest | None = None,
 ) -> InventorySyncResponse:
-    """Targeted refresh: one inventory item, one offer lookup, one orders page."""
-    outcome = sync_inventory(db, client, settings=settings, product_id=product_id)
+    """Targeted refresh: one inventory item + one offer lookup (+ orders unless disabled)."""
+    body = payload or InventorySyncRequest()
+    outcome = sync_inventory(
+        db,
+        client,
+        settings=settings,
+        product_id=product_id,
+        include_orders=body.include_orders,
+    )
     db.commit()
     return _sync_response(outcome)
 

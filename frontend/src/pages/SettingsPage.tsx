@@ -28,6 +28,7 @@ import type {
   SeoRulesResponse,
   StatsResponse,
   StorageTestResponse,
+  SyncPolicy,
 } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { MoneyInput } from "../components/review/MoneyInput";
@@ -62,6 +63,7 @@ type Action =
   | "presets"
   | "margin"
   | "promoted"
+  | "sync-policy"
   | "ensure-campaign"
   | "verify-campaign"
   | null;
@@ -74,6 +76,18 @@ function message(error: unknown): string {
 function formatTime(value: string | null): string {
   if (!value) return "never";
   return new Date(value).toLocaleString();
+}
+
+/** Normalise the stored `ebay.sync_policy` document the same way the backend does. */
+function syncPolicyFrom(value: unknown): SyncPolicy {
+  const stored =
+    value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const grace = Number(stored.missing_grace_minutes);
+  return {
+    auto_pull_content: Boolean(stored.auto_pull_content ?? false),
+    auto_end_missing: Boolean(stored.auto_end_missing ?? true),
+    missing_grace_minutes: Number.isFinite(grace) && grace >= 0 ? Math.round(grace) : 60,
+  };
 }
 
 function Card({
@@ -299,6 +313,8 @@ export function SettingsPage() {
   const [marginDraft, setMarginDraft] = useState<MarginDefaults | null>(null);
   // The Promoted Listings campaign link (`ebay.promoted_listings`), read with 0 eBay calls.
   const [promotedDraft, setPromotedDraft] = useState<PromotedListings | null>(null);
+  // The two-way Seller Hub sync policy (`ebay.sync_policy`), read with 0 eBay calls.
+  const [syncPolicyDraft, setSyncPolicyDraft] = useState<SyncPolicy | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -324,7 +340,9 @@ export function SettingsPage() {
             ? (defaultsEntry.value as Record<string, unknown>)
             : {};
         const postageEntry = settings.items.find((item) => item.key === "ebay.postage_presets");
+        const syncPolicyEntry = settings.items.find((item) => item.key === "ebay.sync_policy");
         setState({ status: "ready", config, stats, auth, policies, rules, defaults });
+        setSyncPolicyDraft(syncPolicyFrom(syncPolicyEntry?.value));
         setRuleDraft({ ...rules.rules });
         setBannedWords(
           Array.isArray(rules.rules.banned_words) ? rules.rules.banned_words.join(", ") : "",
@@ -441,6 +459,26 @@ export function SettingsPage() {
       return saved.campaign_id
         ? `Promoted Listings saved — campaign ${saved.campaign_id} (0 eBay calls).`
         : "Promoted Listings saved — no campaign linked yet (0 eBay calls; auto-advertise will skip).";
+    });
+
+  const updateSyncPolicy = (patch: Partial<SyncPolicy>) =>
+    setSyncPolicyDraft((current) => (current ? { ...current, ...patch } : current));
+
+  const saveSyncPolicy = () =>
+    runAction("sync-policy", async () => {
+      if (!syncPolicyDraft) return "The sync policy has not loaded yet.";
+      const saved = await settingsApi.update("ebay.sync_policy", {
+        auto_pull_content: syncPolicyDraft.auto_pull_content,
+        auto_end_missing: syncPolicyDraft.auto_end_missing,
+        missing_grace_minutes: Math.max(0, Math.round(syncPolicyDraft.missing_grace_minutes)),
+      });
+      const next = syncPolicyFrom(saved.value);
+      setSyncPolicyDraft(next);
+      const content = next.auto_pull_content ? "auto-pulls eBay copy" : "flags drift only";
+      const missing = next.auto_end_missing
+        ? `auto-ends missing listings after ${next.missing_grace_minutes} min`
+        : "keeps missing listings flagged";
+      return `Sync policy saved — ${content}, ${missing} (applies on the next sync).`;
     });
 
   const ensureCampaign = () =>
@@ -1111,6 +1149,83 @@ export function SettingsPage() {
               </div>
             ) : (
               <p className="text-xs text-slate-500">Loading the Promoted Listings settings…</p>
+            )}
+          </Card>
+
+          <Card
+            title="Seller Hub sync policy"
+            description="How inventory sync reconciles manual eBay-side changes. Saving is local (0 eBay calls) and applies on the next sync immediately."
+            actions={
+              <Button
+                label={action === "sync-policy" ? "Saving…" : "Save policy"}
+                busy={action === "sync-policy"}
+                disabled={!syncPolicyDraft}
+                onClick={() => void saveSyncPolicy()}
+              />
+            }
+          >
+            {syncPolicyDraft ? (
+              <div className="grid gap-2">
+                <label className="flex items-center justify-between gap-3 border-b border-slate-100 py-1.5">
+                  <span className="text-xs text-slate-600">
+                    Auto-pull Seller Hub copy
+                    <span className="mt-0.5 block text-[11px] text-slate-400">
+                      Title, description, aspects, condition and category. Off (default) flags
+                      drift only — sync never overwrites your copy automatically.
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={syncPolicyDraft.auto_pull_content}
+                    onChange={(event) =>
+                      updateSyncPolicy({ auto_pull_content: event.target.checked })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-200"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-3 border-b border-slate-100 py-1.5">
+                  <span className="text-xs text-slate-600">
+                    Auto-end missing listings after the grace window
+                    <span className="mt-0.5 block text-[11px] text-slate-400">
+                      Off keeps a listing flagged as missing on eBay instead of ending it.
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={syncPolicyDraft.auto_end_missing}
+                    onChange={(event) =>
+                      updateSyncPolicy({ auto_end_missing: event.target.checked })
+                    }
+                    className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-200"
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-3 py-1.5">
+                  <span className="text-xs text-slate-600">
+                    Missing-listing grace window (minutes)
+                    <span className="mt-0.5 block text-[11px] text-slate-400">
+                      How long a listing that vanished from eBay stays flagged before it is
+                      auto-ended. 0 ends it on the first miss; 60 is the default.
+                    </span>
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={43200}
+                    step={5}
+                    value={syncPolicyDraft.missing_grace_minutes}
+                    onChange={(event) =>
+                      updateSyncPolicy({ missing_grace_minutes: Number(event.target.value) || 0 })
+                    }
+                    className="w-24 rounded border border-slate-300 px-2 py-1 text-right text-xs tabular-nums"
+                  />
+                </label>
+                <p className="text-[11px] text-slate-400">
+                  Price and quantity conflicts always keep the local value and are flagged — they
+                  are resolved per row with Use eBay / Keep mine / Ignore.
+                </p>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">Loading the sync policy…</p>
             )}
           </Card>
 

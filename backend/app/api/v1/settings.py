@@ -39,6 +39,9 @@ EDITABLE_SETTINGS = frozenset(
         # Promoted Listings campaign link + auto-advertise switch (P6). The dedicated card can
         # also verify/create the campaign; this entry keeps the raw document editable here.
         "ebay.promoted_listings",
+        # Two-way inventory sync policy (Seller Hub reconciliation): content drift handling,
+        # missing-listing grace window and the auto-end switch.
+        "ebay.sync_policy",
     }
 )
 

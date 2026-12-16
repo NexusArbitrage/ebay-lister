@@ -30,6 +30,7 @@ from app.schemas.product import (
     ShortStr,
     TitleStr,
 )
+from app.schemas.sync import SyncChangeRead, SyncSkipRead
 
 if TYPE_CHECKING:
     from app.services.pricing import MarginBreakdown
@@ -52,6 +53,10 @@ class InventoryCounts(BaseModel):
     ended: int = 0
     sold: int = 0
     not_listed: int = 0
+    #: Rows whose Seller Hub copy drifted from the local listing.
+    with_drift: int = 0
+    #: Rows flagged missing on eBay (still published locally, inside the grace window).
+    missing_on_ebay: int = 0
     margin: MarginSummaryRead = Field(default_factory=MarginSummaryRead)
 
 
@@ -135,6 +140,15 @@ class InventoryItemRead(BaseModel):
     #: ``True`` when a refresh withdrew the offer and never republished it — resumable.
     refresh_pending: bool = False
 
+    # --- Two-way Seller Hub reconciliation -------------------------------- #
+    #: Content fields that differ from eBay (flag-only until resolved).
+    drift_fields: list[str] = Field(default_factory=list)
+    drift_detected_at: UtcDatetime | None = None
+    #: ``True`` while the listing is flagged missing on eBay (inside the grace window).
+    missing_on_ebay_at: UtcDatetime | None = None
+    has_drift: bool = False
+    missing_on_ebay: bool = False
+
     # --- Table helpers ---------------------------------------------------- #
     photo_count: int = 0
     primary_photo_id: int | None = None
@@ -200,6 +214,15 @@ class InventoryItemRead(BaseModel):
             refresh_count=int(product.refresh_count or 0),
             previous_listing_id=product.previous_listing_id,
             refresh_pending=row.refresh_pending,
+            drift_fields=list(row.drift_fields),
+            drift_detected_at=(
+                listing.drift_detected_at if listing is not None else None
+            ),
+            missing_on_ebay_at=(
+                listing.missing_on_ebay_at if listing is not None else None
+            ),
+            has_drift=row.has_drift,
+            missing_on_ebay=row.missing_on_ebay,
             photo_count=photo_count,
             primary_photo_id=primary_photo_id,
         )
@@ -315,6 +338,9 @@ class InventorySyncResponse(BaseModel):
     """
 
     marketplace_id: str
+    #: The ``inventory_sync_runs`` audit row this outcome was recorded under.
+    run_id: int | None = None
+    scope: str = "CATALOGUE"
     inventory_items: int = 0
     offers_seen: int = 0
     orders_seen: int = 0
@@ -325,11 +351,30 @@ class InventorySyncResponse(BaseModel):
     #: Pick-list rows written from the same order feed (0 when it was refused).
     dispatch_units: int = 0
     ebay_calls: int = 0
+    #: Products skipped before any call (code + message on each row).
+    skipped: list[SyncSkipRead] = Field(default_factory=list)
+    #: Price/quantity conflicts kept local + flagged.
+    conflicts: int = 0
+    #: Listings whose Seller Hub copy drifted from the local listing.
+    drift_detected: int = 0
+    #: Listings flagged missing on eBay during this run.
+    missing_listings: int = 0
+    #: ``listing_sync_changes`` rows written (or refreshed) by this run.
+    changes_recorded: int = 0
     started_at: UtcDatetime
     finished_at: UtcDatetime
     #: Set when the order feed could not be read (a missing ``sell.fulfillment`` scope, say).
     orders_error: str | None = None
     errors: list[str] = Field(default_factory=list)
+
+
+class SyncChangeResolveResponse(BaseModel):
+    """Result of ``POST /inventory/changes/{change_id}/resolve``."""
+
+    change: SyncChangeRead
+    item: InventoryDetail | None = None
+    ebay_calls: int = 0
+    message: str | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -515,6 +560,7 @@ __all__ = [
     "InventoryAdResponse",
     "InventoryCounts",
     "InventoryDetail",
+    "SyncChangeResolveResponse",
     "InventoryEditResponse",
     "InventoryEndResponse",
     "InventoryItemRead",

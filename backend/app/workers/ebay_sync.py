@@ -32,6 +32,7 @@ from datetime import datetime
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.db.base import session_scope, utcnow
+from app.db.enums import SyncTrigger
 from app.services.ebay.client import EbayClient
 from app.services.ebay.factory import get_ebay_client
 from app.services.inventory_sync import SyncOutcome, sync_inventory
@@ -133,7 +134,12 @@ class EbaySyncWorker:
             return None
         try:
             with session_scope() as db:
-                outcome = sync_inventory(db, self._client_factory(), settings=self._settings)
+                outcome = sync_inventory(
+                    db,
+                    self._client_factory(),
+                    settings=self._settings,
+                    triggered_by=SyncTrigger.WORKER,
+                )
             with self._lock:
                 self._runs_completed += 1
                 self._last_run_at = outcome.finished_at

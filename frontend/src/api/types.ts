@@ -1222,6 +1222,10 @@ export interface InventoryCounts {
   ended: number;
   sold: number;
   not_listed: number;
+  /** Rows whose Seller Hub copy drifted from the local listing. */
+  with_drift: number;
+  /** Rows flagged missing on eBay (still published locally, inside the grace window). */
+  missing_on_ebay: number;
   /**
    * Profit totals. They sum only items with both a price and a COGS and say how many that was
    * (`net_profit_items`) and how many still need one (`cost_missing`) — never a fake £0.00.
@@ -1287,6 +1291,14 @@ export interface InventoryItem {
   /** `true` when a refresh withdrew the offer and never republished it — resumable. */
   refresh_pending: boolean;
 
+  /** Seller Hub content fields that differ from eBay (flag-only until resolved). */
+  drift_fields: string[];
+  drift_detected_at: string | null;
+  /** Set while the listing is flagged missing on eBay (inside the grace window). */
+  missing_on_ebay_at: string | null;
+  has_drift: boolean;
+  missing_on_ebay: boolean;
+
   photo_count: number;
   primary_photo_id: number | null;
 }
@@ -1343,9 +1355,64 @@ export interface InventoryEndResponse {
   listing_id: string | null;
 }
 
+export type SyncScope = "CATALOGUE" | "SELECTED" | "SINGLE";
+export type SyncRunStatus = "RUNNING" | "COMPLETED" | "COMPLETED_WITH_ERRORS" | "FAILED";
+export type SyncTrigger = "MANUAL" | "WORKER";
+export type SyncChangeKind = "PRICE" | "QUANTITY" | "STATUS" | "CONTENT" | "LISTING_MISSING";
+export type SyncChangeResolution =
+  | "APPLIED_FROM_EBAY"
+  | "CONFLICT"
+  | "ACKNOWLEDGED"
+  | "PULLED_LOCALLY"
+  | "PUSHED_TO_EBAY"
+  | "MARKED_ENDED"
+  | "AUTO_RESOLVED";
+
+/** One product a sync skipped before spending a call. */
+export interface SyncSkip {
+  product_id: number;
+  sku_code: string;
+  code: string;
+  message: string;
+}
+
+/** Body of `POST /inventory/sync` and `POST /inventory/sync/estimate` (every field optional). */
+export interface InventorySyncRequest {
+  product_ids?: number[];
+  include_untracked?: boolean;
+  include_orders?: boolean;
+}
+
+export interface InventorySyncEstimateItem {
+  product_id: number;
+  sku_code: string;
+  title: string | null;
+  eligible: boolean;
+  code: string | null;
+  message: string | null;
+  calls: number;
+}
+
+/** Result of `POST /inventory/sync/estimate` — **0 eBay calls**. */
+export interface InventorySyncEstimate {
+  marketplace_id: string;
+  scope: SyncScope;
+  include_untracked: boolean;
+  include_orders: boolean;
+  items: InventorySyncEstimateItem[];
+  eligible: number;
+  skipped: number;
+  inventory_calls: number;
+  offer_lookups: number;
+  orders_calls: number;
+  ebay_calls: number;
+}
+
 /** Result of either sync route: what was read, what changed and what it cost. */
 export interface InventorySyncResponse {
   marketplace_id: string;
+  run_id: number | null;
+  scope: SyncScope;
   inventory_items: number;
   offers_seen: number;
   orders_seen: number;
@@ -1356,10 +1423,93 @@ export interface InventorySyncResponse {
   /** Pick-list rows written from the same order feed (0 when it was refused). */
   dispatch_units: number;
   ebay_calls: number;
+  skipped: SyncSkip[];
+  conflicts: number;
+  drift_detected: number;
+  missing_listings: number;
+  changes_recorded: number;
   started_at: string;
   finished_at: string;
   orders_error: string | null;
   errors: string[];
+}
+
+/** One `inventory_sync_runs` audit row. */
+export interface SyncRun {
+  id: number;
+  scope: SyncScope;
+  triggered_by: SyncTrigger;
+  status: SyncRunStatus;
+  marketplace_id: string;
+  product_id: number | null;
+  requested_ids: number[] | null;
+  products_scanned: number;
+  products_updated: number;
+  listings_updated: number;
+  skipped: number;
+  conflicts: number;
+  drift_detected: number;
+  missing_listings: number;
+  changes_recorded: number;
+  ebay_calls: number;
+  orders_error: string | null;
+  errors: string[];
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface SyncRunPage {
+  items: SyncRun[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+/** One `listing_sync_changes` row (open when `resolution === "CONFLICT"`). */
+export interface SyncChange {
+  id: number;
+  sync_run_id: number | null;
+  product_id: number;
+  listing_id: number | null;
+  kind: SyncChangeKind;
+  field: string | null;
+  ebay_value: unknown;
+  local_value: unknown;
+  resolution: SyncChangeResolution;
+  message: string | null;
+  resolved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SyncRunDetail extends SyncRun {
+  changes: SyncChange[];
+}
+
+export interface SyncChangeList {
+  items: SyncChange[];
+  total: number;
+  open_count: number;
+}
+
+export type SyncChangeResolveAction =
+  | "ACKNOWLEDGE"
+  | "PULL_LOCALLY"
+  | "PUSH_LOCAL"
+  | "MARK_ENDED";
+
+export interface SyncChangeResolveResponse {
+  change: SyncChange;
+  item: InventoryDetail | null;
+  ebay_calls: number;
+  message: string | null;
+}
+
+/** `app_settings['ebay.sync_policy']` — the two-way Seller Hub sync policy. */
+export interface SyncPolicy {
+  auto_pull_content: boolean;
+  auto_end_missing: boolean;
+  missing_grace_minutes: number;
 }
 
 /* ------------------------------------------------------------------------- *

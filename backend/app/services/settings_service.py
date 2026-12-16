@@ -24,6 +24,79 @@ SEO_RULES_DESCRIPTION = (
     "Structured SEO constraints rendered into the vision prompt and enforced afterwards."
 )
 
+#: ``app_settings`` key holding the two-way inventory sync policy (seeded by migration 0013).
+SYNC_POLICY_KEY = "ebay.sync_policy"
+SYNC_POLICY_DESCRIPTION = (
+    "Two-way inventory sync policy: content drift handling, missing-listing grace and auto-end."
+)
+#: Minutes a missing listing stays flagged before auto-ending when nothing overrides it.
+DEFAULT_MISSING_GRACE_MINUTES = 60
+#: Upper bound for the grace window (30 days) — a hand-edited value cannot park a row forever.
+MAX_MISSING_GRACE_MINUTES = 43_200
+
+
+def default_sync_policy() -> dict[str, Any]:
+    """A fresh copy of the seeded sync-policy document."""
+    return {
+        "auto_pull_content": False,
+        "auto_end_missing": True,
+        "missing_grace_minutes": DEFAULT_MISSING_GRACE_MINUTES,
+    }
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    """Accept real JSON booleans plus the obvious string/number spellings."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
+
+
+def normalise_sync_policy(
+    raw: Any, *, fallback_grace_minutes: int | None = None
+) -> dict[str, Any]:
+    """Merge a stored document over the defaults, clamping the grace window.
+
+    ``missing_grace_minutes`` falls back to ``fallback_grace_minutes`` (the
+    ``EBAY_SYNC_MISSING_GRACE_MINUTES`` setting) when the stored value is absent or unusable,
+    so an existing install keeps its env default until the owner saves the card.
+    """
+    stored = raw if isinstance(raw, dict) else {}
+    fallback = (
+        int(fallback_grace_minutes)
+        if isinstance(fallback_grace_minutes, (int, float)) and int(fallback_grace_minutes) >= 0
+        else DEFAULT_MISSING_GRACE_MINUTES
+    )
+    grace_raw = stored.get("missing_grace_minutes")
+    try:
+        grace = int(grace_raw) if grace_raw is not None else fallback
+    except (TypeError, ValueError):
+        grace = fallback
+    if grace < 0:
+        grace = fallback
+    grace = min(grace, MAX_MISSING_GRACE_MINUTES)
+    return {
+        "auto_pull_content": _as_bool(stored.get("auto_pull_content"), False),
+        "auto_end_missing": _as_bool(stored.get("auto_end_missing"), True),
+        "missing_grace_minutes": grace,
+    }
+
+
+def sync_policy(db: Session, *, fallback_grace_minutes: int | None = None) -> dict[str, Any]:
+    """The effective sync policy (one row read, 0 eBay calls)."""
+    return normalise_sync_policy(
+        get_value(db, SYNC_POLICY_KEY, default_sync_policy()),
+        fallback_grace_minutes=fallback_grace_minutes,
+    )
+
 
 def list_settings(db: Session) -> list[AppSetting]:
     """Every setting, ordered by key (the Settings page renders them as a table)."""
@@ -83,12 +156,19 @@ def seo_rules(db: Session) -> dict[str, Any]:
 
 
 __all__ = [
+    "DEFAULT_MISSING_GRACE_MINUTES",
+    "MAX_MISSING_GRACE_MINUTES",
     "SEO_RULES_DESCRIPTION",
+    "SYNC_POLICY_DESCRIPTION",
+    "SYNC_POLICY_KEY",
+    "default_sync_policy",
     "ensure_seo_rules",
     "get_setting",
     "get_value",
     "list_settings",
+    "normalise_sync_policy",
     "seo_rules",
     "set_value",
+    "sync_policy",
     "update_value",
 ]
