@@ -165,6 +165,10 @@ _MUTABLE_TABLES = (
     "ai_generations",
     "publish_items",
     "product_status_history",
+    "ebay_transaction_fees",
+    "ebay_finance_transactions",
+    "ebay_payouts",
+    "ebay_finance_sync_runs",
     "listing_sync_changes",
     "inventory_sync_runs",
     "product_listings",
@@ -223,7 +227,7 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
     yield
 
     from app.db.base import session_scope
-    from app.services import pricing, prompt_service, settings_service
+    from app.services import finances_service, pricing, prompt_service, settings_service
     from app.services.ebay import marketing, postage
     from app.services.ebay.mapper import DEFAULT_POLICIES_KEY
     from app.services.vision import DEFAULT_SEO_RULES
@@ -272,6 +276,14 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
             settings_service.SYNC_POLICY_KEY,
             settings_service.default_sync_policy(),
             description=settings_service.SYNC_POLICY_DESCRIPTION,
+        )
+        # The UK VAT assumptions (migration 0014) are one global row too: a test that switches
+        # to STANDARD or edits the flat rate must not change the next test's profit maths.
+        settings_service.set_value(
+            db,
+            finances_service.VAT_SETTINGS_KEY,
+            finances_service.default_vat_settings(),
+            description=finances_service.VAT_SETTINGS_DESCRIPTION,
         )
         prompt_service.seed_default_template(db)
 

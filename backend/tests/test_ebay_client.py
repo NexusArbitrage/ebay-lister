@@ -94,13 +94,16 @@ def test_a_token_minted_without_the_commerce_scope_falls_back_to_sell_scopes() -
     # The older token cannot be widened, but publishing must keep working.
     assert client.auth.token() == ACCESS_TOKEN
 
-    first, core, last = fake.token_request_scopes
+    # Tier 1 (everything), tier 2 (marketing), tier 3 (core): all ask for Commerce; only the
+    # publisher-only tier (tier 4) drops it.
+    first, marketing, core, last = fake.token_request_scopes
     assert COMMERCE_SCOPE in first
     assert MARKETING_SCOPE in first
+    assert COMMERCE_SCOPE in marketing and MARKETING_SCOPE in marketing
     assert COMMERCE_SCOPE in core and MARKETING_SCOPE not in core
     assert COMMERCE_SCOPE not in last
     assert last == list(SELL_SCOPES)
-    assert client.tracker.auth_calls == 3
+    assert client.tracker.auth_calls == 4
     assert client.auth.has_marketing_scope is False
 
 
@@ -111,11 +114,13 @@ def test_a_token_minted_without_the_marketing_scope_falls_back_to_the_core_scope
     # A pre-P6 refresh token keeps publishing working; only Promoted Listings needs re-auth.
     assert client.auth.token() == ACCESS_TOKEN
 
-    first, second = fake.token_request_scopes
+    # Tier 1 (everything) and tier 2 (marketing) are refused; tier 3 (core) succeeds.
+    first, marketing, core = fake.token_request_scopes
     assert MARKETING_SCOPE in first
-    assert MARKETING_SCOPE not in second
-    assert COMMERCE_SCOPE in second
-    assert client.tracker.auth_calls == 2
+    assert MARKETING_SCOPE in marketing
+    assert MARKETING_SCOPE not in core
+    assert COMMERCE_SCOPE in core
+    assert client.tracker.auth_calls == 3
     assert client.auth.has_marketing_scope is False
 
 

@@ -88,6 +88,14 @@ CAMPAIGN_ADS_SUFFIX = "/ad"
 MARKETING_SCOPE = "https://api.ebay.com/oauth/api_scope/sell.marketing"
 FUNDING_MODEL_CPS = "COST_PER_SALE"
 
+#: Sell Finances v1 (P9). Served from ``apiz.*`` — the handler refuses it on the ``api`` host.
+PAYOUTS_PATH = "/sell/finances/v1/payout"
+TRANSACTIONS_PATH = "/sell/finances/v1/transaction"
+FUNDS_SUMMARY_PATH = "/sell/finances/v1/seller_funds_summary"
+FINANCES_SCOPE = "https://api.ebay.com/oauth/api_scope/sell.finances"
+FINANCES_HOSTS = frozenset({"apiz.ebay.com", "apiz.sandbox.ebay.com"})
+API_HOSTS = frozenset({"api.ebay.com", "api.sandbox.ebay.com"})
+
 
 def seller_hub_item(
     sku: str,
@@ -160,6 +168,205 @@ def campaign_row(
         "marketplaceId": marketplace_id,
         "startDate": "2026-12-15T00:00:00.000Z",
     }
+
+
+def payout_row(
+    payout_id: str = "PAYOUT-UK-1",
+    *,
+    amount: str = "29.29",
+    currency: str = "GBP",
+    status: str = "SUCCEEDED",
+    payout_date: str | None = "2026-12-10T08:00:00.000Z",
+    bank_reference: str | None = "EBAY-REF-778812",
+    instrument_type: str | None = "BANK_TRANSFER",
+    instrument_last4: str | None = "4412",
+    transaction_count: int | None = 5,
+) -> dict[str, Any]:
+    """One ``GET /sell/finances/v1/payout`` row shaped like a real UK payout."""
+    row: dict[str, Any] = {
+        "payoutId": payout_id,
+        "payoutStatus": status,
+        "amount": {"value": amount, "currency": currency},
+        "payoutInstrument": {
+            "instrumentType": instrument_type,
+            "instrumentLast4": instrument_last4,
+        },
+    }
+    if payout_date is not None:
+        row["payoutDate"] = payout_date
+    if bank_reference is not None:
+        row["bankReference"] = bank_reference
+    if transaction_count is not None:
+        row["transactionCount"] = transaction_count
+    return row
+
+
+def fee_line(
+    fee_type: str,
+    amount: str,
+    *,
+    currency: str = "GBP",
+    memo: str | None = None,
+) -> dict[str, Any]:
+    """One ``fees[]`` entry — a positive magnitude, exactly as eBay reports it."""
+    fee: dict[str, Any] = {
+        "feeType": fee_type,
+        "amount": {"value": amount, "currency": currency},
+    }
+    if memo:
+        fee["feeMemo"] = memo
+    return fee
+
+
+def _pence(value: str) -> int:
+    """``"24.99"`` → ``2499`` (fixture maths only)."""
+    whole, _, fraction = value.partition(".")
+    return int(whole) * 100 + int((fraction + "00")[:2])
+
+
+def sale_transaction(
+    transaction_id: str = "TX-SALE-1",
+    *,
+    order_id: str = "12-12345-67890",
+    line_item_id: str = "LI-1",
+    amount: str = "24.99",
+    currency: str = "GBP",
+    fees: list[dict[str, Any]] | None = None,
+    payout_id: str | None = "PAYOUT-UK-1",
+    date: str = "2026-12-09T10:15:00.000Z",
+    ebay_collected_tax: str | None = None,
+) -> dict[str, Any]:
+    """One ``SALE`` transaction: positive ``amount.value`` + ``bookingEntry: CREDIT``."""
+    row: dict[str, Any] = {
+        "transactionId": transaction_id,
+        "transactionType": "SALE",
+        "transactionStatus": "FUNDS_AVAILABLE",
+        "transactionDate": date,
+        "amount": {"value": amount, "currency": currency},
+        "bookingEntry": "CREDIT",
+        "currency": currency,
+        "orderId": order_id,
+        "orderLineItems": [
+            {
+                "lineItemId": line_item_id,
+                "feeBasisAmount": {"value": amount, "currency": currency},
+            }
+        ],
+        "salesRecordReference": f"SR-{order_id}",
+    }
+    if payout_id:
+        row["payoutId"] = payout_id
+    fee_rows = (
+        list(fees)
+        if fees is not None
+        else [
+            fee_line("FINAL_VALUE_FEE", "3.20", currency=currency),
+            fee_line("FINAL_VALUE_FEE_FIXED_PER_ORDER", "0.30", currency=currency),
+        ]
+    )
+    if fee_rows:
+        total = sum(_pence(str(fee["amount"]["value"])) for fee in fee_rows)
+        row["fees"] = fee_rows
+        row["totalFeeAmount"] = {
+            "value": f"{total // 100}.{total % 100:02d}",
+            "currency": currency,
+        }
+        row["totalFeeBasisAmount"] = {"value": amount, "currency": currency}
+    if ebay_collected_tax is not None:
+        row["ebayCollectedTax"] = {"value": ebay_collected_tax, "currency": currency}
+    return row
+
+
+def debit_transaction(
+    transaction_type: str,
+    transaction_id: str,
+    *,
+    amount: str,
+    payout_id: str | None = "PAYOUT-UK-1",
+    order_id: str | None = None,
+    currency: str = "GBP",
+    date: str = "2026-12-09T10:20:00.000Z",
+    memo: str | None = None,
+) -> dict[str, Any]:
+    """A ``DEBIT`` movement with a **positive** ``amount.value`` (how eBay UK reports it)."""
+    row: dict[str, Any] = {
+        "transactionId": transaction_id,
+        "transactionType": transaction_type,
+        "transactionStatus": "FUNDS_AVAILABLE",
+        "transactionDate": date,
+        "amount": {"value": amount, "currency": currency},
+        "bookingEntry": "DEBIT",
+        "currency": currency,
+    }
+    if payout_id:
+        row["payoutId"] = payout_id
+    if order_id:
+        row["orderId"] = order_id
+    if memo:
+        row["transactionMemo"] = memo
+    return row
+
+
+def uk_payout_transactions() -> list[dict[str, Any]]:
+    """The five movements behind :func:`payout_row` — they sum to ``29.29`` exactly.
+
+    ``24.99 + 18.50 − 10.00 − 2.70 − 1.50 = 29.29``: two sales (one with an ad fee), one
+    refund, one eBay shipping label and one non-sale charge.
+    """
+    return [
+        sale_transaction(
+            "TX-SALE-1",
+            order_id="12-12345-67890",
+            line_item_id="LI-1",
+            amount="24.99",
+            fees=[
+                fee_line("FINAL_VALUE_FEE", "3.20"),
+                fee_line("FINAL_VALUE_FEE_FIXED_PER_ORDER", "0.30"),
+                fee_line("AD_FEE", "0.50"),
+            ],
+            date="2026-12-09T10:15:00.000Z",
+        ),
+        sale_transaction(
+            "TX-SALE-2",
+            order_id="12-12345-67891",
+            line_item_id="LI-2",
+            amount="18.50",
+            fees=[
+                fee_line("FINAL_VALUE_FEE", "2.37"),
+                fee_line("FINAL_VALUE_FEE_FIXED_PER_ORDER", "0.30"),
+            ],
+            date="2026-12-09T11:40:00.000Z",
+        ),
+        debit_transaction(
+            "REFUND",
+            "TX-REFUND-1",
+            amount="10.00",
+            order_id="12-12345-67870",
+            date="2026-12-09T12:05:00.000Z",
+        ),
+        debit_transaction(
+            "SHIPPING_LABEL",
+            "TX-LABEL-1",
+            amount="2.70",
+            order_id="12-12345-67890",
+            date="2026-12-09T13:10:00.000Z",
+        ),
+        debit_transaction(
+            "NON_SALE_CHARGE",
+            "TX-CHARGE-1",
+            amount="1.50",
+            date="2026-12-09T14:00:00.000Z",
+            memo="Store subscription",
+        ),
+    ]
+
+
+#: ``getSellerFundsSummary`` answer: Available / Processing / On Hold in GBP.
+UK_FUNDS_SUMMARY: dict[str, Any] = {
+    "availableFunds": {"value": "412.37", "currency": "GBP"},
+    "processingFunds": {"value": "29.29", "currency": "GBP"},
+    "onHoldFunds": {"value": "5.00", "currency": "GBP"},
+}
 
 
 FULFILLMENT_POLICIES: dict[str, Any] = {
@@ -470,6 +677,25 @@ class FakeEbay:
     #: When set, every Sell Marketing path answers with this status code.
     marketing_failure_status: int | None = None
 
+    # --- Sell Finances (P9) --------------------------------------------- #
+    #: Payout rows ``GET /payout`` and ``GET /payout/{id}`` serve.
+    payouts: list[dict[str, Any]] = field(default_factory=list)
+    #: Transaction rows ``GET /transaction`` serves.
+    transactions: list[dict[str, Any]] = field(default_factory=list)
+    #: ``getSellerFundsSummary`` body (Available / Processing / On Hold).
+    funds_summary: dict[str, Any] = field(default_factory=lambda: dict(UK_FUNDS_SUMMARY))
+    #: When set, every Sell Finances path answers with this status code (403 = no scope).
+    finances_failure_status: int | None = None
+    #: When set, only ``seller_funds_summary`` answers with this status code.
+    funds_summary_failure_status: int | None = None
+    #: When True, ``seller_funds_summary`` answers 204 with no body.
+    funds_summary_empty: bool = False
+    #: When True, a token request asking for ``sell.finances`` is refused with ``invalid_scope``
+    #: — a refresh token minted with Marketing but before P9.
+    token_rejects_finances_scope: bool = False
+    #: Bodies of every finances request, in arrival order: ``{path, host, params}``.
+    finances_requests: list[dict[str, Any]] = field(default_factory=list)
+
     # --- Comps (Browse item summary search, P5) ------------------------- #
     #: ``itemSummaries[]`` rows the Browse search returns.
     comp_items: list[dict[str, Any]] = field(default_factory=list)
@@ -585,6 +811,10 @@ class FakeEbay:
         """Requests that reached any Sell Marketing path (token exchanges excluded)."""
         return sum(1 for path in self.paths if "/sell/marketing/" in path)
 
+    def finances_count(self) -> int:
+        """Requests that reached any Sell Finances path (token exchanges excluded)."""
+        return sum(1 for path in self.paths if "/sell/finances/" in path)
+
     # -- transport ------------------------------------------------------- #
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -612,7 +842,41 @@ class FakeEbay:
                         "error_description": "exceeds the scope granted to the client",
                     },
                 )
+            if self.token_rejects_finances_scope and FINANCES_SCOPE in _scopes(request):
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": "invalid_scope",
+                        "error_description": "exceeds the scope granted to the client",
+                    },
+                )
             return httpx.Response(200, json={"access_token": ACCESS_TOKEN, "expires_in": 7200})
+
+        host = request.url.host
+        if "/sell/finances/" in path:
+            # The Finances API lives on ``apiz``; hitting it on ``api`` is what a wrong base
+            # looks like in production, so the fake refuses it exactly as eBay's gateway does.
+            if host not in FINANCES_HOSTS:
+                return httpx.Response(
+                    404,
+                    json={
+                        "errors": [
+                            {
+                                "errorId": 404,
+                                "message": f"sell/finances must use apiz, got {host}",
+                            }
+                        ]
+                    },
+                )
+            self.finances_requests.append(
+                {"path": path, "host": host, "params": dict(request.url.params)}
+            )
+            return self._finances(request, path)
+        if host not in API_HOSTS:
+            return httpx.Response(
+                404,
+                json={"errors": [{"errorId": 404, "message": f"unexpected host {host}"}]},
+            )
 
         if self.status_sequence:
             queued = self.status_sequence.pop(0)
@@ -889,6 +1153,60 @@ class FakeEbay:
         return httpx.Response(
             200,
             json={"itemSummaries": self.comp_items, "total": len(self.comp_items)},
+        )
+
+    # -- Sell Finances (P9) ---------------------------------------------- #
+    def _finances(self, request: httpx.Request, path: str) -> httpx.Response:
+        """Sell Finances routes, strict about the things real eBay rejects.
+
+        Only ``GET`` on the ``apiz`` host with the marketplace header and a ``filter`` on the
+        collections: a wrong verb, missing header or missing filter is a 400, not a silent 200.
+        """
+        if self.finances_failure_status is not None:
+            return httpx.Response(
+                self.finances_failure_status,
+                json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
+            )
+        if request.method != "GET" or request.content:
+            return self._bad_request()
+        marketplace = str(request.headers.get("x-ebay-c-marketplace-id") or "").strip().upper()
+        if marketplace not in {
+            "EBAY_AU",
+            "EBAY_CA",
+            "EBAY_DE",
+            "EBAY_ES",
+            "EBAY_FR",
+            "EBAY_GB",
+            "EBAY_IT",
+            "EBAY_US",
+        }:
+            return self._bad_request()
+        if path in {PAYOUTS_PATH, TRANSACTIONS_PATH}:
+            if not str(request.url.params.get("filter") or "").strip():
+                return self._bad_request()
+        if path == PAYOUTS_PATH:
+            return self._page(self.payouts, request, "payouts")
+        if path == TRANSACTIONS_PATH:
+            return self._page(self.transactions, request, "transactions")
+        if path == FUNDS_SUMMARY_PATH:
+            if self.funds_summary_failure_status is not None:
+                return httpx.Response(
+                    self.funds_summary_failure_status,
+                    json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
+                )
+            if self.funds_summary_empty:
+                return httpx.Response(204)
+            return httpx.Response(200, json=self.funds_summary)
+        if path.startswith(f"{PAYOUTS_PATH}/"):
+            payout_id = path.rsplit("/", 1)[-1]
+            for row in self.payouts:
+                if str(row.get("payoutId") or "") == payout_id:
+                    return httpx.Response(200, json=row)
+            return httpx.Response(
+                404, json={"errors": [{"errorId": 404, "message": "Payout not found."}]}
+            )
+        return httpx.Response(
+            404, json={"errors": [{"errorId": 404, "message": f"unhandled {path}"}]}
         )
 
     # -- Promoted Listings (Sell Marketing v1) --------------------------- #
@@ -1299,6 +1617,7 @@ __all__ = [
     "AD_CAMPAIGN_COLLECTION",
     "AD_CAMPAIGN_PREFIX",
     "AD_ITEM_ERROR",
+    "API_HOSTS",
     "ASPECTS_PATH",
     "ASPECTS_SUFFIX",
     "BROWSE_SEARCH_PATH",
@@ -1311,8 +1630,11 @@ __all__ = [
     "CATEGORY_TREE",
     "COMMERCE_SCOPE",
     "CONDITIONS_SUFFIX",
+    "FINANCES_HOSTS",
+    "FINANCES_SCOPE",
     "FULFILLMENT_POLICIES",
     "FULFILLMENT_PATH",
+    "FUNDS_SUMMARY_PATH",
     "FakeEbay",
     "INVENTORY_ITEM_PATH",
     "INVENTORY_PATH",
@@ -1330,21 +1652,29 @@ __all__ = [
     "ORDERS_PATH",
     "PAYMENT_POLICIES",
     "PAYMENT_PATH",
+    "PAYOUTS_PATH",
     "PUBLISH_PATH",
     "RETURN_POLICIES",
     "RETURN_PATH",
     "SUGGESTIONS_SUFFIX",
     "TOKEN_PATH",
+    "TRANSACTIONS_PATH",
     "TREE_ID_PATH",
     "TREE_PATH",
+    "UK_FUNDS_SUMMARY",
     "UPDATE_BID_SUFFIX",
     "WITHDRAW_SUFFIX",
     "campaign_row",
     "comp_row",
+    "debit_transaction",
+    "fee_line",
     "make_client",
     "make_settings",
     "make_storage",
+    "payout_row",
+    "sale_transaction",
     "seller_hub_item",
     "seller_hub_offer",
+    "uk_payout_transactions",
 ]
 

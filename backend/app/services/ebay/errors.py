@@ -67,6 +67,31 @@ class MarketingScopeMissingError(EbayError):
     )
 
 
+class FinancesScopeMissingError(EbayError):
+    """The refresh token was minted without ``sell.finances`` (Sell Finances is refused).
+
+    A 409 like :class:`MarketingScopeMissingError`: nothing is broken on eBay's side — the
+    owner has to re-run ``scripts/ebay_oauth_bootstrap.py`` and replace ``EBAY_REFRESH_TOKEN``
+    to widen the grant.
+    """
+
+    code = "FINANCES_SCOPE_MISSING"
+    status_code = 409
+    message = (
+        "The eBay refresh token has no sell.finances scope. Re-run "
+        "scripts/ebay_oauth_bootstrap.py and replace EBAY_REFRESH_TOKEN to read payouts and "
+        "fees."
+    )
+
+
+class FinancesMarketplaceUnsupportedError(EbayError):
+    """``EBAY_MARKETPLACE_ID`` is not a marketplace the Sell Finances API serves."""
+
+    code = "FINANCES_MARKETPLACE_UNSUPPORTED"
+    status_code = 422
+    message = "The Sell Finances API does not serve the configured eBay marketplace."
+
+
 class EbayApiError(EbayError):
     """A non-retryable (or retry-exhausted) eBay API response."""
 
@@ -103,5 +128,7 @@ __all__ = [
     "EbayAuthError",
     "EbayError",
     "EbayNotConfiguredError",
+    "FinancesMarketplaceUnsupportedError",
+    "FinancesScopeMissingError",
     "MarketingScopeMissingError",
 ]

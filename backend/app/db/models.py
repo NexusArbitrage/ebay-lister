@@ -1,6 +1,6 @@
 """Model registry.
 
-Importing this module guarantees that ``Base.metadata`` contains all 18 tables.
+Importing this module guarantees that ``Base.metadata`` contains every mapped table.
 Alembic's ``env.py`` imports it before reading ``target_metadata``.
 """
 
@@ -16,6 +16,12 @@ from app.models.ebay import (
     InventorySyncRun,
     ListingSyncChange,
     ProductListing,
+)
+from app.models.finance import (
+    EbayFinanceSyncRun,
+    EbayFinanceTransaction,
+    EbayPayout,
+    EbayTransactionFee,
 )
 from app.models.ingestion import IngestionRun
 from app.models.photo import Photo
@@ -47,6 +53,10 @@ MODEL_TABLES: tuple[str, ...] = (
     DispatchUnit.__tablename__,
     InventorySyncRun.__tablename__,
     ListingSyncChange.__tablename__,
+    EbayPayout.__tablename__,
+    EbayFinanceTransaction.__tablename__,
+    EbayTransactionFee.__tablename__,
+    EbayFinanceSyncRun.__tablename__,
 )
 
 __all__ = [
@@ -57,8 +67,12 @@ __all__ = [
     "EbayCategory",
     "EbayCategoryAspect",
     "EbayCategorySuggestion",
+    "EbayFinanceSyncRun",
+    "EbayFinanceTransaction",
     "EbayNotification",
+    "EbayPayout",
     "EbayPolicy",
+    "EbayTransactionFee",
     "IngestionRun",
     "InventorySyncRun",
     "ListingSyncChange",

@@ -42,6 +42,9 @@ EDITABLE_SETTINGS = frozenset(
         # Two-way inventory sync policy (Seller Hub reconciliation): content drift handling,
         # missing-listing grace window and the auto-end switch.
         "ebay.sync_policy",
+        # UK VAT status for the Finances breakdown (P9): scheme, standard rate, flat rate and
+        # whether eBay fees are VAT-inclusive. Seeded by migration 0014 as NONE.
+        "accounting.uk_vat",
     }
 )
 

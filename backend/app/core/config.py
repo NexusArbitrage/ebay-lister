@@ -278,6 +278,17 @@ class Settings(BaseSettings):
         return f"https://{host}"
 
     @property
+    def ebay_finances_api_base_url(self) -> str:
+        """Root URL of the Sell Finances API — a **different host** from the Sell APIs.
+
+        eBay serves the Finances API from ``apiz`` (not ``api``) in both environments: calling
+        ``/sell/finances/v1/payout`` on ``api.ebay.com`` answers 404, so every finance request
+        goes through :meth:`EbayClient.get_json` with this base.
+        """
+        host = "apiz.ebay.com" if self.ebay_env == "production" else "apiz.sandbox.ebay.com"
+        return f"https://{host}"
+
+    @property
     def ebay_oauth_token_url(self) -> str:
         """Refresh-token exchange endpoint (identical path in both environments)."""
         return f"{self.ebay_api_base_url}/identity/v1/oauth2/token"

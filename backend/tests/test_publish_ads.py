@@ -322,9 +322,10 @@ def test_a_token_without_the_marketing_scope_skips_the_ads_with_scope_missing(
         ProductStatus.PUBLISHED
     }
     assert fake.marketing_count() == 0
-    first, second = fake.token_request_scopes
+    first, marketing, core = fake.token_request_scopes
     assert MARKETING_SCOPE in first
-    assert MARKETING_SCOPE not in second
+    assert MARKETING_SCOPE in marketing
+    assert MARKETING_SCOPE not in core
 
 
 def test_dry_run_with_ads_simulates_the_call_and_touches_nothing(

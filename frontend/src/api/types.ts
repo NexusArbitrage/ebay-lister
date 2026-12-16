@@ -847,6 +847,10 @@ export interface EbayAuthStatus {
   marketing_scope: boolean | null;
   /** `true` once an exchange proved the marketing scope is missing (re-auth needed). */
   marketing_reauth_required: boolean;
+  /** Whether the refresh token carries `sell.finances`; `null` until a token exchange ran. */
+  finances_scope: boolean | null;
+  /** `true` once an exchange proved the finances scope is missing (re-auth needed). */
+  finances_reauth_required: boolean;
 }
 
 export interface EbayTokenRefresh {
@@ -1733,3 +1737,205 @@ export interface InventoryAdResponse {
   ebay_calls: number;
 }
 
+
+/* ------------------------------------------------------------------------- *
+ * eBay Finances — `/finances/*` (P9)
+ *
+ * Reads are 0-call local reads from the synced mirror; `POST /finances/sync` costs 3+
+ * calls and reports `ebay_calls`. Money is integer pence and `amount_cents` is signed
+ * (eBay reports a positive magnitude plus `bookingEntry: CREDIT | DEBIT`).
+ * ------------------------------------------------------------------------- */
+
+export type FinancesSyncStatus = "RUNNING" | "COMPLETED" | "COMPLETED_WITH_ERRORS" | "FAILED";
+
+export type VatScheme = "NONE" | "STANDARD" | "FLAT_RATE" | "MARGIN";
+
+/** `accounting.uk_vat` — the UK VAT assumptions the breakdown uses (0 eBay calls). */
+export interface VatSettings {
+  vat_scheme: VatScheme;
+  vat_rate_pct: number;
+  flat_rate_pct: number;
+  ebay_fees_include_vat: boolean;
+}
+
+/** `POST /finances/sync` and `/sync/estimate` body. */
+export interface FinancesSyncRequest {
+  days?: number | null;
+  force?: boolean;
+}
+
+/** What a sync will cost (3 calls minimum) and what is already cached. */
+export interface FinancesSyncEstimate {
+  marketplace_id: string;
+  window_start: string;
+  window_end: string;
+  window_days: number;
+  estimated_calls: number;
+  local_payouts: number;
+  local_transactions: number;
+  last_synced_at: string | null;
+  status: FinancesSyncStatus | null;
+  funds_summary_fetched_at: string | null;
+  finances_scope: boolean | null;
+}
+
+/** What the sync did and how many eBay calls it spent. */
+export interface FinancesSyncResult {
+  marketplace_id: string;
+  window_start: string;
+  window_end: string;
+  status: FinancesSyncStatus;
+  skipped: boolean;
+  run_id: number | null;
+  payouts_fetched: number;
+  payouts_upserted: number;
+  transactions_fetched: number;
+  transactions_upserted: number;
+  fees_recorded: number;
+  reconciled_payouts: number;
+  unreconciled_payouts: number;
+  unmatched_transactions: number;
+  ebay_calls: number;
+  funds_summary_fetched: boolean;
+  errors: string[];
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+/** Available / Processing / On Hold from the cached `sellerFundsSummary` (0 calls). */
+export interface FinancesFundsSummary {
+  available_cents: number | null;
+  processing_cents: number | null;
+  on_hold_cents: number | null;
+  currency: string | null;
+  fetched_at: string | null;
+  raw_present: boolean;
+}
+
+/** One payout's full breakdown — mirrors `PayoutBreakdown` field for field. */
+export interface FinancesBreakdown {
+  payout_id: string;
+  payout_status: string;
+  payout_date: string | null;
+  currency: string;
+  payout_amount_cents: number;
+  transaction_count: number;
+  gross_sales_cents: number;
+  refunds_cents: number;
+  shipping_labels_cents: number;
+  other_charges_cents: number;
+  transaction_total_cents: number;
+  selling_fees_cents: number;
+  ad_fees_cents: number;
+  other_fees_cents: number;
+  total_fees_cents: number;
+  ebay_collected_tax_cents: number;
+  reconciled: boolean;
+  difference_cents: number;
+  foreign_currency_transactions: number;
+  net_payout_after_shipping_cents: number;
+  matched_cogs_cents: number;
+  cogs_matched_orders: number;
+  missing_cogs_orders: string[];
+  profit_cogs_complete: boolean;
+  realized_net_profit_cents: number | null;
+  vat_scheme: VatScheme;
+  seller_output_vat_cents: number;
+  fee_input_vat_cents: number;
+  currencies: string[];
+  currency_mismatch: boolean;
+  warnings: string[];
+}
+
+export interface FinancesPayout {
+  payout_id: string;
+  marketplace_id: string;
+  payout_status: string;
+  payout_date: string | null;
+  amount_cents: number;
+  currency: string;
+  bank_reference: string | null;
+  instrument_type: string | null;
+  instrument_last4: string | null;
+  transaction_count: number | null;
+  synced_at: string;
+}
+
+export interface FinancesPayoutRow {
+  payout: FinancesPayout;
+  breakdown: FinancesBreakdown;
+}
+
+export interface FinancesPayoutPage {
+  items: FinancesPayoutRow[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface FinancesFee {
+  fee_type: string;
+  amount_cents: number;
+  currency: string;
+  booking_entry: string | null;
+  line_item_id: string | null;
+  fee_memo: string | null;
+}
+
+export interface FinancesTransaction {
+  transaction_id: string;
+  payout_id: string | null;
+  transaction_type: string;
+  transaction_status: string | null;
+  booking_entry: string | null;
+  transaction_date: string | null;
+  amount_cents: number;
+  currency: string;
+  total_fee_amount_cents: number | null;
+  ebay_collected_tax_cents: number | null;
+  order_id: string | null;
+  order_line_item_id: string | null;
+  sales_record_reference: string | null;
+  fees: FinancesFee[];
+}
+
+export interface FinancesPayoutDetail {
+  payout: FinancesPayout;
+  breakdown: FinancesBreakdown;
+  transactions: FinancesTransaction[];
+  ebay_calls: number;
+  refreshed: boolean;
+}
+
+export interface FinancesSummary {
+  marketplace_id: string;
+  window_start: string;
+  window_end: string;
+  window_days: number;
+  currency: string;
+  payouts_count: number;
+  payout_total_cents: number;
+  gross_sales_cents: number;
+  refunds_cents: number;
+  shipping_labels_cents: number;
+  other_charges_cents: number;
+  selling_fees_cents: number;
+  ad_fees_cents: number;
+  other_fees_cents: number;
+  total_fees_cents: number;
+  ebay_collected_tax_cents: number;
+  reconciled_payouts: number;
+  unreconciled_payouts: number;
+  matched_cogs_cents: number;
+  missing_cogs_orders: number;
+  profit_cogs_complete: boolean;
+  vat_scheme: VatScheme;
+  seller_output_vat_cents: number;
+  fee_input_vat_cents: number;
+  net_payout_after_shipping_cents: number;
+  realized_net_profit_cents: number | null;
+  mixed_currencies: string[];
+  funds: FinancesFundsSummary;
+  last_synced_at: string | null;
+  warnings: string[];
+}

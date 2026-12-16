@@ -1,7 +1,8 @@
-"""ORM models — 18 tables, matching PLAN.md §3 plus the dispatch pick list (P2).
+"""ORM models — every mapped table (PLAN.md §3 plus the later phases' audit tables).
 
 Importing this package registers every model on ``Base.metadata``; Alembic and
-``Base.metadata.create_all`` therefore see the complete schema.
+``Base.metadata.create_all`` therefore see the complete schema. The table count is asserted in
+``tests/test_schema.py`` against :data:`app.db.models.MODEL_TABLES`.
 """
 
 from app.models.ai import AiGeneration, PromptTemplate
@@ -14,6 +15,12 @@ from app.models.ebay import (
     InventorySyncRun,
     ListingSyncChange,
     ProductListing,
+)
+from app.models.finance import (
+    EbayFinanceSyncRun,
+    EbayFinanceTransaction,
+    EbayPayout,
+    EbayTransactionFee,
 )
 from app.models.ingestion import IngestionRun
 from app.models.photo import Photo
@@ -28,8 +35,12 @@ __all__ = [
     "DispatchUnit",
     "EbayCategory",
     "EbayCategoryAspect",
+    "EbayFinanceSyncRun",
+    "EbayFinanceTransaction",
     "EbayNotification",
+    "EbayPayout",
     "EbayPolicy",
+    "EbayTransactionFee",
     "IngestionRun",
     "InventorySyncRun",
     "ListingSyncChange",

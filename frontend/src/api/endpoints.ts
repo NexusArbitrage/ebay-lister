@@ -19,6 +19,12 @@ import type {
   CampaignMutationResponse,
   DispatchPickList,
   DispatchPickResponse,
+  FinancesPayoutDetail,
+  FinancesPayoutPage,
+  FinancesSummary,
+  FinancesSyncEstimate,
+  FinancesSyncRequest,
+  FinancesSyncResult,
   GenerateResponse,
   IngestStatusResponse,
   IngestionRun,
@@ -888,6 +894,72 @@ export const pricingApi = {
       signal,
       timeoutMs: 8_000,
     }),
+};
+
+/**
+ * eBay Finances (P9) — payouts and their fee breakdown.
+ *
+ * Reading is always **0 eBay calls**: `summary`, `payouts`, `payout` and `exportCsvUrl` serve
+ * the local mirror. `POST /finances/sync/estimate` is local too and prices the sync (3 calls
+ * minimum); `POST /finances/sync` spends what it quotes. `payout(refresh: true)` is the one
+ * read that spends a call (1) to re-read one payout's bank metadata.
+ */
+export const financesApi = {
+  /** `POST /finances/sync/estimate` — price a sync before spending it (0 calls). */
+  estimateSync: (
+    payload: FinancesSyncRequest = {},
+    signal?: AbortSignal,
+  ): Promise<FinancesSyncEstimate> =>
+    request<FinancesSyncEstimate>("/finances/sync/estimate", {
+      method: "POST",
+      body: payload,
+      signal,
+      timeoutMs: 8_000,
+    }),
+
+  /** `POST /finances/sync` — fetch payouts, transactions and the funds summary (3+ calls). */
+  sync: (payload: FinancesSyncRequest = {}): Promise<FinancesSyncResult> =>
+    request<FinancesSyncResult>("/finances/sync", {
+      method: "POST",
+      body: payload,
+      timeoutMs: 120_000,
+    }),
+
+  /** `GET /finances/summary` — portfolio totals, VAT, COGS and cached funds (0 calls). */
+  summary: (days?: number, signal?: AbortSignal): Promise<FinancesSummary> =>
+    request<FinancesSummary>(`/finances/summary${queryString({ days })}`, {
+      signal,
+      timeoutMs: 15_000,
+    }),
+
+  /** `GET /finances/payouts` — one page of payouts with their breakdowns (0 calls). */
+  payouts: (
+    {
+      days,
+      limit,
+      offset,
+      signal,
+    }: { days?: number; limit?: number; offset?: number; signal?: AbortSignal } = {},
+  ): Promise<FinancesPayoutPage> =>
+    request<FinancesPayoutPage>(`/finances/payouts${queryString({ days, limit, offset })}`, {
+      signal,
+    }),
+
+  /** `GET /finances/payouts/{id}` — breakdown + transactions (0 calls; refresh = 1 call). */
+  payout: (
+    payoutId: string,
+    { refresh = false, signal }: { refresh?: boolean; signal?: AbortSignal } = {},
+  ): Promise<FinancesPayoutDetail> =>
+    request<FinancesPayoutDetail>(
+      `/finances/payouts/${encodeURIComponent(payoutId)}${
+        refresh ? queryString({ refresh: "true" }) : ""
+      }`,
+      { signal, timeoutMs: refresh ? 30_000 : 15_000 },
+    ),
+
+  /** Absolute URL of `GET /finances/payouts/{id}/export.csv` (0 calls, direct download). */
+  exportCsvUrl: (payoutId: string): string =>
+    `${API_BASE_URL}/finances/payouts/${encodeURIComponent(payoutId)}/export.csv`,
 };
 
 /** App settings and the R2 health check (PLAN.md §4.8). */

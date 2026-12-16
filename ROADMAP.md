@@ -110,6 +110,28 @@ are additive. Each priority is independently shippable and independently testabl
       Settings → Seller Hub sync policy card, and `tests/test_inventory_sync_drift.py` (including
       `EBAY_GB`/`GBP` currency and call-count assertions).
 
+- [x] **P9 — eBay Finances (payouts + fee breakdown):** Mirror the Sell Finances API so the
+      payout report, the fee breakdown, the reconciliation proof and realized profit are
+      **0-call** local reads, with the foundation the Xero replacement builds on. — shipped as
+      migration `0014_ebay_finances` (`ebay_payouts`, `ebay_finance_transactions`,
+      `ebay_transaction_fees`, `ebay_finance_sync_runs`, `app_settings['accounting.uk_vat']`),
+      `app/services/ebay/finances.py` (`GET /sell/finances/v1/payout`, `payout/{id}`,
+      `transaction`, `seller_funds_summary` on the `apiz` host, paged, metered, 403 → 409),
+      signed `amount_cents` derived from `bookingEntry` (plain
+      `SUM(amount_cents) == payout.amount_cents` reconciliation), `app/services/finance_breakdown.py`
+      (pure integer-pence buckets, VAT schemes NONE/STANDARD/FLAT_RATE/MARGIN,
+      `realized net profit = net payout after shipping − output VAT − matched COGS`, `null`
+      profit until every sale order has a COGS), `app/services/finances_service.py` (0-call
+      `estimate_sync`, re-runnable `run_sync(force=)` with a 5-minute skip guard, cached funds
+      summary, CSV export), `POST/GET /api/v1/finances/*`, the 4-tier OAuth fallback
+      `(OAUTH_SCOPES, MARKETING_SCOPES, CORE_SCOPES, SELL_SCOPES)` plus `finances_scope` on
+      `/ebay/auth/status`, the `/finances` page (KPI strip, estimate-first sync dialog, payouts
+      table, breakdown drawer, CSV link) and the Settings → *Accounting & UK VAT* card, and
+      `tests/test_ebay_finances.py` / `test_finances_service.py` / `test_finances_api.py`.
+      **Deferred by design:** the Xero export itself (a separate `xero_*` table in `0015`);
+      splitting buyer-paid postage out of gross sales (the orders feed is not persisted); and
+      real eBay payloads are validated against the fixture shape only until the first live sync.
+
 ## Production Cutover Checklist
 
 Run this **once**, after every priority above is either done or explicitly deferred, and

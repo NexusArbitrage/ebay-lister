@@ -41,6 +41,10 @@ class EbayAuthStatusResponse(BaseModel):
     marketing_scope: bool | None = None
     #: ``True`` when a token exchange proved the marketing scope is missing (re-auth needed).
     marketing_reauth_required: bool = False
+    #: Whether the refresh token carries ``sell.finances`` — ``None`` until an exchange ran.
+    finances_scope: bool | None = None
+    #: ``True`` when a token exchange proved the finances scope is missing (re-auth needed).
+    finances_reauth_required: bool = False
 
 
 class EbayTokenRefreshResponse(BaseModel):

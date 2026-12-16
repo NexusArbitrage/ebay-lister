@@ -233,6 +233,17 @@ data/
 | POST | `/api/v1/marketing/ads/sync` | `{product_ids}` → read ads back (`GET …/ad?listing_ids=…`) and mirror `ad_id` / `ad_rate_pct` / `ad_status`; listings with no ad are cleared | ⌈N/25⌉ |
 | POST | `/api/v1/marketing/ads` | `{product_ids, action}` with `action` = `APPLY` (create/re-rate by inventory reference) or `REMOVE` (`bulk_delete_ads_by_inventory_reference`); per-SKU ledger like the batch routes; `409 AD_CAMPAIGN_NOT_CONFIGURED` / `MARKETING_SCOPE_MISSING` before any call | ⌈N/25⌉ |
 
+**eBay Finances (ROADMAP P9)** — the report is a 0-call local read; only a sync talks to eBay.
+
+| Method | Path | Purpose | eBay calls |
+|---|---|---|---|
+| POST | `/api/v1/finances/sync/estimate` | `{days?}` → window, minimum cost (`estimated_calls` ≥ 3), cached `local_payouts`/`local_transactions`, `last_synced_at`, `finances_scope`; prices the sync before anything is spent | 0 |
+| POST | `/api/v1/finances/sync` | `{days?, force?}` → fetch payouts, transactions (+ fee lines) and the funds summary over the window; upsert by `payout_id`/`transaction_id`, replace fee lines, reconcile each payout (`reconciled_payouts`/`unreconciled_payouts`/`unmatched_transactions`); a repeat within 5 minutes is skipped (`skipped=true`, 0 calls) unless `force=true`; `409 FINANCES_SCOPE_MISSING`, `422 FINANCES_MARKETPLACE_UNSUPPORTED`, `422 INVALID_SYNC_WINDOW` | 3+ (1 payouts page + 1 transactions page + 1 funds summary, +1 per extra page) |
+| GET | `/api/v1/finances/summary` | `?days=` → portfolio totals (gross sales, refunds, shipping labels, other charges, selling/ad/other fees, eBay-collected tax), reconciliation counts, matched COGS, VAT (`vat_scheme`, `seller_output_vat_cents`, `fee_input_vat_cents`), `realized_net_profit_cents` (`null` until every sale order has a COGS) and cached Available/Processing/On Hold funds | 0 |
+| GET | `/api/v1/finances/payouts` | `?days=&limit=&offset=` → payouts with their full breakdown (the table) | 0 |
+| GET | `/api/v1/finances/payouts/{payout_id}` | `?refresh=false` → payout + breakdown + every transaction with its fee lines; `refresh=true` re-reads one payout from eBay (bank metadata; transactions untouched) | 0, or 1 with `refresh=true` |
+| GET | `/api/v1/finances/payouts/{payout_id}/export.csv` | the payout's transactions as `text/csv` (signed `amount` + pence, `order_id`, fee total and `FEE_TYPE=pence` list, `reconciled_payout`) | 0 |
+
 **Inventory management (Step 7)**
 
 | Method | Path | Purpose | eBay calls |
@@ -873,6 +884,92 @@ ends a missing listing with the id/ad cleanup.
 | Missing row with `missing_grace_minutes=0` (policy) | auto-`ENDED` with id/ad cleanup, `LISTING_MISSING` → `MARKED_ENDED`, `STATUS` row recorded |
 | Resolve a `PRICE` conflict with `PULL_LOCALLY` / `PUSH_LOCAL` | pull: product + listing ancestor updated (0 calls); push: 1 `bulkUpdatePriceQuantity` call, `PUSHED_TO_EBAY` |
 | Single sync of a DRAFT/refresh-pending row | `200` with `skipped[]` and `ebay_calls=0`, no eBay requests |
+
+## eBay Finances — payouts and fee breakdown (ROADMAP P9)
+
+The Finances page (`/finances`) answers "what did each eBay payout actually earn?" without
+spending a call to read it. Migration `0014_ebay_finances` adds four local mirror tables and the
+UK VAT seed:
+
+* **`ebay_payouts`** — one row per payout (`payout_id` unique) with the bank-matching metadata
+  the Xero export will need: `bank_reference`, `instrument_type`, `instrument_last4`,
+  `transaction_count`, status, date, amount and the raw payload. `0015` (the Xero task) will add
+  a separate `xero_*` table referencing this row rather than columns on the payout.
+* **`ebay_finance_transactions`** — every money movement. eBay reports a **positive**
+  `amount.value` plus `bookingEntry` (`CREDIT`/`DEBIT`), so the store writes canonical **signed**
+  pence (`CREDIT` → `+abs`, `DEBIT` → `-abs`) and `SUM(amount_cents) == payout.amount_cents` is
+  the reconciliation. `payout_id` is nullable + indexed (eBay lists transactions before their
+  payout exists) and `order_id` is indexed for COGS matching.
+* **`ebay_transaction_fees`** — the fee lines (`FINAL_VALUE_FEE`, `FINAL_VALUE_FEE_FIXED_PER_ORDER`,
+  `AD_FEE`, `SHIPPING_LABEL`, …) as positive magnitudes with a nullable `line_item_id`;
+  replaced wholesale on every sync so a re-run never leaves stale lines.
+* **`ebay_finance_sync_runs`** — one audit row per sync (window, counts, reconciliation,
+  `ebay_calls`, errors) and the cached `getSellerFundsSummary` JSON, which is what keeps
+  Available / Processing / On Hold at strictly 0 calls.
+* **`app_settings['accounting.uk_vat']`** — `{vat_scheme: NONE, vat_rate_pct: 20, flat_rate_pct: 10,
+  ebay_fees_include_vat: true}`, editable on `/settings` → *Accounting & UK VAT* (and via
+  `PUT /api/v1/settings/accounting.uk_vat`).
+
+**Host and scope.** Sell Finances lives on `apiz.ebay.com` / `apiz.sandbox.ebay.com`, not
+`api.*` — `Settings.ebay_finances_api_base_url` feeds `EbayClient.get_json(..., base=...)`, and the
+meter key strips scheme/host so the endpoint still counts as `sell/finances/v1/payout`. The scope
+tiers are now `(OAUTH_SCOPES, MARKETING_SCOPES, CORE_SCOPES, SELL_SCOPES)`: a refresh token with
+`sell.marketing` but no `sell.finances` falls back to the Marketing tier — never past it — so
+Promoted Listings keeps working while `/finances` returns a typed `409 FINANCES_SCOPE_MISSING`
+before spending a call. `/ebay/auth/status` exposes `finances_scope` and
+`finances_reauth_required` with 0 calls.
+
+**Call model.** `POST /finances/sync/estimate` is local (3 calls minimum). `POST /finances/sync`
+spends 1 payouts page + 1 transactions page + 1 funds summary (+1 per extra page), records the
+exact `ebay_calls` and is fully re-runnable: payouts and transactions upsert by eBay id, fee
+lines are replaced, and a repeat inside 5 minutes is skipped unless `force=true`. Every other
+route — summary, payouts list, detail, CSV — is a local read (**0 calls**); `GET
+/finances/payouts/{id}?refresh=true` is the one 1-call read.
+
+**The breakdown** (`app/services/finance_breakdown.py`, pure integer pence) buckets a payout:
+
+| Bucket | Source |
+|---|---|
+| Gross sales | `SALE` transactions, signed (buyer-paid postage stays inside — the orders feed is not persisted) |
+| Refunds / Shipping labels / Other charges | `REFUND`, `SHIPPING_LABEL`, everything else (`DISPUTE`, `NON_SALE_CHARGE`, unknown types) |
+| Selling fees / Ad fees / Other fees | fee lines: `FINAL_VALUE_FEE*` + payment/international fees; `AD_FEE` (+ Promoted Listings spellings); every other or unknown `feeType` lands in **Other fees**, never an error |
+| eBay-collected tax | `ebayCollectedTax` — informational, kept apart from the seller's output VAT |
+
+Reconciliation is `gross + refunds + labels + other == transaction_total == payout.amount_cents`
+(flagged, with the penny difference, when it does not hold). COGS comes from
+`order_id → dispatch_units → product.cost_cents × quantity`; an order that is absent or has no
+cost makes `profit_cogs_complete=false` and `realized_net_profit_cents=null` — never £0.00.
+
+**VAT and profit.** `NONE` (default) leaves VAT at 0. `STANDARD` treats the gross as
+VAT-inclusive (`gross × rate / (100 + rate)`), `FLAT_RATE` uses `gross × flat_rate_pct`, `MARGIN`
+computes VAT on `net sales − matched COGS`. `seller_output_vat_cents` is summed per payout
+(`Decimal`, `ROUND_HALF_UP`); `fee_input_vat_cents` reports the VAT inside eBay's fees for
+information. Realized net profit = `net_payout_after_shipping − seller_output_vat − matched_cogs`
+— the banked payout already has eBay's shipping labels deducted, so shopping labels are never
+subtracted twice.
+
+**Worked sanity check (the UK fixture).** `tests/ebay_factory.py` returns the five movements of
+payout `PAYOUT-UK-1` (`29.29 GBP`): `24.99 + 18.50 − 10.00 − 2.70 − 1.50 = 29.29`, with the
+fees (`3.20 + 0.30 + 0.50` and `2.37 + 0.30` = `6.67`) attached to the two sales. The breakdown is
+gross sales `43.49`, refunds `-10.00`, shipping labels `-2.70`, other charges `-1.50` =
+transactions `29.29` = payout `29.29` → **reconciled**; matched COGS `700 + 2 × 200 = 11.00`;
+realized profit (scheme NONE) `29.29 − 11.00 = 18.29`. Switching the card to `STANDARD` adds output
+VAT `33.49 × 20/120 = 5.58` and lowers realized profit to `29.29 − 5.58 − 11.00 = 12.71` (and
+reports `1.11` VAT inside the eBay fees).
+
+### Smoke checklist
+
+| Check | Expected |
+|---|---|
+| `POST /finances/sync/estimate` | 0 eBay requests; `estimated_calls=3`, `finances_scope` from the last exchange |
+| `POST /finances/sync` on the UK fixture | `ebay_calls=3`, `payouts_upserted=1`, `transactions_upserted=5`, `fees_recorded=5`, `reconciled_payouts=1`, `funds_summary_fetched=true` |
+| `POST /finances/sync` again immediately | `skipped=true`, `ebay_calls=0`; with `force=true` → `ebay_calls=3`, still one payout and five fee rows |
+| `GET /finances/summary` / `/payouts` / `/payouts/{id}` / `export.csv` | 0 eBay requests, identical totals |
+| `GET /finances/payouts/{id}?refresh=true` | `ebay_calls=1`, payout request on `apiz.*`, transactions untouched |
+| Refresh token without `sell.finances` | `/ebay/auth/status` → `finances_scope=false`; `POST /finances/sync` → `409 FINANCES_SCOPE_MISSING` with 0 finances calls; Marketing still granted |
+| Payout whose transactions do not sum to its amount | `reconciled=false`, `difference_cents` shown; summary warns |
+| Sale order with no `cost_cents` (or no dispatch unit) | `realized_net_profit_cents=null`, order listed in `missing_cogs_orders` |
+| Transaction in another currency | counted in `foreign_currency_transactions`, flagged `currency_mismatch`, never added to the GBP totals |
 
 ## Database
 ## COGS, margin and eBay UK comps (ROADMAP P5)

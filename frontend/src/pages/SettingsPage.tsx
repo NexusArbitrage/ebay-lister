@@ -29,6 +29,7 @@ import type {
   StatsResponse,
   StorageTestResponse,
   SyncPolicy,
+  VatSettings,
 } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { MoneyInput } from "../components/review/MoneyInput";
@@ -64,6 +65,7 @@ type Action =
   | "margin"
   | "promoted"
   | "sync-policy"
+  | "vat"
   | "ensure-campaign"
   | "verify-campaign"
   | null;
@@ -87,6 +89,24 @@ function syncPolicyFrom(value: unknown): SyncPolicy {
     auto_pull_content: Boolean(stored.auto_pull_content ?? false),
     auto_end_missing: Boolean(stored.auto_end_missing ?? true),
     missing_grace_minutes: Number.isFinite(grace) && grace >= 0 ? Math.round(grace) : 60,
+  };
+}
+
+/** Normalise the stored `accounting.uk_vat` document the same way the backend does. */
+function vatSettingsFrom(value: unknown): VatSettings {
+  const stored =
+    value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const scheme = String(stored.vat_scheme ?? "NONE").toUpperCase();
+  const rate = Number(stored.vat_rate_pct);
+  const flat = Number(stored.flat_rate_pct);
+  return {
+    vat_scheme:
+      scheme === "STANDARD" || scheme === "FLAT_RATE" || scheme === "MARGIN"
+        ? scheme
+        : "NONE",
+    vat_rate_pct: Number.isFinite(rate) ? Math.min(Math.max(rate, 0), 100) : 20,
+    flat_rate_pct: Number.isFinite(flat) ? Math.min(Math.max(flat, 0), 100) : 10,
+    ebay_fees_include_vat: Boolean(stored.ebay_fees_include_vat ?? true),
   };
 }
 
@@ -163,6 +183,107 @@ function Button({
     >
       {label}
     </button>
+  );
+}
+
+/** The Accounting & UK VAT card body: scheme, rates, fee-VAT flag and the scope pill. */
+function VatCardBody({
+  draft,
+  auth,
+  onChange,
+}: {
+  draft: VatSettings;
+  auth: EbayAuthStatus;
+  onChange: (patch: Partial<VatSettings>) => void;
+}) {
+  return (
+    <div className="grid gap-2">
+      <div className="mb-1 flex flex-wrap gap-2">
+        <Flag
+          label={`vat scheme ${draft.vat_scheme.toLowerCase()}`}
+          on={draft.vat_scheme !== "NONE"}
+        />
+        <Flag
+          label={`finances scope ${
+            auth.finances_scope === null ? "unknown" : auth.finances_scope ? "granted" : "missing"
+          }`}
+          on={auth.finances_scope !== false}
+        />
+        <Flag
+          label={`eBay fees ${draft.ebay_fees_include_vat ? "include" : "exclude"} VAT`}
+          on={draft.ebay_fees_include_vat}
+        />
+      </div>
+
+      <label className="flex items-center justify-between gap-3 border-b border-slate-100 py-1.5">
+        <span className="text-xs text-slate-600">
+          VAT scheme
+          <span className="mt-0.5 block text-[11px] text-slate-400">
+            NONE = not VAT-registered. STANDARD = 20% on VAT-inclusive gross sales. FLAT_RATE =
+            a percentage of gross turnover. MARGIN = VAT on the margin of second-hand goods
+            (sales − COGS).
+          </span>
+        </span>
+        <select
+          value={draft.vat_scheme}
+          onChange={(event) => onChange({ vat_scheme: event.target.value as VatSettings["vat_scheme"] })}
+          className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-800"
+        >
+          <option value="NONE">NONE (not registered)</option>
+          <option value="STANDARD">STANDARD</option>
+          <option value="FLAT_RATE">FLAT_RATE</option>
+          <option value="MARGIN">MARGIN</option>
+        </select>
+      </label>
+
+      <label className="flex items-center justify-between gap-3 border-b border-slate-100 py-1.5">
+        <span className="text-xs text-slate-600">Standard VAT rate %</span>
+        <input
+          type="number"
+          min={0}
+          max={100}
+          step={0.1}
+          value={draft.vat_rate_pct}
+          onChange={(event) => onChange({ vat_rate_pct: Number(event.target.value) || 0 })}
+          className="w-24 rounded border border-slate-300 px-2 py-1 text-right text-xs tabular-nums"
+        />
+      </label>
+
+      <label className="flex items-center justify-between gap-3 border-b border-slate-100 py-1.5">
+        <span className="text-xs text-slate-600">Flat-rate % (scheme FLAT_RATE only)</span>
+        <input
+          type="number"
+          min={0}
+          max={100}
+          step={0.1}
+          value={draft.flat_rate_pct}
+          onChange={(event) => onChange({ flat_rate_pct: Number(event.target.value) || 0 })}
+          className="w-24 rounded border border-slate-300 px-2 py-1 text-right text-xs tabular-nums"
+        />
+      </label>
+
+      <label className="flex items-center justify-between gap-3 py-1.5">
+        <span className="text-xs text-slate-600">
+          eBay fees include VAT
+          <span className="mt-0.5 block text-[11px] text-slate-400">
+            On, the breakdown reports the VAT inside eBay&apos;s fees as an informational figure
+            (reclaimable on the standard scheme).
+          </span>
+        </span>
+        <input
+          type="checkbox"
+          checked={draft.ebay_fees_include_vat}
+          onChange={(event) => onChange({ ebay_fees_include_vat: event.target.checked })}
+          className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-200"
+        />
+      </label>
+
+      <p className="text-[11px] text-slate-400">
+        Realized net profit = net payout after shipping − seller output VAT − matched COGS. With
+        scheme NONE the VAT term is zero, so profit is simply net payout minus COGS. An order
+        with no known cost keeps profit unset — never £0.00.
+      </p>
+    </div>
   );
 }
 
@@ -315,6 +436,8 @@ export function SettingsPage() {
   const [promotedDraft, setPromotedDraft] = useState<PromotedListings | null>(null);
   // The two-way Seller Hub sync policy (`ebay.sync_policy`), read with 0 eBay calls.
   const [syncPolicyDraft, setSyncPolicyDraft] = useState<SyncPolicy | null>(null);
+  // The UK VAT assumptions (`accounting.uk_vat`), used by the Finances profit maths.
+  const [vatDraft, setVatDraft] = useState<VatSettings | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -341,8 +464,10 @@ export function SettingsPage() {
             : {};
         const postageEntry = settings.items.find((item) => item.key === "ebay.postage_presets");
         const syncPolicyEntry = settings.items.find((item) => item.key === "ebay.sync_policy");
+        const vatEntry = settings.items.find((item) => item.key === "accounting.uk_vat");
         setState({ status: "ready", config, stats, auth, policies, rules, defaults });
         setSyncPolicyDraft(syncPolicyFrom(syncPolicyEntry?.value));
+        setVatDraft(vatSettingsFrom(vatEntry?.value));
         setRuleDraft({ ...rules.rules });
         setBannedWords(
           Array.isArray(rules.rules.banned_words) ? rules.rules.banned_words.join(", ") : "",
@@ -463,6 +588,23 @@ export function SettingsPage() {
 
   const updateSyncPolicy = (patch: Partial<SyncPolicy>) =>
     setSyncPolicyDraft((current) => (current ? { ...current, ...patch } : current));
+
+  const updateVat = (patch: Partial<VatSettings>) =>
+    setVatDraft((current) => (current ? { ...current, ...patch } : current));
+
+  const saveVat = () =>
+    runAction("vat", async () => {
+      if (!vatDraft) return "The VAT settings have not loaded yet.";
+      const saved = await settingsApi.update("accounting.uk_vat", {
+        vat_scheme: vatDraft.vat_scheme,
+        vat_rate_pct: vatDraft.vat_rate_pct,
+        flat_rate_pct: vatDraft.flat_rate_pct,
+        ebay_fees_include_vat: vatDraft.ebay_fees_include_vat,
+      });
+      const stored = vatSettingsFrom(saved.value);
+      setVatDraft(stored);
+      return `VAT settings saved — scheme ${stored.vat_scheme} (0 eBay calls). The Finances breakdown uses them immediately.`;
+    });
 
   const saveSyncPolicy = () =>
     runAction("sync-policy", async () => {
@@ -1226,6 +1368,32 @@ export function SettingsPage() {
               </div>
             ) : (
               <p className="text-xs text-slate-500">Loading the sync policy…</p>
+            )}
+          </Card>
+
+          <Card
+            title="Accounting & UK VAT"
+            description="The Finances breakdown reads these assumptions to compute output VAT and realized profit (net payout − VAT − COGS). They are local only — nothing here is sent to eBay — and eBay's own fee VAT is reported separately, never mixed into your output VAT."
+            actions={
+              <Button
+                label={action === "vat" ? "Saving…" : "Save VAT settings"}
+                busy={action === "vat"}
+                tone="primary"
+                disabled={!vatDraft}
+                onClick={() => void saveVat()}
+              />
+            }
+          >
+            {state.auth.finances_reauth_required ? (
+              <p className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                The eBay refresh token lacks the <span className="font-mono">sell.finances</span>{" "}
+                scope, so the Finances sync will be refused. Re-run{" "}
+                <span className="font-mono">scripts/ebay_oauth_bootstrap.py</span> and replace{" "}
+                <span className="font-mono">EBAY_REFRESH_TOKEN</span>, then restart the API.
+              </p>
+            ) : null}
+            {vatDraft ? <VatCardBody draft={vatDraft} auth={state.auth} onChange={updateVat} /> : (
+              <p className="text-xs text-slate-500">Loading the VAT settings…</p>
             )}
           </Card>
 

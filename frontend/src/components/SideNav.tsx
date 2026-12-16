@@ -12,6 +12,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/ingest", label: "Ingestion", hint: "Inbox & orphans" },
   { to: "/publish", label: "Publish", hint: "Push to eBay" },
   { to: "/inventory", label: "Inventory", hint: "Live listings" },
+  { to: "/finances", label: "Finances", hint: "Payouts & fees" },
   { to: "/settings", label: "Settings", hint: "Defaults & keys" },
 ];
 

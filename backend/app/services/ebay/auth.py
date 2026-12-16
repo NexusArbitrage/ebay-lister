@@ -42,6 +42,10 @@ COMMERCE_SCOPE = "https://api.ebay.com/oauth/api_scope"
 #: and publishing keeps working while ad management reports the re-auth it needs.
 MARKETING_SCOPE = "https://api.ebay.com/oauth/api_scope/sell.marketing"
 
+#: Sell Finances (payouts, fee breakdown). Minted after P9: a refresh token created before it
+#: gets a 409 ``FINANCES_SCOPE_MISSING`` from every ``/finances`` call instead of a bare 403.
+FINANCES_SCOPE = "https://api.ebay.com/oauth/api_scope/sell.finances"
+
 #: The publisher-only scopes (Inventory, Account, Fulfillment).
 SELL_SCOPES = (
     "https://api.ebay.com/oauth/api_scope/sell.inventory",
@@ -52,15 +56,26 @@ SELL_SCOPES = (
 #: Commerce + publisher scopes, the set every pre-P6 refresh token was minted with.
 CORE_SCOPES = (COMMERCE_SCOPE, *SELL_SCOPES)
 
+#: Commerce + publisher + Promoted Listings: the widest pre-P9 grant. It is its own tier so a
+#: token that has ``sell.marketing`` but not ``sell.finances`` never falls back *past* Marketing
+#: (which would silently drop Promoted Listings to make the Finances exchange succeed).
+MARKETING_SCOPES = (*CORE_SCOPES, MARKETING_SCOPE)
+
 #: Scopes sent with the refresh exchange (and requested by ``scripts/ebay_oauth_bootstrap.py``).
-#: This is the widest tier: Commerce Taxonomy + publisher + Promoted Listings.
-OAUTH_SCOPES = (*CORE_SCOPES, MARKETING_SCOPE)
+#: This is the widest tier: Commerce Taxonomy + publisher + Promoted Listings + Finances.
+OAUTH_SCOPES = (*MARKETING_SCOPES, FINANCES_SCOPE)
 
 #: Ordered fallback tiers for the refresh exchange. eBay only grants a subset of the scopes the
 #: refresh token was minted with, and a token minted before a scope was added cannot be
-#: "upgraded" in place — so the widest set is tried first, then the pre-P6 core set, then the
-#: publisher-only set (a token minted before Commerce Taxonomy existed).
-SCOPE_TIERS: tuple[tuple[str, ...], ...] = (OAUTH_SCOPES, CORE_SCOPES, SELL_SCOPES)
+#: "upgraded" in place — so the tiers are tried widest first: everything, then the pre-P9 grant
+#: (with Marketing), then the pre-P6 core set, then the publisher-only set (a token minted
+#: before Commerce Taxonomy existed).
+SCOPE_TIERS: tuple[tuple[str, ...], ...] = (
+    OAUTH_SCOPES,
+    MARKETING_SCOPES,
+    CORE_SCOPES,
+    SELL_SCOPES,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +141,16 @@ class EbayAuthManager:
         if self._granted_scopes is None:
             return None
         return MARKETING_SCOPE in self._granted_scopes
+
+    @property
+    def has_finances_scope(self) -> bool | None:
+        """``True``/``False`` once a token exchange has run, ``None`` before the first one.
+
+        Reading this never triggers an exchange: ``/auth/status`` must stay a 0-call poll.
+        """
+        if self._granted_scopes is None:
+            return None
+        return FINANCES_SCOPE in self._granted_scopes
 
     def invalidate(self) -> None:
         """Forget the token so the next call re-exchanges (used after a 401).
@@ -263,7 +288,9 @@ __all__ = [
     "CORE_SCOPES",
     "DEFAULT_TOKEN_LIFETIME_SECONDS",
     "EXPIRY_SAFETY_MARGIN_SECONDS",
+    "FINANCES_SCOPE",
     "MARKETING_SCOPE",
+    "MARKETING_SCOPES",
     "OAUTH_SCOPES",
     "SCOPE_TIERS",
     "SELL_SCOPES",

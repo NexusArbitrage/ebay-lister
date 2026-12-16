@@ -1,6 +1,7 @@
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 
 import { Layout } from "./components/Layout";
+import { FinancesPage } from "./pages/FinancesPage";
 import { IngestionPage } from "./pages/IngestionPage";
 import { InventoryPage } from "./pages/InventoryPage";
 import { PublishPage } from "./pages/PublishPage";
@@ -19,6 +20,7 @@ export function App() {
           <Route path="ingest" element={<IngestionPage />} />
           <Route path="publish" element={<PublishPage />} />
           <Route path="inventory" element={<InventoryPage />} />
+          <Route path="finances" element={<FinancesPage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/review" replace />} />
         </Route>

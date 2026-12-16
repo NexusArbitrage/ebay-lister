@@ -1,4 +1,4 @@
-"""Schema-level guarantees: 21 tables, WAL, foreign keys and the seeded defaults."""
+"""Schema-level guarantees: 25 tables, WAL, foreign keys and the seeded defaults."""
 
 from __future__ import annotations
 
@@ -14,8 +14,12 @@ EXPECTED_TABLES = {
     "ebay_categories",
     "ebay_category_aspects",
     "ebay_category_suggestions",
+    "ebay_finance_sync_runs",
+    "ebay_finance_transactions",
     "ebay_notifications",
+    "ebay_payouts",
     "ebay_policies",
+    "ebay_transaction_fees",
     "ingestion_runs",
     "inventory_sync_runs",
     "listing_sync_changes",
@@ -41,14 +45,15 @@ EXPECTED_SETTING_KEYS = {
     "ebay.postage_presets",
     "ebay.promoted_listings",
     "ebay.sync_policy",
+    "accounting.uk_vat",
     "pricing.margin_defaults",
     "labels.defaults",
     "ingest.photos",
 }
 
 
-def test_model_registry_declares_twenty_one_tables() -> None:
-    assert len(MODEL_TABLES) == 21
+def test_model_registry_declares_twenty_five_tables() -> None:
+    assert len(MODEL_TABLES) == 25
     assert set(MODEL_TABLES) == EXPECTED_TABLES
 
 
@@ -215,6 +220,29 @@ def test_seeded_sync_policy_is_readable(engine) -> None:
     assert row.value["auto_pull_content"] is False
     assert row.value["auto_end_missing"] is True
     assert row.value["missing_grace_minutes"] == 60
+
+
+def test_seeded_uk_vat_is_readable(engine) -> None:
+    """The 0014 seed must be exactly the document ``finances_service`` normalises (0 calls)."""
+    from app.db.base import get_session_factory
+    from app.models.settings import AppSetting
+    from app.services import finances_service
+    from sqlalchemy import select
+
+    with get_session_factory()() as session:
+        row = session.execute(
+            select(AppSetting).where(AppSetting.key == "accounting.uk_vat")
+        ).scalar_one()
+
+    assert isinstance(row.value, dict)
+    assert (
+        finances_service.normalise_vat_settings(row.value)
+        == finances_service.default_vat_settings()
+    )
+    assert row.value["vat_scheme"] == "NONE"
+    assert row.value["vat_rate_pct"] == 20.0
+    assert row.value["flat_rate_pct"] == 10.0
+    assert row.value["ebay_fees_include_vat"] is True
 
 
 def test_ad_rate_pct_is_guarded_to_zero_hundred(engine) -> None:
@@ -542,3 +570,77 @@ def test_seller_hub_sync_migration_round_trips(tmp_path) -> None:
     assert new_tables <= tables
     assert added <= listing_columns
     assert "ebay.sync_policy" in setting_keys
+
+
+def test_ebay_finances_migration_round_trips(tmp_path) -> None:
+    """``0014`` must upgrade, downgrade cleanly and upgrade again on a fresh database."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "finances.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    new_tables = {
+        "ebay_payouts",
+        "ebay_finance_transactions",
+        "ebay_transaction_fees",
+        "ebay_finance_sync_runs",
+    }
+
+    def describe() -> tuple[set[str], set[str], set[str], set[str]]:
+        from sqlalchemy import create_engine
+
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                tables = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                payout_columns = {
+                    row[1]
+                    for row in connection.exec_driver_sql("PRAGMA table_info(ebay_payouts)")
+                }
+                transaction_columns = {
+                    row[1]
+                    for row in connection.exec_driver_sql(
+                        "PRAGMA table_info(ebay_finance_transactions)"
+                    )
+                }
+                setting_keys = {
+                    row[0]
+                    for row in connection.exec_driver_sql("SELECT key FROM app_settings")
+                }
+        finally:
+            local.dispose()
+        return tables, payout_columns, transaction_columns, setting_keys
+
+    command.upgrade(config, "head")
+    tables, payout_columns, transaction_columns, setting_keys = describe()
+    assert new_tables <= tables
+    assert {
+        "bank_reference",
+        "instrument_type",
+        "instrument_last4",
+        "transaction_count",
+    } <= payout_columns
+    assert {"payout_id", "booking_entry", "amount_cents"} <= transaction_columns
+    assert "accounting.uk_vat" in setting_keys
+
+    command.downgrade(config, "0013")
+    tables, payout_columns, transaction_columns, setting_keys = describe()
+    assert not (new_tables & tables)
+    assert "accounting.uk_vat" not in setting_keys
+    assert "products" in tables
+
+    command.upgrade(config, "head")
+    tables, payout_columns, transaction_columns, setting_keys = describe()
+    assert new_tables <= tables
+    assert {"bank_reference", "instrument_last4"} <= payout_columns
+    assert "accounting.uk_vat" in setting_keys

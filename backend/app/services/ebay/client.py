@@ -28,6 +28,7 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -93,6 +94,11 @@ class EbayClient:
         return self._settings.ebay_api_base_url
 
     @property
+    def finances_base_url(self) -> str:
+        """Root of the Sell Finances API (``apiz.*`` — a different host from ``base_url``)."""
+        return self._settings.ebay_finances_api_base_url
+
+    @property
     def marketplace_id(self) -> str:
         return self._settings.ebay_marketplace_id
 
@@ -129,9 +135,15 @@ class EbayClient:
         json_body: Any | None = None,
         params: dict[str, Any] | None = None,
         extra_headers: dict[str, str] | None = None,
+        base: str | None = None,
     ) -> httpx.Response:
-        """Perform one metered request, retrying 429/5xx with exponential backoff."""
-        url = path if path.startswith("http") else f"{self.base_url}{path}"
+        """Perform one metered request, retrying 429/5xx with exponential backoff.
+
+        ``base`` overrides :attr:`base_url` for the one API family that lives on another host
+        (Sell Finances is served from ``apiz``); the meter key is host-independent either way.
+        """
+        root = base or self.base_url
+        url = path if path.startswith("http") else f"{root}{path}"
         endpoint = _endpoint_key(path)
         attempts = max(1, int(self._settings.ebay_max_retries) + 1)
         last_error: Exception | None = None
@@ -185,9 +197,15 @@ class EbayClient:
             errors=[],
         )
 
-    def get(self, path: str, *, params: dict[str, Any] | None = None) -> httpx.Response:
+    def get(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        base: str | None = None,
+    ) -> httpx.Response:
         """``GET`` with the standard headers (read-only cache syncs)."""
-        return self.request("GET", path, params=params)
+        return self.request("GET", path, params=params, base=base)
 
     def post(self, path: str, body: Any | None = None) -> httpx.Response:
         """``POST`` a JSON body (bulk endpoints, aspect lookups)."""
@@ -197,9 +215,15 @@ class EbayClient:
         """``PUT`` a JSON body (replacing an offer a previous run already created)."""
         return self.request("PUT", path, json_body=body)
 
-    def get_json(self, path: str, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """``GET`` and decode JSON (``{}`` for an empty body)."""
-        return decode_json(self.get(path, params=params))
+    def get_json(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        base: str | None = None,
+    ) -> dict[str, Any]:
+        """``GET`` and decode JSON (``{}`` for an empty body / a ``204``)."""
+        return decode_json(self.get(path, params=params, base=base))
 
     def post_json(self, path: str, body: Any | None = None) -> dict[str, Any]:
         """``POST`` and decode JSON (``{}`` for an empty body)."""
@@ -227,8 +251,13 @@ class EbayClient:
 
 
 def _endpoint_key(path: str) -> str:
-    """Stable name for the meter: the path without query string or leading slash."""
-    return path.split("?", 1)[0].lstrip("/") or path
+    """Stable name for the meter: the path without scheme/host, query string or leading slash.
+
+    A full URL and a bare path meter under the same key (``sell/finances/v1/payout``), so the
+    ``apiz`` host never splits one endpoint's count in two.
+    """
+    candidate = urlparse(path).path if "://" in path else path.split("?", 1)[0]
+    return candidate.strip("/") or path
 
 
 def _retry_after_seconds(response: httpx.Response) -> float | None:
