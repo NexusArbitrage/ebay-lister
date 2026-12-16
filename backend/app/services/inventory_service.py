@@ -43,7 +43,7 @@ from app.db.base import utcnow
 from app.db.enums import OfferStatus, ProductStatus
 from app.models.ebay import ProductListing
 from app.models.product import Product
-from app.schemas.inventory import InventoryCounts, InventoryUpdate
+from app.schemas.inventory import InventoryAdRead, InventoryCounts, InventoryUpdate
 from app.schemas.pricing import MarginSummaryRead
 from app.services import (
     approval_service,
@@ -56,6 +56,11 @@ from app.services import (
 from app.services.ebay import inventory, mapper, offers, taxonomy
 from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import EbayError
+from app.services.pricing import (
+    AD_RATE_OUT_OF_RANGE_CODE,
+    ad_rate_pct_error,
+    normalise_ad_rate_pct,
+)
 
 logger = get_logger("inventory")
 
@@ -105,9 +110,11 @@ CONTENT_FIELDS: Final = (
 #: Fields that only need ``bulkUpdatePriceQuantity``.
 PRICING_FIELDS: Final = ("price_cents", "quantity")
 
-#: Local-only fields: stored, never sent to eBay (a shelf label and the two money fields are
-#: the owner's records, not listing data). A COGS-only patch therefore costs **0** eBay calls.
-LOCAL_FIELDS: Final = ("storage_bin", "cost_cents", "postage_cost_cents")
+#: Local-only fields: stored, never sent to eBay (a shelf label, the two money fields and the
+#: Promoted Listings rate are the owner's records, not listing data). A COGS-only patch
+#: therefore costs **0** eBay calls — and so does an ad-rate edit: a live ad is changed only
+#: by the explicit counted Apply/Remove actions.
+LOCAL_FIELDS: Final = ("storage_bin", "cost_cents", "postage_cost_cents", "ad_rate_pct")
 
 #: Accepted ``sort`` values for ``GET /api/v1/inventory``.
 SORT_KEYS: Final = ("updated", "newest", "oldest", "title", "price", "quantity", "sku", "bin")
@@ -208,10 +215,37 @@ def margin_breakdowns(
             cost_cents=row.product.cost_cents,
             postage_cost_cents=row.product.postage_cost_cents,
             postage_preset=row.product.postage_preset or default_preset,
+            ad_rate_pct=row.product.ad_rate_pct,
             defaults=defaults,
         )
         for row in rows
     ]
+
+
+def ad_reads(db: Session, rows: Sequence[InventoryRow]) -> list[InventoryAdRead]:
+    """Each row's Promoted Listings state, aligned with ``rows`` (0 eBay calls).
+
+    One settings read covers the page: the account default is resolved once, then each row's
+    override (``None`` = default, ``0`` = opt-out) is turned into the effective rate an Apply
+    would send alongside what eBay last confirmed on ``product_listings``.
+    """
+    account_default = pricing.margin_defaults(db)["ad_rate_percent"]
+    reads: list[InventoryAdRead] = []
+    for row in rows:
+        product = row.product
+        listing = row.listing
+        reads.append(
+            InventoryAdRead(
+                ad_rate_pct=product.ad_rate_pct,
+                effective_ad_rate_pct=pricing.effective_ad_rate_pct(
+                    product.ad_rate_pct, account_default
+                ),
+                ad_id=listing.ad_id if listing is not None else None,
+                ad_status=listing.ad_status if listing is not None else None,
+                live_ad_rate_pct=listing.ad_rate_pct if listing is not None else None,
+            )
+        )
+    return reads
 
 
 @dataclass(frozen=True, slots=True)
@@ -444,6 +478,16 @@ def update_listing_details(
     resolved = settings or get_settings()
     row = get_inventory_row(db, product_id, marketplace_id=resolved.ebay_marketplace_id)
     changes = _clean_changes(patch)
+    if "ad_rate_pct" in changes:
+        # Promoted Listings bounds are checked before anything is stored (local only: 0 calls).
+        rate_error = ad_rate_pct_error(changes["ad_rate_pct"])
+        if rate_error is not None:
+            raise ValidationAppError(
+                "The Promoted Listings ad rate is out of range.",
+                code=AD_RATE_OUT_OF_RANGE_CODE,
+                details={"product_id": product_id, "fields": {"ad_rate_pct": rate_error}},
+            )
+        changes["ad_rate_pct"] = normalise_ad_rate_pct(changes["ad_rate_pct"])
     content = {key: value for key, value in changes.items() if key in CONTENT_FIELDS}
     pricing = {key: value for key, value in changes.items() if key in PRICING_FIELDS}
     local = {key: value for key, value in changes.items() if key in LOCAL_FIELDS}
@@ -759,6 +803,7 @@ __all__ = [
     "STATE_NOT_LISTED",
     "STATE_OUT_OF_STOCK",
     "STATE_SOLD",
+    "ad_reads",
     "end_listing",
     "get_inventory_row",
     "inventory_counts",

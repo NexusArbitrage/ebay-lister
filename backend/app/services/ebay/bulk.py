@@ -34,6 +34,8 @@ class BulkItemResult:
     sku: str | None = None
     offer_id: str | None = None
     listing_id: str | None = None
+    #: Sell Marketing's ``adId`` (only populated by the Promoted Listings bulk endpoints).
+    ad_id: str | None = None
     errors: tuple[dict[str, Any], ...] = ()
     raw: dict[str, Any] = field(default_factory=dict)
 
@@ -124,9 +126,11 @@ def parse_bulk_payload(
             BulkItemResult(
                 index=index,
                 status_code=_as_int(entry.get("statusCode"), default=http_status),
-                sku=entry.get("sku"),
+                # Sell Marketing's bulk endpoints echo ``inventoryReferenceId`` instead of ``sku``.
+                sku=entry.get("sku") or entry.get("inventoryReferenceId"),
                 offer_id=entry.get("offerId"),
                 listing_id=entry.get("listingId"),
+                ad_id=entry.get("adId"),
                 errors=tuple(_error_entries(entry)),
                 raw=entry,
             )

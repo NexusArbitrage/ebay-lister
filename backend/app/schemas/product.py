@@ -100,6 +100,8 @@ class ProductRead(BaseModel):
     #: "not known yet" — the margin report says so rather than reading it as £0.00.
     cost_cents: int | None = None
     postage_cost_cents: int | None = None
+    #: Promoted Listings ad rate override (``None`` = account default, ``0`` = opt out).
+    ad_rate_pct: float | None = None
     currency: str = "GBP"
     quantity: int = 1
 
@@ -170,6 +172,10 @@ class ProductUpdate(BaseModel):
     #: COGS is optional data, so it is stored exactly as typed and never padded to zero.
     cost_cents: Annotated[int, Field(ge=0, le=100_000_000)] | None = None
     postage_cost_cents: Annotated[int, Field(ge=0, le=100_000_000)] | None = None
+    #: Promoted Listings Standard ad rate override (percent). ``null`` inherits the account
+    #: default, ``0`` opts the item out, ``2.0..100.0`` (one decimal) promotes at that rate.
+    #: Saved locally (0 eBay calls); a live listing's ad changes only via Apply/Remove.
+    ad_rate_pct: float | None = None
     currency: CurrencyStr | None = None
     quantity: Annotated[int, Field(ge=1)] | None = None
 
@@ -316,6 +322,19 @@ class PostagePresetAssignRequest(BaseModel):
 
     product_ids: list[int] = Field(min_length=1, max_length=MAX_BATCH_ACTION)
     postage_preset: PresetStr | None
+
+
+class AdRateAssignRequest(BaseModel):
+    """Body for ``POST /api/v1/products/ad-rate/assign`` — batch Promoted Listings ad rate.
+
+    ``ad_rate_pct`` is required (send ``null`` to clear back to the account default) so an
+    omitted key can never silently wipe every selected item's override.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    product_ids: list[int] = Field(min_length=1, max_length=MAX_BATCH_ACTION)
+    ad_rate_pct: float | None
 
 
 class BatchApproveRequest(BaseModel):

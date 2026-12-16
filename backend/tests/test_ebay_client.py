@@ -27,6 +27,7 @@ from ebay_factory import (
     ACCESS_TOKEN,
     COMMERCE_SCOPE,
     INVENTORY_PATH,
+    MARKETING_SCOPE,
     OFFER_CURRENCY_ERROR,
     OFFER_PATH,
     TOKEN_PATH,
@@ -93,11 +94,39 @@ def test_a_token_minted_without_the_commerce_scope_falls_back_to_sell_scopes() -
     # The older token cannot be widened, but publishing must keep working.
     assert client.auth.token() == ACCESS_TOKEN
 
-    first, second = fake.token_request_scopes
+    first, core, last = fake.token_request_scopes
     assert COMMERCE_SCOPE in first
-    assert COMMERCE_SCOPE not in second
-    assert second == list(SELL_SCOPES)
+    assert MARKETING_SCOPE in first
+    assert COMMERCE_SCOPE in core and MARKETING_SCOPE not in core
+    assert COMMERCE_SCOPE not in last
+    assert last == list(SELL_SCOPES)
+    assert client.tracker.auth_calls == 3
+    assert client.auth.has_marketing_scope is False
+
+
+def test_a_token_minted_without_the_marketing_scope_falls_back_to_the_core_scopes() -> None:
+    fake = FakeEbay(token_rejects_marketing_scope=True)
+    client = make_client(fake, make_settings())
+
+    # A pre-P6 refresh token keeps publishing working; only Promoted Listings needs re-auth.
+    assert client.auth.token() == ACCESS_TOKEN
+
+    first, second = fake.token_request_scopes
+    assert MARKETING_SCOPE in first
+    assert MARKETING_SCOPE not in second
+    assert COMMERCE_SCOPE in second
     assert client.tracker.auth_calls == 2
+    assert client.auth.has_marketing_scope is False
+
+
+def test_a_full_grant_reports_the_marketing_scope() -> None:
+    fake = FakeEbay()
+    client = make_client(fake, make_settings())
+
+    assert client.auth.has_marketing_scope is None  # never tried yet
+    client.auth.token()
+    assert client.auth.has_marketing_scope is True
+    assert MARKETING_SCOPE in set(client.auth.granted_scopes or ())
 
 
 def test_a_token_minted_without_the_commerce_scope_explains_the_fix() -> None:

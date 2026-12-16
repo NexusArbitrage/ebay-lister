@@ -30,9 +30,22 @@ export interface ListingForm {
   postagePreset: string;
   /** A raw policy id pinned to this item; "" means the preset decides. */
   fulfillmentPolicyId: string;
+  /**
+   * Promoted Listings ad rate override as typed: "" inherits the account default, "0" opts the
+   * item out, "2.0"–"100.0" (one decimal) promotes at that rate. Local only (0 eBay calls).
+   */
+  adRatePct: string;
   storageBin: string;
   notes: string;
   itemSpecifics: Record<string, string>;
+}
+
+/** The draft's ad rate input as the API expects it (`null` = account default). */
+export function adRateFromInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const value = Number(trimmed);
+  return Number.isFinite(value) ? value : null;
 }
 
 /** Only string aspects survive the JSON round trip from the API's `dict[str, Any]`. */
@@ -59,6 +72,7 @@ export function formFromProduct(product: ProductDetail): ListingForm {
     postageCostCents: product.postage_cost_cents,
     postagePreset: product.postage_preset ?? "",
     fulfillmentPolicyId: product.fulfillment_policy_id ?? "",
+    adRatePct: product.ad_rate_pct === null ? "" : String(product.ad_rate_pct),
     storageBin: product.storage_bin ?? "",
     notes: product.notes ?? "",
     itemSpecifics: specificStrings(product.item_specifics),
@@ -85,6 +99,7 @@ export function payloadFromForm(form: ListingForm): ProductUpdatePayload {
     // A cleared parcel class is `null` (inherit), not "" — the API's two-state field.
     postage_preset: emptyToNull(form.postagePreset),
     fulfillment_policy_id: emptyToNull(form.fulfillmentPolicyId),
+    ad_rate_pct: adRateFromInput(form.adRatePct),
     storage_bin: emptyToNull(form.storageBin),
     notes: emptyToNull(form.notes),
     item_specifics: cleanSpecifics(form.itemSpecifics),
@@ -130,6 +145,7 @@ export function isDirty(product: ProductDetail, form: ListingForm): boolean {
   if (saved.postageCostCents !== form.postageCostCents) return true;
   if (saved.postagePreset !== form.postagePreset) return true;
   if (saved.fulfillmentPolicyId !== form.fulfillmentPolicyId) return true;
+  if (saved.adRatePct !== form.adRatePct) return true;
   if (saved.storageBin !== form.storageBin) return true;
   if (saved.notes !== form.notes) return true;
   return (

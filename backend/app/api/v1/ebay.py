@@ -89,6 +89,8 @@ def auth_status(
             fetched_at=category_fetched,
             tree_id=settings.ebay_category_tree_id,
         ),
+        marketing_scope=client.auth.has_marketing_scope,
+        marketing_reauth_required=client.auth.has_marketing_scope is False,
     )
 
 
@@ -107,6 +109,7 @@ def refresh_token(settings: SettingsDep, client: EbayClientDep) -> EbayTokenRefr
         seconds_remaining=token.seconds_remaining() if token is not None else None,
         environment=settings.ebay_env,
         marketplace_id=settings.ebay_marketplace_id,
+        marketing_scope=client.auth.has_marketing_scope,
     )
 
 

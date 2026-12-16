@@ -221,7 +221,7 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
 
     from app.db.base import session_scope
     from app.services import pricing, prompt_service, settings_service
-    from app.services.ebay import postage
+    from app.services.ebay import marketing, postage
     from app.services.ebay.mapper import DEFAULT_POLICIES_KEY
     from app.services.vision import DEFAULT_SEO_RULES
 
@@ -253,6 +253,14 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
             pricing.MARGIN_DEFAULTS_KEY,
             pricing.default_margin_defaults(),
             description=pricing.MARGIN_DEFAULTS_DESCRIPTION,
+        )
+        # The Promoted Listings campaign link is one global row too: a test that links a
+        # campaign (or turns auto-advertise off) must not change what the next test publishes.
+        settings_service.set_value(
+            db,
+            marketing.PROMOTED_LISTINGS_KEY,
+            marketing.default_promoted_listings(),
+            description=marketing.PROMOTED_LISTINGS_DESCRIPTION,
         )
         prompt_service.seed_default_template(db)
 

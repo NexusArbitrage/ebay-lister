@@ -7,11 +7,16 @@
 
 import { API_BASE_URL, request } from "./client";
 import type {
+  AdBatchAction,
+  AdBatchResponse,
+  AdRateAssignPayload,
   AiGeneration,
   AiJob,
   BatchActionResponse,
   BinAssignPayload,
   BinAssignResponse,
+  CampaignEnsureRequest,
+  CampaignMutationResponse,
   DispatchPickList,
   DispatchPickResponse,
   GenerateResponse,
@@ -49,6 +54,7 @@ import type {
   SkuDetail,
   SkuPage,
   SkuStatus,
+  InventoryAdResponse,
   InventoryDetail,
   InventoryEditResponse,
   InventoryEndResponse,
@@ -73,6 +79,8 @@ import type {
   MarginDefaultsUpdate,
   MarginQuoteRequest,
   PolicySyncResponse,
+  PromotedListings,
+  PromotedListingsUpdate,
   PublishEstimate,
   PublishItem,
   PublishRunDetail,
@@ -278,6 +286,10 @@ export const productApi = {
       method: "POST",
       body: payload,
     }),
+
+  /** Batch Promoted Listings ad rate: set (or clear with `null`) the override on many items. */
+  assignAdRate: (payload: AdRateAssignPayload): Promise<BatchActionResponse> =>
+    request<BatchActionResponse>("/products/ad-rate/assign", { method: "POST", body: payload }),
 
   /** Batch approve drafts; each SKU comes back succeeded, skipped or failed with a reason. */
   approveBatch: (productIds: number[]): Promise<BatchActionResponse> =>
@@ -505,6 +517,27 @@ export const inventoryApi = {
       timeoutMs: 60_000,
     }),
 
+  /** Apply the item's resolved Promoted Listings rate — one counted eBay call. */
+  applyAd: (productId: number): Promise<InventoryAdResponse> =>
+    request<InventoryAdResponse>(`/inventory/${productId}/ad`, {
+      method: "POST",
+      timeoutMs: 60_000,
+    }),
+
+  /** Remove the listing's Promoted Listings ad — one counted eBay call. */
+  removeAd: (productId: number): Promise<InventoryAdResponse> =>
+    request<InventoryAdResponse>(`/inventory/${productId}/ad`, {
+      method: "DELETE",
+      timeoutMs: 60_000,
+    }),
+
+  /** Read the listing's ad back from eBay — one counted call. */
+  syncAd: (productId: number): Promise<InventoryAdResponse> =>
+    request<InventoryAdResponse>(`/inventory/${productId}/ads/sync`, {
+      method: "POST",
+      timeoutMs: 60_000,
+    }),
+
   /**
    * The open dispatch pick list — a local read, no eBay calls.
    *
@@ -693,6 +726,52 @@ export const ebayApi = {
       body: query === undefined ? undefined : { query },
       signal,
       timeoutMs: 30_000,
+    }),
+};
+
+/**
+ * Promoted Listings Standard (P6). Every ad action is `⌈N/25⌉` eBay calls and says so in the
+ * response; reading or saving the campaign link is local (0 calls).
+ */
+export const marketingApi = {
+  /** `GET /marketing/campaign` — the stored link and auto-advertise switch (0 calls). */
+  campaign: (signal?: AbortSignal): Promise<PromotedListings> =>
+    request<PromotedListings>("/marketing/campaign", { signal }),
+
+  /** `PUT /marketing/campaign` — local settings only (0 calls). */
+  updateCampaign: (payload: PromotedListingsUpdate): Promise<PromotedListings> =>
+    request<PromotedListings>("/marketing/campaign", { method: "PUT", body: payload }),
+
+  /** Verify, find by name or create the campaign (1–3 calls). */
+  ensureCampaign: (payload: CampaignEnsureRequest = {}): Promise<CampaignMutationResponse> =>
+    request<CampaignMutationResponse>("/marketing/campaign/ensure", {
+      method: "POST",
+      body: payload,
+      timeoutMs: 60_000,
+    }),
+
+  /** Confirm a campaign exists and store its status (1 call). */
+  verifyCampaign: (campaignId?: string): Promise<CampaignMutationResponse> =>
+    request<CampaignMutationResponse>("/marketing/campaign/verify", {
+      method: "POST",
+      body: campaignId ? { campaign_id: campaignId } : {},
+      timeoutMs: 60_000,
+    }),
+
+  /** Read the ads behind these listings back from eBay (⌈N/25⌉ calls). */
+  syncAds: (productIds: number[]): Promise<AdBatchResponse> =>
+    request<AdBatchResponse>("/marketing/ads/sync", {
+      method: "POST",
+      body: { product_ids: productIds },
+      timeoutMs: 60_000,
+    }),
+
+  /** Apply or remove ads for these listings (⌈N/25⌉ calls). */
+  ads: (productIds: number[], action: AdBatchAction): Promise<AdBatchResponse> =>
+    request<AdBatchResponse>("/marketing/ads", {
+      method: "POST",
+      body: { product_ids: productIds, action },
+      timeoutMs: 60_000,
     }),
 };
 

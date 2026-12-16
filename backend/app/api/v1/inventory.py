@@ -21,11 +21,13 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Query
 
 from app.api.deps import DbSession, EbayClientDep, SettingsDep
+from app.core.exceptions import ConflictError, ExternalServiceError, NotFoundError
 from app.models.photo import Photo
 from app.schemas.inventory import (
     DispatchPickList,
     DispatchPickRead,
     DispatchPickResponse,
+    InventoryAdResponse,
     InventoryDetail,
     InventoryEditResponse,
     InventoryEndResponse,
@@ -36,6 +38,7 @@ from app.schemas.inventory import (
 )
 from app.schemas.photo import PhotoRead
 from app.services import dispatch_service, inventory_service, listing_service
+from app.services.ebay import marketing
 from app.services.inventory_sync import SyncOutcome, sync_inventory
 
 router = APIRouter(tags=["inventory"])
@@ -65,15 +68,17 @@ def _primary_photo_id(photos: list[Photo]) -> int | None:
 
 
 def _detail(db: DbSession, product_id: int, settings: Any) -> InventoryDetail:
-    """One row plus its listing photos and its margin, in three reads."""
+    """One row plus its listing photos, its margin and its ad state, in three reads."""
     row = inventory_service.get_inventory_row(
         db, product_id, marketplace_id=settings.ebay_marketplace_id
     )
     margin = inventory_service.margin_breakdowns(db, [row])[0]
+    ad = inventory_service.ad_reads(db, [row])[0]
     detail = listing_service.get_product_detail(db, product_id)
     item = InventoryItemRead.from_row(
         row,
         margin=margin,
+        ad=ad,
         photo_count=detail.active_photo_count,
         primary_photo_id=_primary_photo_id(detail.photos),
     )
@@ -164,15 +169,17 @@ def list_inventory(
     )
 
     summaries = listing_service.summarise(db, [row.product for row in page_rows.rows])
+    ads = inventory_service.ad_reads(db, page_rows.rows)
     items = [
         InventoryItemRead.from_row(
             row,
             margin=margin,
+            ad=ad,
             photo_count=summary.active_photo_count,
             primary_photo_id=summary.primary_photo_id,
         )
-        for row, margin, summary in zip(
-            page_rows.rows, page_rows.margins, summaries, strict=True
+        for row, margin, ad, summary in zip(
+            page_rows.rows, page_rows.margins, ads, summaries, strict=True
         )
     ]
     return InventoryPage(
@@ -303,6 +310,108 @@ def sync_one(
     outcome = sync_inventory(db, client, settings=settings, product_id=product_id)
     db.commit()
     return _sync_response(outcome)
+
+
+def _ad_outcome(
+    db: DbSession,
+    product_id: int,
+    settings: Any,
+    outcome: marketing.AdBatchOutcome,
+) -> InventoryAdResponse:
+    """Turn a one-product ad outcome into the inventory response (or a typed 4xx/5xx).
+
+    A ``SKIPPED`` row is the request-level refusal an owner can fix (locked status, no listing,
+    opt-out / no rate, no ad on record) → 409 with the same code the batch rows use. A
+    ``FAILED`` row is either a missing product (404) or eBay's answer (502 with its wording).
+    """
+    row = outcome.results[0] if outcome.results else None
+    if row is None or row.outcome == "FAILED":
+        db.rollback()
+        if row is not None and row.code == marketing.CODE_NOT_FOUND:
+            raise NotFoundError(
+                f"Product {product_id} does not exist.", details={"product_id": product_id}
+            )
+        reason = row.message if row is not None and row.message else "eBay rejected the ad change."
+        raise ExternalServiceError(
+            reason,
+            code=(row.code if row is not None and row.code else "AD_FAILED"),
+            details={"product_id": product_id, "sku_code": row.sku_code if row else None},
+        )
+    if row.outcome == "SKIPPED":
+        db.rollback()
+        raise ConflictError(
+            row.message or "This listing cannot have its ad changed.",
+            code=row.code or "AD_SKIPPED",
+            details={"product_id": product_id},
+        )
+    db.commit()
+    detail = _detail(db, product_id, settings)
+    return InventoryAdResponse(
+        item=detail,
+        ad=detail.ad,
+        outcome=row.outcome,
+        code=row.code,
+        message=row.message,
+        ebay_calls=outcome.ebay_calls,
+    )
+
+
+@router.post(
+    "/inventory/{product_id}/ad",
+    response_model=InventoryAdResponse,
+    summary="Apply this item's Promoted Listings rate (1 eBay call)",
+    responses={
+        404: {"description": "No such product"},
+        409: {"description": "No linked campaign, locked status, missing scope, or no rate"},
+        502: {"description": "eBay rejected the ad; details carry its error code"},
+    },
+)
+def apply_ad(
+    product_id: int, db: DbSession, settings: SettingsDep, client: EbayClientDep
+) -> InventoryAdResponse:
+    """Create or re-rate the listing's ad at the stored effective rate (one bulk call)."""
+    outcome = marketing.apply_ads(db, client, settings=settings, product_ids=[product_id])
+    return _ad_outcome(db, product_id, settings, outcome)
+
+
+@router.delete(
+    "/inventory/{product_id}/ad",
+    response_model=InventoryAdResponse,
+    summary="Remove this listing's Promoted Listings ad (1 eBay call)",
+    responses={
+        404: {"description": "No such product"},
+        409: {
+            "description": "No linked campaign, locked status, missing scope, or no ad on record"
+        },
+        502: {"description": "eBay rejected the removal; details carry its error code"},
+    },
+)
+def remove_ad(
+    product_id: int, db: DbSession, settings: SettingsDep, client: EbayClientDep
+) -> InventoryAdResponse:
+    """Remove the ad by inventory reference and record ``REMOVED`` locally."""
+    outcome = marketing.remove_ads_for_products(
+        db, client, settings=settings, product_ids=[product_id]
+    )
+    return _ad_outcome(db, product_id, settings, outcome)
+
+
+@router.post(
+    "/inventory/{product_id}/ads/sync",
+    response_model=InventoryAdResponse,
+    summary="Read this listing's ad back from eBay (1 eBay call)",
+    responses={
+        404: {"description": "No such product"},
+        409: {"description": "No linked campaign, locked status, missing scope, or no listing"},
+        502: {"description": "eBay rejected the read"},
+    },
+)
+def sync_ad(
+    product_id: int, db: DbSession, settings: SettingsDep, client: EbayClientDep
+) -> InventoryAdResponse:
+    """Refresh ``ad_id`` / ``ad_rate_pct`` / ``ad_status`` from eBay's answer."""
+    outcome = marketing.sync_ads(db, client, settings=settings, product_ids=[product_id])
+    return _ad_outcome(db, product_id, settings, outcome)
 
 
 @router.post(

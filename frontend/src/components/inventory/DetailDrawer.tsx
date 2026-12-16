@@ -37,6 +37,7 @@ import { useConditionOptions } from "../review/useConditionOptions";
 import { usePostagePresets } from "../review/usePostagePresets";
 import { CompsPanel } from "../pricing/CompsPanel";
 import { MarginPanel } from "../pricing/MarginPanel";
+import { adRateFromInput } from "../review/listingForm";
 import { useStorageBins } from "../../hooks/useStorageBins";
 import { STATE_LABELS, STATE_TONES } from "./stateStyles";
 
@@ -61,6 +62,8 @@ interface FormState {
   postagePreset: string;
   /** A raw policy id pinned to this item; "" means the parcel class decides. */
   fulfillmentPolicyId: string;
+  /** Promoted Listings ad rate as typed: "" = account default, "0" = opt out. */
+  adRatePct: string;
   /** Local shelf label (never sent to eBay); "" clears it. */
   storageBin: string;
 }
@@ -80,6 +83,7 @@ const EMPTY_FORM: FormState = {
   postageCostCents: null,
   postagePreset: "",
   fulfillmentPolicyId: "",
+  adRatePct: "",
   storageBin: "",
 };
 
@@ -129,6 +133,7 @@ function toForm(item: InventoryDetail): FormState {
     postageCostCents: item.postage_cost_cents,
     postagePreset: item.postage_preset ?? "",
     fulfillmentPolicyId: item.fulfillment_policy_id ?? "",
+    adRatePct: item.ad.ad_rate_pct === null ? "" : String(item.ad.ad_rate_pct),
     storageBin: item.storage_bin ?? "",
   };
 }
@@ -179,6 +184,11 @@ function buildPatch(form: FormState, item: InventoryDetail): InventoryUpdatePayl
   const policyId = emptyToNull(form.fulfillmentPolicyId);
   if (policyId !== (item.fulfillment_policy_id ?? null)) patch.fulfillment_policy_id = policyId;
 
+  // Promoted Listings rate is local too (0 eBay calls): a live ad changes only via Apply/Remove,
+  // which is why saving this field never re-rates an active campaign on eBay.
+  const adRatePct = adRateFromInput(form.adRatePct);
+  if (adRatePct !== item.ad.ad_rate_pct) patch.ad_rate_pct = adRatePct;
+
   // Local shelf label: normalised like the API does (trim → upper-case → blank clears) and
   // costing 0 eBay calls, so a typo-cased re-entry of the stored label is not a change.
   const storageBin = emptyToNull(form.storageBin.trim().toUpperCase());
@@ -195,7 +205,7 @@ interface DetailDrawerProps {
   onEnd: (item: InventoryItem) => void;
 }
 
-type Busy = "save" | "sync" | null;
+type Busy = "save" | "sync" | "ad" | null;
 
 const INPUT_CLASS =
   "mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100";
@@ -333,6 +343,38 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
           `Refreshed in ${outcome.ebay_calls} eBay call(s).` +
           (outcome.orders_error ? ` ${outcome.orders_error}` : ""),
       });
+    } catch (error) {
+      setMessage({ tone: "error", text: errorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** Apply, remove or refresh the Promoted Listings ad — one counted eBay call each. */
+  const adAction = async (kind: "apply" | "remove" | "sync") => {
+    if (!detail) return;
+    setBusy("ad");
+    setMessage(null);
+    try {
+      const response =
+        kind === "apply"
+          ? await inventoryApi.applyAd(detail.product_id)
+          : kind === "remove"
+            ? await inventoryApi.removeAd(detail.product_id)
+            : await inventoryApi.syncAd(detail.product_id);
+      setDetail(response.item);
+      setForm(toForm(response.item));
+      const lead =
+        kind === "apply"
+          ? `Ad applied at ${response.ad.effective_ad_rate_pct ?? "?"}% — ${response.ebay_calls} eBay call(s).`
+          : kind === "remove"
+            ? `Ad removed — ${response.ebay_calls} eBay call(s).`
+            : `Ad state refreshed — ${response.ebay_calls} eBay call(s).`;
+      setMessage({
+        tone: "ok",
+        text: [lead, response.message].filter(Boolean).join(" "),
+      });
+      onSaved(response.item, response.ebay_calls);
     } catch (error) {
       setMessage({ tone: "error", text: errorMessage(error) });
     } finally {
@@ -579,14 +621,84 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
                   </Field>
                 </div>
 
+                <Field
+                  label="Promoted Listings ad rate %"
+                  hint="Local only (0 eBay calls): blank uses the account default, 0 excludes this item, eBay's minimum is 2.0%. Use Apply ad below to re-rate a live listing."
+                >
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={0.1}
+                    value={form.adRatePct}
+                    placeholder="Account default"
+                    onChange={(event) => update("adRatePct", event.target.value)}
+                    className={INPUT_CLASS}
+                  />
+                </Field>
+
                 <MarginPanel
                   priceCents={form.priceCents}
                   costCents={form.costCents}
                   postageCostCents={form.postageCostCents}
                   postagePreset={form.postagePreset}
                   currency={detail.currency}
+                  adRatePct={adRateFromInput(form.adRatePct)}
                   compact
                 />
+
+                <div className="rounded-lg border border-slate-200 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                      Promoted Listing
+                    </span>
+                    <span className="text-[11px] text-slate-500">
+                      {detail.ad.ad_status ?? "not advertised"}
+                      {detail.ad.ad_id ? ` · ${detail.ad.ad_id}` : ""}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    {detail.ad.effective_ad_rate_pct !== null
+                      ? `Apply would bid ${detail.ad.effective_ad_rate_pct}%`
+                      : "No ad rate resolves for this item (account default 0% and no override)."}
+                    {detail.ad.live_ad_rate_pct !== null
+                      ? ` · eBay confirmed ${detail.ad.live_ad_rate_pct}%`
+                      : ""}
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void adAction("apply")}
+                      disabled={!live || busy !== null}
+                      title="Create or re-rate the Promoted Listings ad for this listing — 1 eBay call"
+                      className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {busy === "ad" ? "Talking to eBay…" : "Apply ad (1 call)"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void adAction("remove")}
+                      disabled={!live || busy !== null}
+                      title="Remove this listing's Promoted Listings ad — 1 eBay call"
+                      className="rounded-lg border border-rose-200 px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-300 disabled:hover:bg-transparent"
+                    >
+                      Remove ad (1 call)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void adAction("sync")}
+                      disabled={!detail || busy !== null}
+                      title="Read adId, bid % and status back from eBay — 1 eBay call"
+                      className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      Refresh ads (1 call)
+                    </button>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Only live listings can be changed here; saving the ad rate above never spends a
+                    call.
+                  </p>
+                </div>
 
                 <div>
                   <span className="text-xs font-medium text-slate-600">Postage</span>

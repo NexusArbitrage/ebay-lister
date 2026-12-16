@@ -10,7 +10,7 @@ margin costs **zero eBay calls** and can be recomputed on every keystroke::
     = gross
       final value fee        -   gross x final_value_fee_percent
       fixed fee              -   fixed_fee_cents, once per sale
-      ad fee                 -   price x ad_rate_percent   (item price only)
+      ad fee                 -   gross x ad_rate_percent   (Promoted Listings, on gross)
     -----------------------------
     = fees
       postage cost           -   product.postage_cost_cents ?? the class's ``cost_cents``
@@ -60,6 +60,21 @@ DEFAULT_CURRENCY: Final = "GBP"
 DEFAULT_FINAL_VALUE_FEE_PERCENT: Final = 12.8
 DEFAULT_AD_RATE_PERCENT: Final = 0.0
 DEFAULT_FIXED_FEE_CENTS: Final = 30
+
+#: eBay Promoted Listings Standard's bid-percentage bounds. A per-item override may be blank
+#: (inherit the account default), ``0`` (explicit opt-out) or a rate inside this range.
+AD_RATE_MIN: Final = 2.0
+AD_RATE_MAX: Final = 100.0
+
+#: An ad rate carries at most one decimal place (eBay's ``bidPercentage`` is a 1-dp string).
+AD_RATE_MAX_DECIMALS: Final = 1
+
+#: Why an advertised item charges the rate it does: the item's own override, or the account
+#: default from ``pricing.margin_defaults``.
+AdRateSource = Literal["product", "default"]
+
+#: The field-mapped 422 code every entry point raises for an invalid ``ad_rate_pct``.
+AD_RATE_OUT_OF_RANGE_CODE: Final = "AD_RATE_OUT_OF_RANGE"
 
 #: Seller cost / buyer-paid postage per built-in parcel class, in pence. The table is keyed by
 #: :data:`app.services.ebay.postage.DEFAULT_PRESET_LABELS` rather than by a second literal list,
@@ -198,6 +213,65 @@ def postage_assumption(document: Any, preset: str | None) -> tuple[int, int]:
 # --------------------------------------------------------------------------- #
 # The breakdown
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+# Per-item ad rate validation (Promoted Listings, P6)
+# --------------------------------------------------------------------------- #
+def ad_rate_pct_error(value: Any) -> str | None:
+    """Why ``value`` is not a valid per-item ad rate, or ``None`` when it is.
+
+    The valid shapes are exactly three: blank (``None`` — inherit the account default), ``0``
+    (explicit opt-out: no ad, no ad fee) and ``2.0..100.0`` with at most one decimal place
+    (eBay's Promoted Listings minimum is 2%). Anything else is rejected before it is stored or
+    sent, so eBay never has to refuse a ``bidPercentage`` with a generic 400.
+    """
+    if value is None:
+        return None
+    parsed = _number(value)
+    if parsed is None:
+        return "Enter a number, or leave blank to use the account default."
+    if parsed < 0 or parsed > Decimal(str(AD_RATE_MAX)):
+        return f"Enter 0 to opt out, or a rate between {AD_RATE_MIN:.1f}% and {AD_RATE_MAX:.1f}%."
+    if Decimal(0) < parsed < Decimal(str(AD_RATE_MIN)):
+        return (
+            f"eBay's minimum Promoted Listings rate is {AD_RATE_MIN:.1f}% "
+            "(use 0 to exclude this item)."
+        )
+    exponent = parsed.normalize().as_tuple().exponent
+    decimals = max(0, -int(exponent)) if isinstance(exponent, int) else 0
+    if decimals > AD_RATE_MAX_DECIMALS:
+        return "Use at most one decimal place (for example 5.0 or 12.5)."
+    return None
+
+
+def normalise_ad_rate_pct(value: Any) -> float | None:
+    """The storable form of a valid ad rate: ``None``, ``0.0`` or one decimal place."""
+    if value is None:
+        return None
+    parsed = _number(value)
+    if parsed is None:
+        return None
+    if parsed <= 0:
+        return 0.0
+    quantised = parsed.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+    return float(quantised)
+
+
+def effective_ad_rate_pct(override: float | None, account_default: Any) -> float | None:
+    """The rate an ad would run at, or ``None`` when the item must not be promoted.
+
+    ``NULL`` inherits the account default (``pricing.margin_defaults.ad_rate_percent``); ``0``
+    is an explicit opt-out. A rate below eBay's minimum (including the seeded default ``0.0``)
+    means "no ad", never a zero-percent campaign line.
+    """
+    if override is None:
+        rate = _percent(account_default, DEFAULT_AD_RATE_PERCENT)
+    else:
+        rate = _percent(override, 0.0)
+    if rate < AD_RATE_MIN:
+        return None
+    return float(rate)
+
+
 @dataclass(frozen=True, slots=True)
 class MarginBreakdown:
     """One item's margin, with every line the UI shows kept separate.
@@ -215,6 +289,7 @@ class MarginBreakdown:
     final_value_fee_cents: int | None
     fixed_fee_cents: int
     ad_rate_percent: float
+    ad_rate_source: AdRateSource
     ad_fee_cents: int | None
     total_fees_cents: int | None
 
@@ -259,19 +334,29 @@ def compute_margin(
     cost_cents: int | None,
     postage_cost_cents: int | None = None,
     postage_preset: str | None = None,
+    ad_rate_pct: float | None = None,
     defaults: Any = None,
 ) -> MarginBreakdown:
     """Price one item. Pure: no session, no I/O, no eBay call.
 
     ``defaults`` is the stored document (raw or normalised); ``None`` uses the seeded rates.
     An explicit ``postage_cost_cents`` beats the parcel-class default and is reported as
-    ``postage_cost_source == "product"``.
+    ``postage_cost_source == "product"``. ``ad_rate_pct`` is the item's Promoted Listings
+    override: ``None`` charges the account default (``ad_rate_source == "default"``), ``0``
+    charges no ad fee, and any other rate is charged on ``gross`` (item price + buyer postage,
+    the base eBay UK uses for Promoted Listings Standard).
     """
     document = normalise_margin_defaults(
         default_margin_defaults() if defaults is None else defaults
     )
     fee_rate = _rate(document["final_value_fee_percent"])
-    ad_rate = _rate(document["ad_rate_percent"])
+    if ad_rate_pct is None:
+        ad_rate_value = float(document["ad_rate_percent"])
+        ad_rate_source: AdRateSource = "default"
+    else:
+        ad_rate_value = _percent(ad_rate_pct, 0.0)
+        ad_rate_source = "product"
+    ad_rate = _rate(ad_rate_value)
     fixed_fee = int(document["fixed_fee_cents"])
     preset_name = resolved_preset(document, postage_preset)
     preset_cost, buyer_postage = postage_assumption(document, postage_preset)
@@ -285,7 +370,7 @@ def compute_margin(
 
     gross = None if price is None or price <= 0 else price + buyer_postage
     fvf = None if gross is None else _fee(gross, fee_rate)
-    ad_fee = None if gross is None or price is None else _fee(price, ad_rate)
+    ad_fee = None if gross is None else _fee(gross, ad_rate)
     total_fees = None if fvf is None or ad_fee is None else fvf + fixed_fee + ad_fee
 
     if gross is None or total_fees is None or cost is None:
@@ -305,7 +390,8 @@ def compute_margin(
         final_value_fee_percent=float(document["final_value_fee_percent"]),
         final_value_fee_cents=fvf,
         fixed_fee_cents=fixed_fee,
-        ad_rate_percent=float(document["ad_rate_percent"]),
+        ad_rate_percent=float(ad_rate_value),
+        ad_rate_source=ad_rate_source,
         ad_fee_cents=ad_fee,
         total_fees_cents=total_fees,
         cost_cents=cost,
@@ -399,7 +485,7 @@ def _net_at_price(
 ) -> int:
     """Net profit at a hypothetical price — the same model :func:`compute_margin` applies."""
     gross = price + buyer_postage
-    fees = _fee(gross, fee_rate) + fixed_fee + _fee(price, ad_rate)
+    fees = _fee(gross, fee_rate) + fixed_fee + _fee(gross, ad_rate)
     return gross - fees - postage_cost - cost
 
 
@@ -414,9 +500,9 @@ def _break_even_price(
 ) -> int | None:
     """The cheapest price whose net profit is not negative (rounded pennies included).
 
-    Solving ``p + charged - (p + charged)r - fixed - p*a - postage - cost = 0`` for ``p`` gives
-    the exact answer; the correction loops then move by a penny until the *reported* model
-    agrees, so the UI never shows "break even at £5.36" beside a £-0.01 profit.
+    Solving ``(p + charged)(1 - r - a) - fixed - postage - cost = 0`` for ``p`` gives the exact
+    answer; the correction loops then move by a penny until the *reported* model agrees, so the
+    UI never shows "break even at £5.36" beside a £-0.01 profit.
     """
     if cost is None:
         return None
@@ -424,9 +510,7 @@ def _break_even_price(
     if denominator <= 0:
         return None
 
-    exact = (
-        Decimal(cost + postage_cost + fixed_fee) - Decimal(buyer_postage) * (1 - fee_rate)
-    ) / denominator
+    exact = Decimal(cost + postage_cost + fixed_fee) / denominator - Decimal(buyer_postage)
     candidate = max(0, int(exact.to_integral_value(rounding=ROUND_CEILING)))
 
     def net_at(price: int) -> int:
@@ -484,6 +568,10 @@ def _cents(value: Any, fallback: int) -> int:
 
 
 __all__ = [
+    "AD_RATE_MAX",
+    "AD_RATE_MAX_DECIMALS",
+    "AD_RATE_MIN",
+    "AD_RATE_OUT_OF_RANGE_CODE",
     "DEFAULT_AD_RATE_PERCENT",
     "DEFAULT_CURRENCY",
     "DEFAULT_FINAL_VALUE_FEE_PERCENT",
@@ -491,14 +579,18 @@ __all__ = [
     "DEFAULT_POSTAGE_ASSUMPTIONS",
     "MARGIN_DEFAULTS_DESCRIPTION",
     "MARGIN_DEFAULTS_KEY",
+    "AdRateSource",
     "MarginBreakdown",
     "MarginSummary",
     "PostageCostSource",
+    "ad_rate_pct_error",
     "compute_margin",
     "default_margin_defaults",
     "default_preset_name",
+    "effective_ad_rate_pct",
     "effective_preset",
     "margin_defaults",
+    "normalise_ad_rate_pct",
     "normalise_margin_defaults",
     "postage_assumption",
     "resolved_preset",

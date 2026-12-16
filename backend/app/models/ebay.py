@@ -10,6 +10,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, utcnow
 from app.db.enums import (
+    AdStatus,
     AspectCardinality,
     AspectMode,
     EbayPolicyType,
@@ -174,6 +175,14 @@ class ProductListing(Base):
     price_cents: Mapped[int | None] = mapped_column(sa.Integer)
     currency: Mapped[str] = mapped_column(
         sa.String(3), nullable=False, default="GBP", server_default="GBP"
+    )
+    #: Promoted Listings Standard ad state (P6). ``ad_id`` / ``ad_status`` are ``NULL`` until
+    #: an ad is created (or read back from eBay); ``ad_rate_pct`` is the bid percentage eBay
+    #: last confirmed — never an assumption.
+    ad_id: Mapped[str | None] = mapped_column(sa.String(64))
+    ad_rate_pct: Mapped[float | None] = mapped_column(sa.Float)
+    ad_status: Mapped[AdStatus | None] = mapped_column(
+        enum_type(AdStatus, "ck_product_listings_ad_status"), nullable=True
     )
     listed_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     sold_at: Mapped[datetime | None] = mapped_column(sa.DateTime)

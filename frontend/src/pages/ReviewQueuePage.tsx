@@ -211,6 +211,8 @@ export function ReviewQueuePage() {
   const [batchBusy, setBatchBusy] = useState<BatchBusy>(null);
   const [batchForce, setBatchForce] = useState(false);
   const [presetChoice, setPresetChoice] = useState("");
+  //: Promoted Listings ad rate as typed; blank clears the override to the account default.
+  const [adRateChoice, setAdRateChoice] = useState("");
   const [batchResult, setBatchResult] = useState<{
     title: string;
     result: BatchActionResponse;
@@ -956,6 +958,36 @@ export function ReviewQueuePage() {
     }
   }, [presetChoice, refreshList, reloadDetail, selectedOrderedIds]);
 
+  const assignAdRate = useCallback(async () => {
+    if (selectedOrderedIds.length === 0) return;
+    const trimmed = adRateChoice.trim();
+    const parsed = trimmed === "" ? null : Number(trimmed);
+    const rate = parsed !== null && Number.isFinite(parsed) ? parsed : null;
+    setBatchBusy("ad-rate");
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await productApi.assignAdRate({
+        product_ids: selectedOrderedIds,
+        ad_rate_pct: rate,
+      });
+      setBatchResult({
+        title: `Batch ad rate → ${rate === null ? "account default" : `${rate}%`}`,
+        result,
+      });
+      setNotice(
+        `Ad rate updated: ${result.succeeded} succeeded, ${result.skipped} skipped, ` +
+          `${result.failed} failed (0 eBay calls).`,
+      );
+      await refreshList();
+      reloadDetail();
+    } catch (caught) {
+      setError(describeError(caught));
+    } finally {
+      setBatchBusy(null);
+    }
+  }, [adRateChoice, refreshList, reloadDetail, selectedOrderedIds]);
+
   const approveBatch = useCallback(async () => {
     if (selectedOrderedIds.length === 0) return;
     setBatchBusy("approve");
@@ -1230,15 +1262,20 @@ export function ReviewQueuePage() {
           force={batchForce}
           presetChoice={presetChoice}
           presetOptions={postagePresetOptions}
+          adRateChoice={adRateChoice}
           aiProgress={aiProgress}
           stopping={aiStopping}
           onToggleForce={setBatchForce}
           onPresetChange={setPresetChoice}
+          onAdRateChange={setAdRateChoice}
           onGenerate={() => {
             void runBatchGenerate();
           }}
           onAssignPostage={() => {
             void assignPostage();
+          }}
+          onAssignAdRate={() => {
+            void assignAdRate();
           }}
           onApprove={() => {
             void approveBatch();

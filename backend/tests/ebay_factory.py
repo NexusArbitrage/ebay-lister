@@ -12,6 +12,7 @@ trusting the code under test to report its own honesty.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs
@@ -26,6 +27,11 @@ ACCESS_TOKEN = "fake-access-token"
 
 #: The bare scope the Commerce Taxonomy endpoints need (and the one older tokens lack).
 COMMERCE_SCOPE = "https://api.ebay.com/oauth/api_scope"
+
+
+#: eBay's ``bidPercentage`` on the Sell Marketing bulk endpoints: a decimal string with exactly
+#: one decimal place (``"5.0"``, ``"12.5"``), never a float and never ``"5"``.
+_ONE_DECIMAL = re.compile(r"^\d{1,3}\.\d$")
 
 
 def _scopes(request: httpx.Request) -> list[str]:
@@ -70,6 +76,35 @@ ORDERS_PATH = "/sell/fulfillment/v1/order"
 
 #: Browse's item-summary search — the one call an on-demand comps snapshot spends (P5).
 BROWSE_SEARCH_PATH = "/buy/browse/v1/item_summary/search"
+
+#: Sell Marketing v1 (Promoted Listings Standard, P6). The bulk paths carry a campaign id, so
+#: tests match on the suffix and the fake validates the whole path shape strictly.
+AD_CAMPAIGN_COLLECTION = "/sell/marketing/v1/ad_campaign"
+AD_CAMPAIGN_PREFIX = "/sell/marketing/v1/ad_campaign/"
+BULK_CREATE_ADS_SUFFIX = "/bulk_create_ads_by_inventory_reference"
+BULK_DELETE_ADS_SUFFIX = "/bulk_delete_ads_by_inventory_reference"
+UPDATE_BID_SUFFIX = "/update_bid"
+CAMPAIGN_ADS_SUFFIX = "/ad"
+MARKETING_SCOPE = "https://api.ebay.com/oauth/api_scope/sell.marketing"
+FUNDING_MODEL_CPS = "COST_PER_SALE"
+
+
+def campaign_row(
+    campaign_id: str = "CAMPAIGN-1",
+    *,
+    name: str = "eBay Lister - Promoted Listings Standard",
+    status: str = "RUNNING",
+    marketplace_id: str = "EBAY_US",
+) -> dict[str, Any]:
+    """One ``ad_campaign`` row shaped like eBay's own answer."""
+    return {
+        "campaignId": campaign_id,
+        "campaignName": name,
+        "fundingStrategy": {"fundingModel": FUNDING_MODEL_CPS},
+        "campaignStatus": status,
+        "marketplaceId": marketplace_id,
+        "startDate": "2026-12-15T00:00:00.000Z",
+    }
 
 
 FULFILLMENT_POLICIES: dict[str, Any] = {
@@ -230,6 +265,23 @@ OFFER_NOT_FOUND_ERROR: dict[str, Any] = {
     "message": "Offer not found.",
 }
 
+#: The per-item rejection Sell Marketing's bulk ad endpoints put inside ``responses[]``.
+AD_ITEM_ERROR: dict[str, Any] = {
+    "errorId": 35002,
+    "domain": "API_MARKETING",
+    "category": "REQUEST",
+    "message": "Ad rejected.",
+    "longMessage": "The listing cannot be added to this campaign.",
+}
+
+#: Sell Marketing's ``404`` for a campaign id eBay does not hold.
+CAMPAIGN_NOT_FOUND_ERROR: dict[str, Any] = {
+    "errorId": 35001,
+    "domain": "API_MARKETING",
+    "category": "REQUEST",
+    "message": "Campaign not found.",
+}
+
 
 @dataclass
 class FakeEbay:
@@ -258,6 +310,9 @@ class FakeEbay:
     #: When True, a token request asking for the bare Commerce scope is refused with
     #: ``invalid_scope`` — a refresh token minted before that scope existed.
     token_rejects_commerce_scope: bool = False
+    #: When True, a token request asking for ``sell.marketing`` is refused with ``invalid_scope``
+    #: — a refresh token minted before P6 (the manager must fall back to the core scopes).
+    token_rejects_marketing_scope: bool = False
     #: When set, every Commerce Taxonomy path answers with this status code (default: normal).
     taxonomy_failure_status: int | None = None
     #: When set, ``getCategorySuggestions`` only answers with this status code.
@@ -306,6 +361,23 @@ class FakeEbay:
     rejected_price_quantity_skus: set[str] = field(default_factory=set)
     #: When set, ``withdraw`` answers with this status.
     withdraw_failure_status: int | None = None
+
+    # --- Promoted Listings (Sell Marketing, P6) -------------------------- #
+    #: Campaign rows ``GET /ad_campaign`` and ``GET /ad_campaign/{id}`` serve. A POST appends
+    #: to this list, so a test can inspect what was created.
+    campaigns: list[dict[str, Any]] = field(default_factory=list)
+    #: Ads the fake holds, keyed by SKU: ``{adId, listingId, bidPercentage, adStatus}``.
+    ads_by_sku: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: Bodies of every ``bulk_create_ads_by_inventory_reference`` call (strictly validated).
+    ad_create_bodies: list[dict[str, Any]] = field(default_factory=list)
+    #: Inventory reference ids (SKUs) eBay was asked to remove via ``bulk_delete_ads_*``.
+    ad_removed_ids: list[str] = field(default_factory=list)
+    #: Bodies of every ``update_bid`` call: ``{campaign_id, ad_id, bidPercentage}``.
+    ad_rate_updates: list[dict[str, Any]] = field(default_factory=list)
+    #: SKUs the fake rejects per-item in the bulk ad endpoints.
+    rejected_ad_skus: set[str] = field(default_factory=set)
+    #: When set, every Sell Marketing path answers with this status code.
+    marketing_failure_status: int | None = None
 
     # --- Comps (Browse item summary search, P5) ------------------------- #
     #: ``itemSummaries[]`` rows the Browse search returns.
@@ -371,6 +443,19 @@ class FakeEbay:
             if request.url.path.endswith(SUGGESTIONS_SUFFIX)
         ]
 
+    @property
+    def ad_lookups(self) -> list[dict[str, str]]:
+        """Query parameters of every ``GET /ad_campaign/{id}/ad`` read."""
+        return [
+            dict(request.url.params)
+            for request in self.requests
+            if request.url.path.endswith(CAMPAIGN_ADS_SUFFIX)
+        ]
+
+    def marketing_count(self) -> int:
+        """Requests that reached any Sell Marketing path (token exchanges excluded)."""
+        return sum(1 for path in self.paths if "/sell/marketing/" in path)
+
     # -- transport ------------------------------------------------------- #
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -390,6 +475,14 @@ class FakeEbay:
                         "error_description": "exceeds the scope granted to the client",
                     },
                 )
+            if self.token_rejects_marketing_scope and MARKETING_SCOPE in _scopes(request):
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": "invalid_scope",
+                        "error_description": "exceeds the scope granted to the client",
+                    },
+                )
             return httpx.Response(200, json={"access_token": ACCESS_TOKEN, "expires_in": 7200})
 
         if self.status_sequence:
@@ -402,6 +495,8 @@ class FakeEbay:
                 )
 
         body = json.loads(request.content or b"{}")
+        if "/sell/marketing/" in path:
+            return self._marketing(request, path, body)
         if path.endswith(BROWSE_SEARCH_PATH):
             return self._browse()
         if path.endswith(ORDERS_PATH):
@@ -639,6 +734,278 @@ class FakeEbay:
             json={"itemSummaries": self.comp_items, "total": len(self.comp_items)},
         )
 
+    # -- Promoted Listings (Sell Marketing v1) --------------------------- #
+    def _marketing(
+        self, request: httpx.Request, path: str, body: dict[str, Any]
+    ) -> httpx.Response:
+        """Sell Marketing routes, validated as strictly as real eBay validates them.
+
+        The 400s here are the whole point: a wrong verb, the single-item ``create_ads`` path, a
+        ``campaignCriterion`` on a manual campaign, a non-1-decimal ``bidPercentage`` or a
+        missing ``listing_ids`` filter must fail the test loudly instead of answering 200.
+        """
+        if self.marketing_failure_status is not None:
+            return httpx.Response(
+                self.marketing_failure_status,
+                json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
+            )
+        invalid = self._marketing_request_error(request, path, body)
+        if invalid is not None:
+            return invalid
+        if path.endswith(BULK_CREATE_ADS_SUFFIX):
+            return self._ad_create(path, body)
+        if path.endswith(BULK_DELETE_ADS_SUFFIX):
+            return self._ad_delete(path, body)
+        if path.endswith(UPDATE_BID_SUFFIX):
+            return self._ad_update_bid(path, body)
+        if path.endswith(CAMPAIGN_ADS_SUFFIX):
+            return self._ad_read(request, path)
+        if path == AD_CAMPAIGN_COLLECTION:
+            if request.method == "POST":
+                return self._campaign_create(body)
+            return self._campaign_list(request)
+        return self._campaign_get(path)
+
+    def _bad_request(self) -> httpx.Response:
+        return httpx.Response(
+            400, json={"errors": [{"errorId": 2004, "message": "Invalid request."}]}
+        )
+
+    def _marketing_request_error(
+        self, request: httpx.Request, path: str, body: dict[str, Any]
+    ) -> httpx.Response | None:
+        """Reject any request real eBay would reject with ``2004 Invalid request``."""
+        method = request.method
+        params = request.url.params
+        if path.endswith(BULK_CREATE_ADS_SUFFIX):
+            if method != "POST":
+                return self._bad_request()
+            requests = body.get("requests")
+            if not isinstance(requests, list) or not requests:
+                return self._bad_request()
+            for entry in requests:
+                if not isinstance(entry, dict):
+                    return self._bad_request()
+                if not str(entry.get("inventoryReferenceId") or "").strip():
+                    return self._bad_request()
+                if entry.get("inventoryReferenceType") != "INVENTORY_ITEM":
+                    return self._bad_request()
+                bid = entry.get("bidPercentage")
+                if not isinstance(bid, str) or not _ONE_DECIMAL.fullmatch(bid):
+                    return self._bad_request()
+                if set(entry) - {
+                    "inventoryReferenceId",
+                    "inventoryReferenceType",
+                    "bidPercentage",
+                }:
+                    return self._bad_request()
+            return None
+        if path.endswith(BULK_DELETE_ADS_SUFFIX):
+            if method != "POST":
+                return self._bad_request()
+            requests = body.get("requests")
+            if not isinstance(requests, list) or not requests:
+                return self._bad_request()
+            for entry in requests:
+                if not isinstance(entry, dict):
+                    return self._bad_request()
+                if not str(entry.get("inventoryReferenceId") or "").strip():
+                    return self._bad_request()
+                if entry.get("inventoryReferenceType") != "INVENTORY_ITEM":
+                    return self._bad_request()
+                if set(entry) != {"inventoryReferenceId", "inventoryReferenceType"}:
+                    return self._bad_request()
+            return None
+        if path.endswith(UPDATE_BID_SUFFIX):
+            if method != "POST" or set(body) != {"bidPercentage"}:
+                return self._bad_request()
+            bid = body.get("bidPercentage")
+            if not isinstance(bid, str) or not _ONE_DECIMAL.fullmatch(bid):
+                return self._bad_request()
+            return None
+        if path.endswith(CAMPAIGN_ADS_SUFFIX):
+            if method != "GET" or request.content:
+                return self._bad_request()
+            if not str(params.get("listing_ids") or "").strip():
+                return self._bad_request()
+            return None
+        if path == AD_CAMPAIGN_COLLECTION:
+            if method == "POST":
+                return self._campaign_create_error(body)
+            if method != "GET" or request.content:
+                return self._bad_request()
+            if not str(params.get("campaign_name") or "").strip():
+                return self._bad_request()
+            return None
+        # /sell/marketing/v1/ad_campaign/{campaign_id}
+        if method != "GET" or request.content or "/" in path[len(AD_CAMPAIGN_PREFIX) :]:
+            return self._bad_request()
+        return None
+
+    def _campaign_create_error(self, body: dict[str, Any]) -> httpx.Response | None:
+        """A manual CPS campaign: ``fundingStrategy`` CPS, ISO UTC ``startDate``, no criterion."""
+        if "campaignCriterion" in body:
+            return self._bad_request()
+        if not str(body.get("campaignName") or "").strip():
+            return self._bad_request()
+        if not str(body.get("marketplaceId") or "").strip():
+            return self._bad_request()
+        funding = body.get("fundingStrategy")
+        if not isinstance(funding, dict) or funding.get("fundingModel") != FUNDING_MODEL_CPS:
+            return self._bad_request()
+        start = body.get("startDate")
+        if not isinstance(start, str) or not (
+            start.endswith("Z") or start.endswith("+00:00") or start.endswith(".000Z")
+        ):
+            return self._bad_request()
+        return None
+
+    def _campaign_create(self, body: dict[str, Any]) -> httpx.Response:
+        next_number = len(self.campaigns) + 1
+        row = {
+            "campaignId": f"CAMPAIGN-{next_number}",
+            "campaignName": body["campaignName"],
+            "fundingStrategy": {"fundingModel": FUNDING_MODEL_CPS},
+            "campaignStatus": "RUNNING",
+            "marketplaceId": body["marketplaceId"],
+            "startDate": body["startDate"],
+        }
+        self.campaigns.append(row)
+        return httpx.Response(201, json=row)
+
+    def _campaign_list(self, request: httpx.Request) -> httpx.Response:
+        wanted = str(request.url.params.get("campaign_name") or "").strip().lower()
+        rows = [
+            dict(row)
+            for row in self.campaigns
+            if wanted in str(row.get("campaignName") or "").lower()
+        ]
+        return httpx.Response(200, json={"campaigns": rows, "total": len(rows)})
+
+    def _campaign_by_id(self, campaign_id: str) -> dict[str, Any] | None:
+        for row in self.campaigns:
+            if str(row.get("campaignId") or "") == campaign_id:
+                return row
+        return None
+
+    def _campaign_get(self, path: str) -> httpx.Response:
+        campaign_id = path[len(AD_CAMPAIGN_PREFIX) :].strip("/")
+        row = self._campaign_by_id(campaign_id)
+        if row is None:
+            return httpx.Response(404, json={"errors": [CAMPAIGN_NOT_FOUND_ERROR]})
+        return httpx.Response(200, json=dict(row))
+
+    def _campaign_from_path(self, path: str) -> str:
+        parts = path.split("/")
+        try:
+            index = parts.index("ad_campaign")
+        except ValueError:  # pragma: no cover - only called on validated marketing paths
+            return ""
+        return parts[index + 1] if index + 1 < len(parts) else ""
+
+    def _ad_create(self, path: str, body: dict[str, Any]) -> httpx.Response:
+        self.ad_create_bodies.append(body)
+        campaign_id = self._campaign_from_path(path)
+        if self._campaign_by_id(campaign_id) is None:
+            return httpx.Response(404, json={"errors": [CAMPAIGN_NOT_FOUND_ERROR]})
+        responses: list[dict[str, Any]] = []
+        for entry in body.get("requests", []):
+            sku = str(entry.get("inventoryReferenceId") or "")
+            if sku in self.rejected_ad_skus:
+                responses.append(
+                    {
+                        "statusCode": 400,
+                        "inventoryReferenceId": sku,
+                        "inventoryReferenceType": "INVENTORY_ITEM",
+                        "errors": [AD_ITEM_ERROR],
+                    }
+                )
+                continue
+            ad_id = f"AD-{sku}"
+            # Same listing id the fake's publish stage hands back, so read-back lines up.
+            self.ads_by_sku[sku] = {
+                "adId": ad_id,
+                "listingId": f"LISTING-OFFER-{sku}",
+                "bidPercentage": entry["bidPercentage"],
+                "adStatus": "ACTIVE",
+            }
+            responses.append(
+                {
+                    "statusCode": 200,
+                    "inventoryReferenceId": sku,
+                    "inventoryReferenceType": "INVENTORY_ITEM",
+                    "adId": ad_id,
+                }
+            )
+        return httpx.Response(200, json={"responses": responses})
+
+    def _ad_delete(self, path: str, body: dict[str, Any]) -> httpx.Response:
+        campaign_id = self._campaign_from_path(path)
+        if self._campaign_by_id(campaign_id) is None:
+            return httpx.Response(404, json={"errors": [CAMPAIGN_NOT_FOUND_ERROR]})
+        responses: list[dict[str, Any]] = []
+        for entry in body.get("requests", []):
+            sku = str(entry.get("inventoryReferenceId") or "")
+            self.ad_removed_ids.append(sku)
+            if sku in self.rejected_ad_skus:
+                responses.append(
+                    {
+                        "statusCode": 400,
+                        "inventoryReferenceId": sku,
+                        "inventoryReferenceType": "INVENTORY_ITEM",
+                        "errors": [AD_ITEM_ERROR],
+                    }
+                )
+                continue
+            self.ads_by_sku.pop(sku, None)
+            responses.append(
+                {
+                    "statusCode": 200,
+                    "inventoryReferenceId": sku,
+                    "inventoryReferenceType": "INVENTORY_ITEM",
+                }
+            )
+        return httpx.Response(200, json={"responses": responses})
+
+    def _ad_read(self, request: httpx.Request, path: str) -> httpx.Response:
+        campaign_id = self._campaign_from_path(path)
+        if self._campaign_by_id(campaign_id) is None:
+            return httpx.Response(404, json={"errors": [CAMPAIGN_NOT_FOUND_ERROR]})
+        wanted = {
+            part.strip()
+            for part in str(request.url.params.get("listing_ids") or "").split(",")
+            if part.strip()
+        }
+        ads = [
+            {"campaignId": campaign_id, **ad}
+            for ad in self.ads_by_sku.values()
+            if str(ad.get("listingId") or "") in wanted
+        ]
+        return httpx.Response(200, json={"ads": ads, "total": len(ads)})
+
+    def _ad_update_bid(self, path: str, body: dict[str, Any]) -> httpx.Response:
+        parts = path.split("/")
+        ad_id = parts[-2] if len(parts) >= 2 else ""
+        campaign_id = self._campaign_from_path(path)
+        found: dict[str, Any] | None = None
+        for ad in self.ads_by_sku.values():
+            if str(ad.get("adId") or "") == ad_id:
+                found = ad
+                break
+        if found is None:
+            return httpx.Response(
+                404,
+                json={"errors": [{"errorId": 35003, "message": "Ad not found."}]},
+            )
+        found["bidPercentage"] = body["bidPercentage"]
+        self.ad_rate_updates.append(
+            {"campaign_id": campaign_id, "ad_id": ad_id, "bidPercentage": body["bidPercentage"]}
+        )
+        return httpx.Response(204)
+
+
+
+
     def _orders(self, request: httpx.Request) -> httpx.Response:
         """``GET /sell/fulfillment/v1/order`` — the sales window (403 when scope is missing)."""
         if self.orders_failure_status is not None:
@@ -754,10 +1121,17 @@ def make_storage() -> LocalFakeStorage:
 
 __all__ = [
     "ACCESS_TOKEN",
+    "AD_CAMPAIGN_COLLECTION",
+    "AD_CAMPAIGN_PREFIX",
+    "AD_ITEM_ERROR",
     "ASPECTS_PATH",
     "ASPECTS_SUFFIX",
     "BROWSE_SEARCH_PATH",
+    "BULK_CREATE_ADS_SUFFIX",
+    "BULK_DELETE_ADS_SUFFIX",
     "BULK_PRICE_QUANTITY_PATH",
+    "CAMPAIGN_ADS_SUFFIX",
+    "CAMPAIGN_NOT_FOUND_ERROR",
     "CATEGORY_SUGGESTIONS",
     "CATEGORY_TREE",
     "COMMERCE_SCOPE",
@@ -771,6 +1145,7 @@ __all__ = [
     "ITEM_CONDITIONS",
     "ITEM_ERROR",
     "LOCATION_PATH",
+    "MARKETING_SCOPE",
     "MISSING_SKU_ERROR",
     "OFFER_CURRENCY_ERROR",
     "OFFER_EXISTS_ERROR",
@@ -787,7 +1162,9 @@ __all__ = [
     "TOKEN_PATH",
     "TREE_ID_PATH",
     "TREE_PATH",
+    "UPDATE_BID_SUFFIX",
     "WITHDRAW_SUFFIX",
+    "campaign_row",
     "comp_row",
     "make_client",
     "make_settings",

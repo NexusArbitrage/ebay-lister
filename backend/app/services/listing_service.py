@@ -38,7 +38,7 @@ from app.models.ai import AiGeneration
 from app.models.photo import Photo
 from app.models.product import Product, ProductStatusHistory
 from app.schemas.product import ProductUpdate
-from app.services import image_service, listing_rules, settings_service
+from app.services import image_service, listing_rules, pricing, settings_service
 from app.services.ebay import metadata, taxonomy
 from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import EbayError
@@ -406,6 +406,17 @@ def update_product(db: Session, product_id: int, patch: ProductUpdate) -> Produc
         changes["category_source"] = (
             "manual" if str(changes["category_id"] or "").strip() else None
         )
+    if "ad_rate_pct" in changes:
+        # Promoted Listings bounds are checked before anything is stored: eBay's minimum is 2%,
+        # 0 is the explicit opt-out and NULL inherits the account default (0 eBay calls here).
+        error = pricing.ad_rate_pct_error(changes["ad_rate_pct"])
+        if error is not None:
+            raise ValidationAppError(
+                "The Promoted Listings ad rate is out of range.",
+                code=pricing.AD_RATE_OUT_OF_RANGE_CODE,
+                details={"product_id": product.id, "fields": {"ad_rate_pct": error}},
+            )
+        changes["ad_rate_pct"] = pricing.normalise_ad_rate_pct(changes["ad_rate_pct"])
 
     rules = settings_service.seo_rules(db)
     errors = listing_rules.listing_copy_errors(

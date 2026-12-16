@@ -19,6 +19,7 @@ from app.api.deps import DbSession, EbayClientDep, SettingsDep
 from app.db.enums import ProductStatus
 from app.schemas.photo import PhotoRead
 from app.schemas.product import (
+    AdRateAssignRequest,
     AiGenerationSummary,
     BatchActionResponse,
     BatchApproveRequest,
@@ -260,6 +261,31 @@ def assign_postage_preset(
     reported as skipped rows; one refused item never fails the batch.
     """
     outcome = batch_service.assign_postage_preset(db, payload.product_ids, payload.postage_preset)
+    db.commit()
+    return _batch(outcome)
+
+
+@router.post(
+    "/products/ad-rate/assign",
+    response_model=BatchActionResponse,
+    summary="Batch Promoted Listings ad rate: set one rate on many products (0 eBay calls)",
+    responses={
+        422: {
+            "description": (
+                "Empty id list, more than 500 ids, or a rate outside 0 / 2.0–100.0 "
+                "(details.fields.ad_rate_pct says why)"
+            )
+        },
+    },
+)
+def assign_ad_rate(payload: AdRateAssignRequest, db: DbSession) -> BatchActionResponse:
+    """Set (or clear with ``null``) the ad rate override on a selection, one SKU at a time.
+
+    Local data only: no eBay call and no status change. A live listing's ad is re-rated only by
+    the explicit counted Apply action (the inventory drawer or ``POST /marketing/ads``). Locked
+    statuses are reported as skipped rows; one refused item never fails the batch.
+    """
+    outcome = batch_service.assign_ad_rate(db, payload.product_ids, payload.ad_rate_pct)
     db.commit()
     return _batch(outcome)
 

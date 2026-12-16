@@ -21,6 +21,8 @@ interface MarginPanelProps {
   postageCostCents: number | null;
   postagePreset: string;
   currency: string;
+  /** The item's Promoted Listings override: `null` = account default, `0` = opt out. */
+  adRatePct?: number | null;
   /** Tighter spacing for the inventory drawer. */
   compact?: boolean;
 }
@@ -69,6 +71,7 @@ export function MarginPanel({
   postageCostCents,
   postagePreset,
   currency,
+  adRatePct = null,
   compact = false,
 }: MarginPanelProps) {
   const { quote, loading, error } = useMarginQuote({
@@ -76,6 +79,7 @@ export function MarginPanel({
     costCents,
     postageCostCents,
     postagePreset,
+    adRatePct,
   });
 
   const money = (cents: number | null) => formatMoney(cents, quote?.currency ?? currency);
@@ -156,7 +160,9 @@ function QuoteLines({
           {quote.ad_rate_percent > 0 ? (
             <Line
               label="Ad fee"
-              hint={`${quote.ad_rate_percent}%`}
+              hint={`${quote.ad_rate_percent}% of gross · ${
+                quote.ad_rate_source === "product" ? "item rate" : "account default"
+              }`}
               value={money(quote.ad_fee_cents)}
             />
           ) : null}
@@ -182,8 +188,10 @@ function QuoteLines({
       </div>
 
       <p className="text-[11px] text-slate-400">
-        Uses the fee assumptions in Settings (final value fee, fixed fee, ad rate and each parcel
-        class&apos;s postage). Tune them there; nothing is sent to eBay.
+        Uses the fee assumptions in Settings (final value fee, fixed fee, account default ad rate
+        and each parcel class&apos;s postage); an item&apos;s own ad rate overrides the default.
+        Promoted Listings fees are charged on gross (item price + buyer postage). Nothing here
+        is sent to eBay.
       </p>
     </>
   );

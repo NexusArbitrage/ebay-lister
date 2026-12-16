@@ -33,19 +33,34 @@ EXPIRY_SAFETY_MARGIN_SECONDS = 60
 #: Fallback when eBay omits ``expires_in`` (its documented lifetime is 7200s).
 DEFAULT_TOKEN_LIFETIME_SECONDS = 7200
 
-#: Scopes sent with the refresh exchange (and requested by ``scripts/ebay_oauth_bootstrap.py``).
-#: The bare ``api_scope`` grants the Commerce APIs — without it the category tree and item-aspect
-#: lookups come back ``403 insufficient permissions``; the ``sell.*`` scopes cover the publisher.
-OAUTH_SCOPES = (
-    "https://api.ebay.com/oauth/api_scope",
+#: The bare scope that grants the Commerce APIs — without it the category tree and item-aspect
+#: lookups come back ``403 insufficient permissions``.
+COMMERCE_SCOPE = "https://api.ebay.com/oauth/api_scope"
+
+#: Promoted Listings (Sell Marketing API). A refresh token minted before P6 does not carry it
+#: (eBay never widens an existing grant), so the manager falls back to the narrower tiers below
+#: and publishing keeps working while ad management reports the re-auth it needs.
+MARKETING_SCOPE = "https://api.ebay.com/oauth/api_scope/sell.marketing"
+
+#: The publisher-only scopes (Inventory, Account, Fulfillment).
+SELL_SCOPES = (
     "https://api.ebay.com/oauth/api_scope/sell.inventory",
     "https://api.ebay.com/oauth/api_scope/sell.account",
     "https://api.ebay.com/oauth/api_scope/sell.fulfillment",
 )
 
-#: The publisher-only subset, used as a fallback for a refresh token that predates ``api_scope``
-#: (eBay never widens an existing grant, so the token has to be re-minted to include it).
-SELL_SCOPES = OAUTH_SCOPES[1:]
+#: Commerce + publisher scopes, the set every pre-P6 refresh token was minted with.
+CORE_SCOPES = (COMMERCE_SCOPE, *SELL_SCOPES)
+
+#: Scopes sent with the refresh exchange (and requested by ``scripts/ebay_oauth_bootstrap.py``).
+#: This is the widest tier: Commerce Taxonomy + publisher + Promoted Listings.
+OAUTH_SCOPES = (*CORE_SCOPES, MARKETING_SCOPE)
+
+#: Ordered fallback tiers for the refresh exchange. eBay only grants a subset of the scopes the
+#: refresh token was minted with, and a token minted before a scope was added cannot be
+#: "upgraded" in place — so the widest set is tried first, then the pre-P6 core set, then the
+#: publisher-only set (a token minted before Commerce Taxonomy existed).
+SCOPE_TIERS: tuple[tuple[str, ...], ...] = (OAUTH_SCOPES, CORE_SCOPES, SELL_SCOPES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +97,9 @@ class EbayAuthManager:
         self._owns_http = http_client is None
         self.tracker = tracker or CallTracker()
         self._token: AccessToken | None = None
+        #: The scope tier the last successful exchange used — tells the UI whether the refresh
+        #: token carries ``sell.marketing`` without spending a call (``None`` = not tried yet).
+        self._granted_scopes: tuple[str, ...] | None = None
         self._lock = threading.Lock()
 
     # -- state ----------------------------------------------------------- #
@@ -94,8 +112,27 @@ class EbayAuthManager:
         """The token currently held in memory, expired or not (for ``/auth/status``)."""
         return self._token
 
+    @property
+    def granted_scopes(self) -> tuple[str, ...] | None:
+        """The scope set the last exchange asked for successfully, or ``None`` before one."""
+        return self._granted_scopes
+
+    @property
+    def has_marketing_scope(self) -> bool | None:
+        """``True``/``False`` once a token exchange has run, ``None`` before the first one.
+
+        Reading this never triggers an exchange: ``/auth/status`` must stay a 0-call poll.
+        """
+        if self._granted_scopes is None:
+            return None
+        return MARKETING_SCOPE in self._granted_scopes
+
     def invalidate(self) -> None:
-        """Forget the token so the next call re-exchanges (used after a 401)."""
+        """Forget the token so the next call re-exchanges (used after a 401).
+
+        The granted scope set is kept: it is a property of the refresh token, not of the
+        access token that just expired.
+        """
         with self._lock:
             self._token = None
 
@@ -116,26 +153,33 @@ class EbayAuthManager:
     def _exchange(self) -> AccessToken:
         """POST the refresh token and cache the result.
 
-        The full scope list is requested first. When eBay answers ``invalid_scope`` the refresh
-        token predates the Commerce scope (eBay never widens an existing grant), so the narrower
-        ``sell.*`` set is requested once instead: publishing keeps working and the warning points
-        at the one manual step that unlocks the Taxonomy calls.
+        The widest scope tier is requested first. When eBay answers ``invalid_scope`` the refresh
+        token predates one of the scopes (eBay never widens an existing grant), so the narrower
+        tiers are tried in order: pre-P6 core scopes first, then the publisher-only set. The tier
+        that worked is remembered on :attr:`granted_scopes`, so the UI can say which feature
+        needs a re-minted token instead of leaving the owner with a bare ``403``.
         """
-        try:
-            return self._post_token_request(OAUTH_SCOPES)
-        except EbayAuthError as exc:
-            if not exc.details.get("invalid_scope"):
-                raise
-            logger.warning(
-                "The eBay refresh token has no Commerce scope (%s): falling back to %s. "
-                "Re-run scripts/ebay_oauth_bootstrap.py to enable category/aspect sync.",
-                OAUTH_SCOPES[0],
-                " ".join(SELL_SCOPES),
-            )
+        first_error: EbayAuthError | None = None
+        for index, scopes in enumerate(SCOPE_TIERS):
             try:
-                return self._post_token_request(SELL_SCOPES)
-            except EbayAuthError:
-                raise exc from None
+                token = self._post_token_request(scopes)
+            except EbayAuthError as exc:
+                if not exc.details.get("invalid_scope"):
+                    raise
+                if first_error is None:
+                    first_error = exc
+                if index == len(SCOPE_TIERS) - 1:
+                    raise first_error from None
+                logger.warning(
+                    "The eBay refresh token rejected the scope tier %s: falling back to the "
+                    "next narrower set (%s). Re-run scripts/ebay_oauth_bootstrap.py to widen it.",
+                    " ".join(scopes),
+                    " ".join(SCOPE_TIERS[index + 1]),
+                )
+                continue
+            self._granted_scopes = tuple(scopes)
+            return token
+        raise first_error or EbayAuthError("eBay rejected every OAuth scope tier.")
 
     def _post_token_request(self, scopes: Sequence[str]) -> AccessToken:
         """One refresh-token exchange for exactly ``scopes`` (1 metered auth call)."""
@@ -168,9 +212,9 @@ class EbayAuthManager:
             hint = ""
             if invalid_scope:
                 # eBay only grants a subset of the scopes the refresh token was minted with, so a
-                # token created before the Commerce scope was added cannot be "upgraded" in place.
+                # token created before a scope was added cannot be "upgraded" in place.
                 hint = (
-                    f" The refresh token was minted without {OAUTH_SCOPES[0]}, and eBay only "
+                    f" The refresh token was minted without {COMMERCE_SCOPE}, and eBay only "
                     "grants what the token was created with: re-run "
                     "scripts/ebay_oauth_bootstrap.py and replace EBAY_REFRESH_TOKEN."
                 )
@@ -215,9 +259,13 @@ class EbayAuthManager:
 
 
 __all__ = [
+    "COMMERCE_SCOPE",
+    "CORE_SCOPES",
     "DEFAULT_TOKEN_LIFETIME_SECONDS",
     "EXPIRY_SAFETY_MARGIN_SECONDS",
+    "MARKETING_SCOPE",
     "OAUTH_SCOPES",
+    "SCOPE_TIERS",
     "SELL_SCOPES",
     "AccessToken",
     "EbayAuthManager",

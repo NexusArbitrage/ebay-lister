@@ -44,6 +44,9 @@ class PublishEstimateResponse(BaseModel):
     inventory_calls: int
     offer_calls: int
     publish_calls: int
+    #: Promoted Listings ``bulk_create_ads_by_inventory_reference`` chunks: ``0`` unless a
+    #: campaign is linked, auto-advertise is on and at least one item resolves to a 2%+ rate.
+    ad_calls: int = 0
     total_ebay_calls: int
     chunk_size: int
     product_ids: list[int] = Field(default_factory=list)
@@ -52,7 +55,10 @@ class PublishEstimateResponse(BaseModel):
     @property
     def formula(self) -> str:
         """Human-readable form of the arithmetic, e.g. ``3 × ⌈30/25⌉ = 6``."""
-        return f"3 × ⌈{self.items}/{self.chunk_size}⌉ = {self.total_ebay_calls}"
+        base = f"3 × ⌈{self.items}/{self.chunk_size}⌉"
+        if self.ad_calls:
+            base = f"{base} + {self.ad_calls} ad"
+        return f"{base} = {self.total_ebay_calls}"
 
 
 class PublishRunRequest(PublishTargetRequest):
@@ -138,6 +144,8 @@ class PublishRunRead(BaseModel):
     started_at: UtcDatetime | None = None
     finished_at: UtcDatetime | None = None
     error_summary: str | None = None
+    #: Non-fatal Promoted Listings stage verdict: status, campaign id, promoted/failed counts.
+    ad_summary: dict[str, Any] | None = None
     created_at: UtcDatetime
     counts: PublishRunCounts = Field(default_factory=PublishRunCounts)
 

@@ -36,6 +36,9 @@ EDITABLE_SETTINGS = frozenset(
         # normalises what it saves; this entry keeps the raw JSON reachable from the same table
         # every other tunable lives in.
         "pricing.margin_defaults",
+        # Promoted Listings campaign link + auto-advertise switch (P6). The dedicated card can
+        # also verify/create the campaign; this entry keeps the raw document editable here.
+        "ebay.promoted_listings",
     }
 )
 

@@ -51,6 +51,22 @@ class EbayAuthError(EbayError):
     message = "eBay rejected the OAuth refresh token."
 
 
+class MarketingScopeMissingError(EbayError):
+    """The refresh token was minted without ``sell.marketing`` (Sell Marketing is refused).
+
+    A 409 rather than a 502: nothing is broken on eBay's side — the owner has to re-run
+    ``scripts/ebay_oauth_bootstrap.py`` and replace ``EBAY_REFRESH_TOKEN`` to widen the grant.
+    """
+
+    code = "MARKETING_SCOPE_MISSING"
+    status_code = 409
+    message = (
+        "The eBay refresh token has no sell.marketing scope. Re-run "
+        "scripts/ebay_oauth_bootstrap.py and replace EBAY_REFRESH_TOKEN to manage Promoted "
+        "Listings."
+    )
+
+
 class EbayApiError(EbayError):
     """A non-retryable (or retry-exhausted) eBay API response."""
 
@@ -87,4 +103,5 @@ __all__ = [
     "EbayAuthError",
     "EbayError",
     "EbayNotConfiguredError",
+    "MarketingScopeMissingError",
 ]

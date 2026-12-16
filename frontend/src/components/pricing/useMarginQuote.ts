@@ -25,11 +25,14 @@ export function useMarginQuote({
   costCents,
   postageCostCents,
   postagePreset,
+  adRatePct = null,
 }: {
   priceCents: number | null;
   costCents: number | null;
   postageCostCents: number | null;
   postagePreset: string;
+  /** The item's Promoted Listings override: `null` = account default, `0` = opt out. */
+  adRatePct?: number | null;
 }): MarginQuoteState {
   const [state, setState] = useState<MarginQuoteState>({
     quote: null,
@@ -51,6 +54,7 @@ export function useMarginQuote({
               cost_cents: costCents,
               postage_cost_cents: postageCostCents,
               postage_preset: postagePreset.trim() || null,
+              ad_rate_pct: adRatePct,
             },
             controller.signal,
           );
@@ -72,7 +76,7 @@ export function useMarginQuote({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [priceCents, costCents, postageCostCents, postagePreset]);
+  }, [priceCents, costCents, postageCostCents, postagePreset, adRatePct]);
 
   return state;
 }

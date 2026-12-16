@@ -15,6 +15,7 @@ from fastapi import APIRouter
 from sqlalchemy.orm import Session
 
 from app.api.deps import DbSession
+from app.core.exceptions import ValidationAppError
 from app.schemas.pricing import (
     MarginBreakdownRead,
     MarginDefaultsRead,
@@ -114,19 +115,30 @@ def update_margin_defaults(payload: MarginDefaultsUpdate, db: DbSession) -> Marg
     "/pricing/quote",
     response_model=MarginBreakdownRead,
     summary="Price one item from the stored assumptions (0 eBay calls)",
+    responses={422: {"description": "Negative money, or an ad rate outside the allowed shapes"}},
 )
 def quote(payload: MarginQuoteRequest, db: DbSession) -> MarginBreakdownRead:
     """The live preview beside the price field — nothing is stored and nothing is fetched.
 
     A blank ``postage_preset`` prices under the account default class, so an item that names no
-    parcel class still gets the postage its listing would inherit.
+    parcel class still gets the postage its listing would inherit. ``ad_rate_pct`` previews the
+    item's own Promoted Listings override (``None`` = account default, ``0`` = no ad fee).
     """
+    if payload.ad_rate_pct is not None:
+        error = pricing.ad_rate_pct_error(payload.ad_rate_pct)
+        if error is not None:
+            raise ValidationAppError(
+                "The Promoted Listings ad rate is out of range.",
+                code=pricing.AD_RATE_OUT_OF_RANGE_CODE,
+                details={"fields": {"ad_rate_pct": error}},
+            )
     _, default_preset = _labels(db)
     breakdown = pricing.compute_margin(
         payload.price_cents,
         cost_cents=payload.cost_cents,
         postage_cost_cents=payload.postage_cost_cents,
         postage_preset=payload.postage_preset or default_preset,
+        ad_rate_pct=pricing.normalise_ad_rate_pct(payload.ad_rate_pct),
         defaults=pricing.margin_defaults(db),
     )
     return MarginBreakdownRead.model_validate(breakdown)

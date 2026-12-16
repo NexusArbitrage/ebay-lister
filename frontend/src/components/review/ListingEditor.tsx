@@ -22,6 +22,7 @@ import { MoneyInput } from "./MoneyInput";
 import { CompsPanel } from "../pricing/CompsPanel";
 import { MarginPanel } from "../pricing/MarginPanel";
 import type { ListingForm } from "./listingForm";
+import { adRateFromInput } from "./listingForm";
 import {
   TITLE_MAX_CHARS,
   conditionOptionsWithSelection,
@@ -447,6 +448,31 @@ export function ListingEditor({
             <FieldError message={fieldErrors.postage_preset} />
           </div>
 
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Promoted Listings ad rate % <span className="font-normal text-slate-400">(optional)</span>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              step={0.1}
+              value={form.adRatePct}
+              disabled={busy}
+              placeholder="Account default"
+              onChange={(event) => onFormChange({ adRatePct: event.target.value })}
+              className={[
+                "rounded-lg border px-3 py-2 text-sm text-slate-900 outline-none focus:ring-2",
+                fieldErrors.ad_rate_pct
+                  ? "border-rose-300 focus:border-rose-400 focus:ring-rose-100"
+                  : "border-slate-300 focus:border-brand-500 focus:ring-brand-100",
+              ].join(" ")}
+            />
+            <span className="text-[11px] font-normal text-slate-400">
+              Blank uses the account default; 0 excludes this item; eBay&apos;s minimum is 2.0%.
+              Saved locally (0 eBay calls) — a live ad changes only via Apply on the inventory tab.
+            </span>
+            <FieldError message={fieldErrors.ad_rate_pct} />
+          </label>
+
           <CategoryPicker
             categoryId={form.categoryId}
             categoryName={form.categoryName}
@@ -553,6 +579,7 @@ export function ListingEditor({
             postageCostCents={form.postageCostCents}
             postagePreset={form.postagePreset}
             currency={product.currency}
+            adRatePct={adRateFromInput(form.adRatePct)}
           />
         </div>
       </section>

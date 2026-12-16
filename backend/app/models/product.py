@@ -72,6 +72,10 @@ class Product(Base):
     #: The owner's outbound postage *cost* estimate. ``NULL`` inherits the parcel class's
     #: ``cost_cents`` from ``app_settings['pricing.margin_defaults']``.
     postage_cost_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    #: Promoted Listings Standard ad rate override, as a percentage (e.g. ``5.0``).
+    #: ``NULL`` inherits the account default (``pricing.margin_defaults.ad_rate_percent``),
+    #: ``0`` is an explicit opt-out (no ad, no ad fee) and ``2.0..100.0`` promotes at that rate.
+    ad_rate_pct: Mapped[float | None] = mapped_column(sa.Float)
     currency: Mapped[str] = mapped_column(
         sa.String(3), nullable=False, default="GBP", server_default="GBP"
     )
@@ -152,6 +156,11 @@ class Product(Base):
         sa.CheckConstraint(
             "postage_cost_cents IS NULL OR postage_cost_cents >= 0",
             name="ck_products_postage_cost_cents_non_negative",
+        ),
+        #: An ad rate is a percentage of the sale: negative or above 100 would break every margin.
+        sa.CheckConstraint(
+            "ad_rate_pct IS NULL OR (ad_rate_pct >= 0 AND ad_rate_pct <= 100)",
+            name="ck_products_ad_rate_pct_range",
         ),
         #: Sold-out is a storable state (0), not an invalid one: eBay reports a depleted
         #: inventory item and the inventory tab must be able to record it. "Never publish a

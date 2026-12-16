@@ -3,7 +3,8 @@
 This is the module that makes PLAN.md's call-efficiency claim true and observable:
 
 * ``estimate`` is pure local arithmetic — ``3 × ⌈N / 25⌉`` eBay calls plus one R2 PUT per
-  photo that is not cached yet;
+  photo that is not cached yet (and ``⌈promoted / 25⌉`` ad calls only when a Promoted Listings
+  campaign is linked, auto-advertise is on and at least one item resolves to a 2%+ rate);
 * a **dry run** executes the whole pipeline in memory (validation, policy resolution, payload
   mapping, chunk simulation) and writes ``actual_ebay_calls = estimated_ebay_calls`` while
   making **zero** network calls;
@@ -34,6 +35,7 @@ from app.core.logging import get_logger
 from app.core.paths import DataPaths, get_data_paths
 from app.db.base import session_scope, utcnow
 from app.db.enums import (
+    AdStatus,
     OfferStatus,
     PhotoStatus,
     ProductStatus,
@@ -47,11 +49,11 @@ from app.models.ebay import ProductListing
 from app.models.photo import Photo
 from app.models.product import Product
 from app.models.publish import PublishItem, PublishRun
-from app.services import approval_service, image_service, listing_service
-from app.services.ebay import chunking, inventory, mapper, offers, taxonomy
+from app.services import approval_service, image_service, listing_service, pricing
+from app.services.ebay import chunking, inventory, mapper, marketing, offers, taxonomy
 from app.services.ebay.bulk import BulkItemResult
 from app.services.ebay.client import EbayClient
-from app.services.ebay.errors import EbayError
+from app.services.ebay.errors import EbayError, MarketingScopeMissingError
 from app.services.storage import ObjectStorage, build_key, get_object_storage, guess_content_type
 from app.services.storage.base import StorageError
 
@@ -108,6 +110,18 @@ class PublishEstimate:
     product_ids: list[int] = field(default_factory=list)
     #: Products that were named but will not be touched, with the reason.
     skipped: list[dict[str, Any]] = field(default_factory=list)
+    #: Promoted Listings ``bulk_create_ads_by_inventory_reference`` chunks. ``0`` unless a
+    #: campaign is linked, auto-advertise is on and at least one item resolves to a 2%+ rate.
+    ad_calls: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedItem:
+    """One product the publish stage actually got live, with the ids the ad stage needs."""
+
+    product: Product
+    offer_id: str
+    listing_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,14 +256,61 @@ def estimate_publish(
     product_ids: list[int] | None = None,
     all_approved: bool = False,
     settings: Settings | None = None,
+    client: EbayClient | None = None,
 ) -> PublishEstimate:
-    """The banner numbers: items, R2 uploads and **exactly** ``3 × ⌈N/25⌉`` eBay calls."""
+    """The banner numbers: items, R2 uploads and **exactly** ``3 × ⌈N/25⌉`` (+ ad) calls."""
     resolved = settings or get_settings()
     selection = select_products(db, product_ids=product_ids, all_approved=all_approved)
-    return _estimate_for(db, selection, resolved)
+    return _estimate_for(db, selection, resolved, client=client)
 
 
-def _estimate_for(db: Session, selection: PublishSelection, settings: Settings) -> PublishEstimate:
+def _ad_guardrail(
+    db: Session, settings: Settings, client: EbayClient | None = None
+) -> str | None:
+    """Why the post-publish ad stage would do nothing, or ``None`` when it would run.
+
+    Every reason here means **0 eBay calls**: auto-advertise is off, no campaign is linked for
+    the configured marketplace, or a token exchange already proved the refresh token lacks
+    ``sell.marketing``. The estimate and the live stage both read this one function, so they
+    can never disagree about whether ad calls will be spent.
+    """
+    if not marketing.auto_advertise_enabled(db):
+        return marketing.REASON_DISABLED
+    if not marketing.campaign_ready(db, settings.ebay_marketplace_id):
+        return marketing.REASON_NOT_LINKED
+    if client is not None and client.auth.has_marketing_scope is False:
+        return marketing.REASON_SCOPE_MISSING
+    return None
+
+
+def _planned_ad_calls(
+    db: Session,
+    products: Sequence[Product],
+    settings: Settings,
+    *,
+    chunk_size: int,
+    client: EbayClient | None = None,
+) -> int:
+    """How many ``bulk_create_ads_by_inventory_reference`` chunks a run would spend."""
+    if not products or _ad_guardrail(db, settings, client) is not None:
+        return 0
+    defaults = pricing.margin_defaults(db)
+    promotable = sum(
+        1
+        for product in products
+        if pricing.effective_ad_rate_pct(product.ad_rate_pct, defaults["ad_rate_percent"])
+        is not None
+    )
+    return chunking.chunk_count(promotable, chunk_size)
+
+
+def _estimate_for(
+    db: Session,
+    selection: PublishSelection,
+    settings: Settings,
+    *,
+    client: EbayClient | None = None,
+) -> PublishEstimate:
     """Shared by the estimate endpoint and :func:`plan_run` (one definition of the maths)."""
     chunk_size = chunking.resolve_chunk_size(settings)
     items = len(selection.products)
@@ -259,6 +320,9 @@ def _estimate_for(db: Session, selection: PublishSelection, settings: Settings) 
     inventory_calls = chunking.chunk_count(items, chunk_size)
     offer_calls = chunking.chunk_count(items, chunk_size)
     publish_calls = chunking.chunk_count(items, chunk_size)
+    ad_calls = _planned_ad_calls(
+        db, selection.products, settings, chunk_size=chunk_size, client=client
+    )
 
     return PublishEstimate(
         items=items,
@@ -266,13 +330,14 @@ def _estimate_for(db: Session, selection: PublishSelection, settings: Settings) 
         inventory_calls=inventory_calls,
         offer_calls=offer_calls,
         publish_calls=publish_calls,
-        total_ebay_calls=inventory_calls + offer_calls + publish_calls,
+        total_ebay_calls=inventory_calls + offer_calls + publish_calls + ad_calls,
         chunk_size=chunk_size,
         product_ids=[product.id for product in selection.products],
         skipped=[
             {"product_id": product.id, "sku_code": product.sku_code, "reason": reason}
             for product, reason in selection.skipped
         ],
+        ad_calls=ad_calls,
     )
 
 
@@ -287,6 +352,7 @@ def plan_run(
     dry_run: bool = False,
     trigger: str = "UI",
     settings: Settings | None = None,
+    client: EbayClient | None = None,
 ) -> PublishRun:
     """Persist the ledger row and its items, without touching R2 or eBay.
 
@@ -303,7 +369,7 @@ def plan_run(
             code="NO_APPROVED_PRODUCTS",
         )
 
-    estimate = _estimate_for(db, selection, resolved)
+    estimate = _estimate_for(db, selection, resolved, client=client)
     run = PublishRun(
         mode=PublishRunMode.DRY_RUN if dry_run else PublishRunMode.LIVE,
         status=PublishRunStatus.PENDING,
@@ -369,6 +435,7 @@ def run_publish(
         dry_run=dry_run,
         trigger=trigger,
         settings=settings,
+        client=client,
     )
     return execute_run_in_session(db, run, settings=settings, storage=storage, client=client)
 
@@ -431,6 +498,7 @@ def execute_run_in_session(
             settings=resolved,
             storage=storage or get_object_storage(resolved),
         )
+        run.ad_summary = _dry_run_ad_summary(db, pending, resolved, client=client)
         run.actual_ebay_calls = run.estimated_ebay_calls
         return _finish_run(db, run)
 
@@ -633,7 +701,9 @@ def _execute_live(
     )
     if not offered:
         return
-    _stage_publish(db, run, items, offered, settings=settings, client=client)
+    published = _stage_publish(db, run, items, offered, settings=settings, client=client)
+    if published:
+        _stage_adverts(db, run, published, settings=settings, client=client)
 
 
 def _upload_images(
@@ -1038,11 +1108,16 @@ def _stage_publish(
     *,
     settings: Settings,
     client: EbayClient,
-) -> None:
-    """Stage ``PUBLISH``: publish the offers and flip the products to ``PUBLISHED``."""
+) -> list[PublishedItem]:
+    """Stage ``PUBLISH``: publish the offers, flip the products, return what went live.
+
+    The returned :class:`PublishedItem` list is the input to the non-fatal Promoted Listings
+    stage: only listings that got a ``listingId`` can be advertised.
+    """
     offer_ids = [offer_id for _product, offer_id in offered]
     responses = offers.bulk_publish_offer(client, offer_ids, chunk_size=run.chunk_size)
     results = index_results(responses)
+    published: list[PublishedItem] = []
 
     for product, offer_id in offered:
         item = items[product.id]
@@ -1087,6 +1162,146 @@ def _stage_publish(
             reason=f"Published to eBay as listing {listing_id}",
             actor=StatusActor.SYSTEM,
         )
+        published.append(PublishedItem(product=product, offer_id=offer_id, listing_id=listing_id))
+    return published
+
+
+def _dry_run_ad_summary(
+    db: Session,
+    products: Sequence[Product],
+    settings: Settings,
+    *,
+    client: EbayClient | None = None,
+) -> dict[str, Any] | None:
+    """What the ad stage *would* do, recorded on a dry run without spending a call.
+
+    A dry run never publishes, so the products have no ``ebay_listing_id`` yet: the count is
+    taken from the resolved rates (the same rule :func:`_planned_ad_calls` uses), not from a
+    live listing.
+    """
+    defaults = pricing.margin_defaults(db)
+    promotable = sum(
+        1
+        for product in products
+        if pricing.effective_ad_rate_pct(product.ad_rate_pct, defaults["ad_rate_percent"])
+        is not None
+    )
+    if not promotable:
+        return None
+    reason = _ad_guardrail(db, settings, client)
+    if reason is not None:
+        return {"status": "SKIPPED", "reason": reason, "planned": promotable, "promoted": 0}
+    return {"status": "DRY_RUN", "planned": promotable, "promoted": 0}
+
+
+def _stage_adverts(
+    db: Session,
+    run: PublishRun,
+    published: list[PublishedItem],
+    *,
+    settings: Settings,
+    client: EbayClient,
+) -> None:
+    """Post-publish Promoted Listings stage — **never fatal to the run**.
+
+    The listings are already live at this point, so no failure here may fail the run or any
+    item: every outcome — a guardrail skip, a per-SKU rejection, an unexpected error — is
+    written to ``publish_runs.ad_summary`` and the run finishes as though publishing succeeded.
+    Only listings with a resolved 2%+ rate are sent; each chunk is one metered
+    ``bulk_create_ads_by_inventory_reference`` call, which is exactly what the estimate counted.
+    """
+    try:
+        products = [item.product for item in published]
+        plan = marketing.plan_ads(products, defaults=pricing.margin_defaults(db))
+        if not plan.ads:
+            return
+        reason = _ad_guardrail(db, settings, client)
+        if reason is not None:
+            run.ad_summary = {
+                "status": "SKIPPED",
+                "reason": reason,
+                "planned": len(plan.ads),
+                "promoted": 0,
+            }
+            return
+        document = marketing.promoted_listings(db)
+        campaign_id = marketing.campaign_id_for(document, settings.ebay_marketplace_id)
+        by_product = {item.product.id: item for item in published}
+        responses = marketing.create_ads(
+            client, campaign_id, plan.ads, chunk_size=run.chunk_size
+        )
+        results = index_results(responses)
+        promoted: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        for target in plan.ads:
+            result = results.get(target.sku_code)
+            if result is not None and result.ok:
+                ad_id = (result.ad_id or "").strip() or None
+                listed = by_product.get(target.product_id)
+                listing = (
+                    db.scalar(
+                        select(ProductListing).where(
+                            ProductListing.marketplace_id == settings.ebay_marketplace_id,
+                            ProductListing.ebay_offer_id == listed.offer_id,
+                        )
+                    )
+                    if listed is not None
+                    else None
+                )
+                if listing is not None:
+                    listing.ad_id = ad_id or listing.ad_id
+                    listing.ad_rate_pct = target.rate_pct
+                    listing.ad_status = AdStatus.ACTIVE
+                    listing.updated_at = utcnow()
+                promoted.append(
+                    {
+                        "product_id": target.product_id,
+                        "sku_code": target.sku_code,
+                        "ad_id": ad_id,
+                        "ad_rate_pct": target.rate_pct,
+                    }
+                )
+            else:
+                errors = [dict(error) for error in (result.errors if result else ())]
+                failed.append(
+                    {
+                        "product_id": target.product_id,
+                        "sku_code": target.sku_code,
+                        "errors": errors,
+                    }
+                )
+        if not promoted and failed:
+            status = "FAILED"
+        elif failed:
+            status = "PARTIAL"
+        else:
+            status = "COMPLETED"
+        run.ad_summary = {
+            "status": status,
+            "campaign_id": campaign_id,
+            "planned": len(plan.ads),
+            "promoted": len(promoted),
+            "failed": len(failed),
+            "results": promoted + failed,
+            "skipped": [
+                {"product_id": skip.product_id, "sku_code": skip.sku_code, "code": skip.code}
+                for skip in plan.skipped
+                if skip.code != marketing.CODE_NO_RATE
+            ],
+        }
+        logger.info(
+            "Publish run %s Promoted Listings stage: %s (%s promoted, %s failed)",
+            run.id,
+            status,
+            len(promoted),
+            len(failed),
+        )
+    except MarketingScopeMissingError as exc:
+        logger.warning("Publish run %s: Promoted Listings skipped — %s", run.id, exc.message)
+        run.ad_summary = {"status": "SKIPPED", "reason": marketing.REASON_SCOPE_MISSING}
+    except Exception as exc:  # noqa: BLE001 - ads are never allowed to fail a publish run
+        logger.warning("Publish run %s: Promoted Listings stage failed: %s", run.id, exc)
+        run.ad_summary = {"status": "ERROR", "message": str(exc)[:300]}
 
 
 # --------------------------------------------------------------------------- #
@@ -1283,6 +1498,7 @@ def plan_retry_run(
     *,
     dry_run: bool = False,
     settings: Settings | None = None,
+    client: EbayClient | None = None,
 ) -> PublishRun:
     """Plan a new run covering only the products that failed in ``run_id`` (no eBay calls).
 
@@ -1310,6 +1526,7 @@ def plan_retry_run(
         dry_run=dry_run,
         trigger="RETRY",
         settings=settings,
+        client=client,
     )
 
 
@@ -1323,7 +1540,7 @@ def retry_failed_run(
     client: EbayClient | None = None,
 ) -> PublishRun:
     """Plan **and** execute a retry run in the caller's session (tests, scripts)."""
-    run = plan_retry_run(db, run_id, dry_run=dry_run, settings=settings)
+    run = plan_retry_run(db, run_id, dry_run=dry_run, settings=settings, client=client)
     return execute_run_in_session(db, run, settings=settings, storage=storage, client=client)
 
 
@@ -1337,7 +1554,7 @@ def publish_product(
     client: EbayClient | None = None,
 ) -> PublishRun:
     """Plan **and** execute one product immediately (synchronous, for scripts/tests)."""
-    run = plan_product_run(db, product_id, dry_run=dry_run, settings=settings)
+    run = plan_product_run(db, product_id, dry_run=dry_run, settings=settings, client=client)
     return execute_run_in_session(db, run, settings=settings, storage=storage, client=client)
 
 
@@ -1347,6 +1564,7 @@ def plan_product_run(
     *,
     dry_run: bool = False,
     settings: Settings | None = None,
+    client: EbayClient | None = None,
 ) -> PublishRun:
     """Plan a single-product run; still batched internally, so the ledger is identical."""
     product = listing_service.get_product(db, product_id)
@@ -1360,7 +1578,9 @@ def plan_product_run(
                 "expected": "APPROVED",
             },
         )
-    return plan_run(db, product_ids=[product.id], dry_run=dry_run, settings=settings)
+    return plan_run(
+        db, product_ids=[product.id], dry_run=dry_run, settings=settings, client=client
+    )
 
 
 __all__ = [
@@ -1376,6 +1596,7 @@ __all__ = [
     "TERMINAL_RUN_STATUSES",
     "PublishEstimate",
     "PublishSelection",
+    "PublishedItem",
     "estimate_publish",
     "execute_run",
     "execute_run_in_session",

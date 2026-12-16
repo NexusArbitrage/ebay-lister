@@ -168,12 +168,13 @@ data/
 |---|---|---|
 | GET | `/api/v1/products` | filter `status`, `q`, `storage_bin` (exact, trimmed/upper-cased), `has_bin` (`false` = unassigned), `has_ai`, `sort`, paginate (archived hidden unless asked for) |
 | GET | `/api/v1/products/{product_id}` | full draft: every column + ordered photos + excluded photos + latest AI attempt |
-| PATCH | `/api/v1/products/{product_id}` | partial edit (`title`, `description`, `brand`, `product_code`, taxonomy, `item_specifics`, price, condition, `storage_bin`, `notes`); `notes` (Notes for AI) is editable on DRAFT/APPROVED/PUBLISH_FAILED only, a real change after that is `409 PRODUCT_NOTES_LOCKED`; sending `category_id` marks `category_source="manual"` |
+| PATCH | `/api/v1/products/{product_id}` | partial edit (`title`, `description`, `brand`, `product_code`, taxonomy, `item_specifics`, price, condition, `storage_bin`, `ad_rate_pct`, `notes`); `notes` (Notes for AI) is editable on DRAFT/APPROVED/PUBLISH_FAILED only, a real change after that is `409 PRODUCT_NOTES_LOCKED`; sending `category_id` marks `category_source="manual"`; `ad_rate_pct` is validated locally (blank / `0` / `2.0–100.0`, one decimal) → `422 AD_RATE_OUT_OF_RANGE` with `details.fields` |
 | POST | `/api/v1/products/{product_id}/category` | chip swap / manual leaf set: `{category_id, category_name?, category_path?}` → marks the category `manual`, filters specifics to the new leaf + Brand/MPN, warms aspects/conditions (≤ 1 call each, non-fatal `warnings`), maps the condition; `409 PRODUCT_CATEGORY_LOCKED` (publishing/published/sold/ended/archived), `422 CATEGORY_NOT_LEAF` |
 | GET | `/api/v1/products/missing-ai/ids` | every DRAFT product with no AI copy, across all pages and ignoring search/bin filters → `{product_ids, total, sku_by_id}` (the backlog button's selection) |
 | GET | `/api/v1/products/bins` | distinct storage bins, canonicalised (`UPPER(TRIM(storage_bin))`) and in natural shelf order (`A-2` before `A-10`) |
 | POST | `/api/v1/products/bins/assign` | `{product_ids (1–500), storage_bin}` (`null` clears) → bulk put-away/relocation; all-or-nothing (`404` with `details.missing_ids`), 0 eBay calls, any status |
 | POST | `/api/v1/products/postage-preset/assign` | `{product_ids (1–500), postage_preset}` (`null` clears) → batch parcel class; returns a per-SKU ledger (`SUCCEEDED`/`SKIPPED`/`FAILED` + code/message); skips locked statuses and pinned `fulfillment_policy_id` (`POLICY_PINNED`), 0 eBay calls |
+| POST | `/api/v1/products/ad-rate/assign` | `{product_ids (1–500), ad_rate_pct}` (`null` clears to the account default, `0` opts out, `2.0–100.0`) → per-SKU ledger; invalid rate is `422 AD_RATE_OUT_OF_RANGE`, locked statuses are `SKIPPED`, 0 eBay calls (a live ad changes only via Apply/Remove) |
 | POST | `/api/v1/products/approve-batch` | `{product_ids (1–500)}` → validates and approves every DRAFT item; per-SKU ledger, approval failures carry their field map, non-drafts are `SKIPPED` (`NOT_DRAFT`) |
 | PUT | `/api/v1/products/{product_id}/photos/order` | `{photo_ids}` → new `sort_index`; index 0 becomes primary |
 | POST | `/api/v1/products/{product_id}/photos/{photo_id}/exclude` | drop a photo, promoting the next one when the primary goes |
@@ -188,8 +189,8 @@ data/
 
 | Method | Path | Purpose | eBay calls |
 |---|---|---|---|
-| POST | `/api/v1/publish/estimate` | `{product_ids?, all_approved?}` → `{items, image_uploads, inventory_calls, offer_calls, publish_calls, total_ebay_calls, chunk_size, skipped}` | 0 |
-| POST | `/api/v1/publish/run` | `{product_ids?, all_approved?, dry_run?, wait?, trigger?}` (`trigger` = `UI` or `REVIEW_BATCH`, stored in `request_filter`) → `202` + run; `wait=true` blocks until finished; items already queued in an active run are skipped and `409 PUBLISH_RUN_IN_PROGRESS` is returned only when nothing eligible remains | `3·⌈N/25⌉` (0 when `dry_run`) |
+| POST | `/api/v1/publish/estimate` | `{product_ids?, all_approved?}` → `{items, image_uploads, inventory_calls, offer_calls, publish_calls, ad_calls, total_ebay_calls, chunk_size, skipped}`; `ad_calls` is `0` unless a campaign is linked, auto-advertise is on and at least one item resolves to a 2%+ rate | 0 |
+| POST | `/api/v1/publish/run` | `{product_ids?, all_approved?, dry_run?, wait?, trigger?}` (`trigger` = `UI` or `REVIEW_BATCH`, stored in `request_filter`) → `202` + run; `wait=true` blocks until finished; items already queued in an active run are skipped and `409 PUBLISH_RUN_IN_PROGRESS` is returned only when nothing eligible remains; after a live publish the non-fatal Promoted Listings stage records its verdict on `ad_summary` and never fails the run | `3·⌈N/25⌉` (+ `⌈promoted/25⌉` ad calls when configured; 0 when `dry_run`) |
 | GET | `/api/v1/publish/runs` \| `/runs/{run_id}` | run history / one run with per-item ledger | 0 |
 | GET | `/api/v1/publish/runs/{run_id}/items` | per-product stage results + eBay `errors[]` | 0 |
 | POST | `/api/v1/publish/runs/{run_id}/retry-failed` | new run covering only the failed items (`409` when there are none) | varies |
@@ -199,8 +200,8 @@ data/
 
 | Method | Path | Purpose | eBay calls |
 |---|---|---|---|
-| GET | `/api/v1/ebay/auth/status` | environment, marketplace, token lifetime, cache freshness (**never** refreshes) | 0 |
-| POST | `/api/v1/ebay/auth/refresh` | force a new access token (the token itself is never returned) | 1 |
+| GET | `/api/v1/ebay/auth/status` | environment, marketplace, token lifetime, cache freshness, `marketing_scope` (`true`/`false`/`null` until a token exchange ran) and `marketing_reauth_required` (**never** refreshes) | 0 |
+| POST | `/api/v1/ebay/auth/refresh` | force a new access token (the token itself is never returned); reports the granted `marketing_scope` | 1 |
 | POST | `/api/v1/ebay/sync/policies` | fulfillment/payment/return policies → `ebay_policies` | 3 |
 | POST | `/api/v1/ebay/sync/location` | find/create the inventory location an offer points at (`merchantLocationKey`) and store its key | 1–2 |
 | POST | `/api/v1/ebay/sync/categories` | full category tree → `ebay_categories` (`{tree_id?}`) | 1–2 |
@@ -217,9 +218,20 @@ data/
 
 | Method | Path | Purpose | eBay calls |
 |---|---|---|---|
-| GET | `/api/v1/pricing/defaults` | the normalised UK assumptions: final value fee %, fixed fee, ad rate, and each parcel class's cost/buyer-paid postage | 0 |
+| GET | `/api/v1/pricing/defaults` | the normalised UK assumptions: final value fee %, fixed fee, account default ad rate, and each parcel class's cost/buyer-paid postage | 0 |
 | PUT | `/api/v1/pricing/defaults` | save those assumptions (percentages clamped 0–100, pence non-negative); returns the normalised document | 0 |
-| POST | `/api/v1/pricing/quote` | `{price_cents?, cost_cents?, postage_cost_cents?, postage_preset?}` → the full fee/profit breakdown, or `null` profit when the COGS is unknown | 0 |
+| POST | `/api/v1/pricing/quote` | `{price_cents?, cost_cents?, postage_cost_cents?, postage_preset?, ad_rate_pct?}` → the full fee/profit breakdown (`ad_rate_source` = `product` or `default`), or `null` profit when the COGS is unknown; `ad_rate_pct` is validated (`422 AD_RATE_OUT_OF_RANGE`) | 0 |
+
+**Promoted Listings Standard (ROADMAP P6)** — the campaign link is local; only verify/ensure and the ad actions spend calls.
+
+| Method | Path | Purpose | eBay calls |
+|---|---|---|---|
+| GET | `/api/v1/marketing/campaign` | the stored campaign link and `auto_advertise` switch (`ebay.promoted_listings`, normalised) | 0 |
+| PUT | `/api/v1/marketing/campaign` | save `campaign_id`, `campaign_name` and/or `auto_advertise` locally; changing the id clears its verification stamp; malformed id → `422 INVALID_CAMPAIGN_ID` | 0 |
+| POST | `/api/v1/marketing/campaign/ensure` | `{create?, campaign_name?}` → verify stored id → find by name → create a manual CPS campaign (no `campaignCriterion`); `create: false` never creates (`409 AD_CAMPAIGN_NOT_CONFIGURED`) | 1–3 |
+| POST | `/api/v1/marketing/campaign/verify` | `{campaign_id?}` → confirm the campaign exists at eBay and store its status (`409 AD_CAMPAIGN_NOT_FOUND`) | 1 |
+| POST | `/api/v1/marketing/ads/sync` | `{product_ids}` → read ads back (`GET …/ad?listing_ids=…`) and mirror `ad_id` / `ad_rate_pct` / `ad_status`; listings with no ad are cleared | ⌈N/25⌉ |
+| POST | `/api/v1/marketing/ads` | `{product_ids, action}` with `action` = `APPLY` (create/re-rate by inventory reference) or `REMOVE` (`bulk_delete_ads_by_inventory_reference`); per-SKU ledger like the batch routes; `409 AD_CAMPAIGN_NOT_CONFIGURED` / `MARKETING_SCOPE_MISSING` before any call | ⌈N/25⌉ |
 
 **Inventory management (Step 7)**
 
@@ -227,8 +239,11 @@ data/
 |---|---|---|---|
 | GET | `/api/v1/inventory` | `?q=&state=&storage_bin=&has_bin=&sort=&page=&page_size=` → rows + KPI counts for every derived state (`sort=bin` = natural shelf order, unassigned last) | 0 |
 | GET | `/api/v1/inventory/{product_id}` | one row plus its listing photos (the drawer) | 0 |
-| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → inventory item + offer; `storage_bin`/`cost_cents`/`postage_cost_cents` are local data → nothing sent | 1, 2 or 0 |
+| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → inventory item + offer; `storage_bin`/`cost_cents`/`postage_cost_cents`/`ad_rate_pct` are local data → nothing sent | 1, 2 or 0 |
 | POST | `/api/v1/inventory/{product_id}/end` | withdraw the offer; product → `ENDED` with an audit row (`409` when already ended/sold) | 1 |
+| POST | `/api/v1/inventory/{product_id}/ad` | apply the resolved Promoted Listings rate to a live listing → `{item, ad, outcome, code, message, ebay_calls}`; skips/refusals are typed `409` (`NO_RATE`, `RATE_ZERO`, `NO_LISTING_ID`, `STATUS_LOCKED`, `AD_CAMPAIGN_NOT_CONFIGURED`, `MARKETING_SCOPE_MISSING`) | 1 (0 on a skip) |
+| DELETE | `/api/v1/inventory/{product_id}/ad` | remove the listing's ad by inventory reference (`product_listings.ad_status` → `REMOVED`); `409 NO_AD` when nothing is on record | 1 (0 on a skip) |
+| POST | `/api/v1/inventory/{product_id}/ads/sync` | read `adId` / bid % / status back from eBay and mirror them locally | 1 |
 | POST | `/api/v1/inventory/sync` | reconcile every listing: item pages, one offer lookup per SKU, order pages | `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` |
 | POST | `/api/v1/inventory/{product_id}/sync` | reconcile one listing | 3 |
 | GET | `/api/v1/inventory/dispatch` | the open picks (one row per order and SKU, shelf-walk order: natural bin order, unassigned last, oldest parcel first inside a bin) + `total`/`units`/`orders`/`short` | 0 |
@@ -239,7 +254,7 @@ data/
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/v1/settings` | every `app_settings` row, ordered by key |
-| PUT | `/api/v1/settings/{key}` | edit a whitelisted key (`listing.defaults`, `listing.seo_rules`, `ebay.default_policies`, `ebay.marketplace`, `ebay.postage_presets`, `pricing.margin_defaults`); anything else is `422 SETTING_NOT_EDITABLE` |
+| PUT | `/api/v1/settings/{key}` | edit a whitelisted key (`listing.defaults`, `listing.seo_rules`, `ebay.default_policies`, `ebay.marketplace`, `ebay.postage_presets`, `pricing.margin_defaults`, `ebay.promoted_listings`); anything else is `422 SETTING_NOT_EDITABLE` |
 | POST | `/api/v1/settings/storage/test` | `put` → `head` → `delete` on `_healthcheck/ping.txt`; reports `{ok, backend, url, error, latency_ms}` |
 
 All errors share one envelope:
@@ -724,7 +739,7 @@ using `Decimal` with `ROUND_HALF_UP` — never a float, so a margin cannot drift
 | Gross | `price_cents` + the parcel class's `charged_cents` (buyer-paid postage) |
 | Final value fee | gross × `final_value_fee_percent` |
 | Fixed fee | `fixed_fee_cents`, once per sale |
-| Ad fee | `price_cents` × `ad_rate_percent` (item price only, so postage is not taxed) |
+| Ad fee | gross × the resolved Promoted Listings rate (`product.ad_rate_pct` when set, else the account default `ad_rate_percent`) — eBay UK charges ad fees on the total sale amount, item price + buyer postage |
 | Postage cost | `postage_cost_cents` when typed, else the parcel class's `cost_cents` |
 | COGS | `cost_cents` |
 | Net profit | gross − fees − postage cost − COGS |
@@ -767,6 +782,13 @@ key cannot read. So:
   appears. Without Browse approval it returns `available: false` with eBay's reason instead of an
   error, because the sold link still answers the question.
 
+**Ad-rate override semantics (P6).** `products.ad_rate_pct` is nullable on purpose: `NULL`
+inherits the account default (`pricing.margin_defaults.ad_rate_percent`, seeded `0.0` = no ads, so
+the worked example above is unchanged), `0` is an explicit opt-out (no ad and no ad fee) and
+`2.0–100.0` (one decimal) promotes at that rate. The breakdown reports `ad_rate_source` =
+`product` or `default`; `POST /pricing/quote` accepts `ad_rate_pct` so the panel previews an
+override before it is saved.
+
 Where it shows up: the review page and the inventory drawer edit the two cost fields and show the
 live **Margin estimate** (a debounced `POST /pricing/quote`, so typing never spams) plus the
 **Comps** panel; the inventory table gains a **Margin** column (an em dash while the cost is
@@ -789,14 +811,92 @@ unknown) and the KPI bar a **Net profit** line; `/settings` edits the assumption
 
 
 
+## Promoted Listings Standard (ROADMAP P6)
+
+Promoted Listings Standard is eBay's cost-per-sale ad programme: the seller sets a bid percentage
+per listing and pays it on the sale amount (item price + buyer postage) only when the item sells
+through the ad. The integration is deliberately **opt-in by data**: the seeded account default ad
+rate is `0.0` and no campaign is linked, so an upgraded install spends **0 extra calls** and
+publishes byte-identically to before until the owner turns it on.
+
+**Campaign lifecycle.** `app_settings['ebay.promoted_listings']` (seeded by migration `0011`)
+holds `marketplace_id`, `campaign_id`, `campaign_name`, `auto_advertise`, `verified_at` and
+`campaign_status`. On `/settings` → *Promoted Listings* the owner can paste a campaign id, press
+**Verify** (1 call) or **Find or create** (1–3 calls: verify stored → find by name → create a
+manual `COST_PER_SALE` campaign with `fundingStrategy.fundingModel = COST_PER_SALE` and **no**
+`campaignCriterion`, because a criterion makes the campaign rule-based and refuses manual ad
+calls). A stored id is only usable on the marketplace it was verified on.
+
+**Rates.** `NULL` = account default; `0` = opt out; `2.0–100.0` (one decimal) = promote at that
+rate. Validation is local and field-mapped: every entry point (draft edit, inventory drawer,
+batch assign, margin quote) returns `422 AD_RATE_OUT_OF_RANGE` with `details.fields.ad_rate_pct`
+for anything else — before a call can be spent on eBay refusing a `bidPercentage`. Saving the
+rate is local (0 calls); a live ad changes only through the counted **Apply ad** / **Remove ad** /
+**Refresh ads** actions, and `PUBLISHING` / `SOLD` / `ENDED` / `ARCHIVED` listings are refused.
+
+**Sell Marketing API v1 endpoints used** (`app/services/ebay/marketing.py`):
+
+| Call | Endpoint | Notes |
+|---|---|---|
+| list / create campaign | `GET`/`POST /sell/marketing/v1/ad_campaign` | `campaign_name` filter only; manual CPS body |
+| verify campaign | `GET /sell/marketing/v1/ad_campaign/{campaign_id}` | 404 → `409 AD_CAMPAIGN_NOT_FOUND` |
+| create ads | `POST .../ad_campaign/{campaign_id}/bulk_create_ads_by_inventory_reference` | `inventoryReferenceId` (SKU) + `INVENTORY_ITEM` + 1-decimal `bidPercentage` string (`"5.0"`) |
+| remove ads | `POST .../ad_campaign/{campaign_id}/bulk_delete_ads_by_inventory_reference` | same inventory reference |
+| read ads | `GET .../ad_campaign/{campaign_id}/ad?listing_ids=<csv>` | the plural filter is the batch read |
+| change one bid | `POST .../ad_campaign/{campaign_id}/ad/{ad_id}/update_bid` | `{"bidPercentage": "7.5"}` |
+
+**Publish hook — never fatal.** After `_stage_publish` returns the listings that went live, a
+post-publish ad stage creates ads for those whose resolved rate is ≥ 2% when `auto_advertise` is
+on, a campaign is linked for the marketplace and the token grants `sell.marketing`. The stage is
+wrapped so **no ad failure can fail the run or any item**: its verdict lives in
+`publish_runs.ad_summary` (`status` = `COMPLETED`/`PARTIAL`/`FAILED`/`SKIPPED`/`DRY_RUN`/`ERROR`,
+`reason` = `DISABLED`/`NOT_LINKED`/`SCOPE_MISSING`, `campaign_id`, `promoted`/`failed`, each SKU's
+`adId` or `errors[]`). `POST /publish/estimate` counts the ad chunks in `ad_calls` and
+`total_ebay_calls`; a dry run simulates them and touches nothing.
+
+**OAuth: three scope tiers.** `OAUTH_SCOPES` now carries `sell.marketing` as well. The refresh
+exchange tries the widest set first, then the pre-P6 core set (Commerce + Inventory + Account +
+Fulfillment), then the publisher-only set — eBay never widens an existing grant. The tier that
+worked is remembered on the auth manager; `GET /ebay/auth/status` reports `marketing_scope`
+(`null` until an exchange has run) and `marketing_reauth_required`, and any Marketing route that
+hits a missing scope raises a typed `409 MARKETING_SCOPE_MISSING` (never a bare 502) telling the
+owner to re-run `scripts/ebay_oauth_bootstrap.py` and replace `EBAY_REFRESH_TOKEN`.
+
+**Where it shows up.** The Settings page has a Promoted Listings card (campaign id/name,
+auto-advertise switch, Verify / Find or create, scope warning) and relabels the margin card's
+field to *Account default ad rate %*. The review editor and the inventory drawer each have a
+per-item *Promoted Listings ad rate %* field (saved locally) feeding the margin panel; the review
+batch bar has *Apply ad rate*; the inventory drawer has a *Promoted Listing* block (status,
+effective/live rate, ad id) with counted **Apply ad / Remove ad / Refresh ads** buttons; the
+Publish page shows `ad_calls` in the estimate and the `ad_summary` line on each run.
+
+### Smoke checklist
+
+| Check | Expected |
+|---|---|
+| `GET /marketing/campaign` on a fresh install | seeded document, `campaign_id=""`, `auto_advertise=true`, 0 eBay requests |
+| `PUT /marketing/campaign` with `{"campaign_id": "CAMPAIGN-1"}` | `200`, stored locally, 0 eBay requests |
+| `POST /marketing/campaign/verify` with no campaign at eBay | `409 AD_CAMPAIGN_NOT_FOUND`, `ebay_calls=1` |
+| `POST /marketing/campaign/ensure` on an empty account | `created=true`, `ebay_calls=2`, campaign card shows `RUNNING` |
+| `PATCH /products/{id}` `{"ad_rate_pct": 1.5}` | `422 AD_RATE_OUT_OF_RANGE`, `details.fields.ad_rate_pct` names the 2% floor |
+| `PATCH /inventory/{id}` `{"ad_rate_pct": 6.5}` | `200`, `ebay_calls=0`, inventory `ad.ad_rate_pct=6.5`, `effective_ad_rate_pct=6.5` |
+| `POST /inventory/{id}/ad` on a live listing with a linked campaign | `200`, `ebay_calls=1`, `ad.ad_id="AD-…"`, `ad.ad_status="ACTIVE"`, `live_ad_rate_pct` set |
+| `DELETE /inventory/{id}/ad` twice | first `200` (`REMOVED`, 1 call), second `409 NO_AD` (0 calls) |
+| `POST /publish/estimate` with seeded settings | `ad_calls=0`, `total_ebay_calls = 3 × ⌈N/25⌉` |
+| `POST /publish/estimate` with a 5% default + linked campaign | `ad_calls = ⌈N/25⌉`, `total_ebay_calls` includes it; the live run's `actual == estimated` |
+| A publish run whose ad call is rejected (`35002`) | run `COMPLETED`, every item `SUCCESS`, `ad_summary.status="PARTIAL"` |
+| `/ebay/auth/status` after a token without `sell.marketing` | `marketing_scope=false`, `marketing_reauth_required=true`; Marketing routes `409 MARKETING_SCOPE_MISSING` |
+
 The migrations create all 19 tables — including the Phase 2 ones (`product_listings`,
 `ebay_notifications`, `product_status_history`), the warehouse pick list (`dispatch_units`,
 revision `0006`) and the P5 cost columns (`products.cost_cents`,
 `products.postage_cost_cents`, revision `0008`) — and seed the locked defaults into
 `app_settings` plus the `SKU` counter row (`prefix='SKU'`, `next_number=1`). Seeding uses
-`INSERT OR IGNORE`, so re-running is safe; the two documents added by revisions `0007` and `0008`
-(`ebay.postage_presets`, `pricing.margin_defaults`) instead insert only when the row is missing,
-so a deploy never wipes ids or rates the owner has already filled in.
+`INSERT OR IGNORE`, so re-running is safe; the documents added by revisions `0007`, `0008` and
+`0011` (`ebay.postage_presets`, `pricing.margin_defaults`, `ebay.promoted_listings`) instead
+insert only when the row is missing, so a deploy never wipes ids or rates the owner has already
+filled in. Revision `0011` also adds `products.ad_rate_pct`, the ad columns on `product_listings`
+(`ad_id`, `ad_rate_pct`, `ad_status`) and `publish_runs.ad_summary`.
 
 ```bash
 make migrate                                  # apply migrations

@@ -165,6 +165,21 @@ class OfferStatus(enum.StrEnum):
     ERROR = "ERROR"
 
 
+class AdStatus(enum.StrEnum):
+    """Lifecycle of one Promoted Listings ad (``product_listings.ad_status``).
+
+    eBay reports ``ACTIVE`` / ``PAUSED`` / ``ENDED``; ``REMOVED`` is what we write after an
+    explicit Remove succeeds and ``UNKNOWN`` is any status eBay adds that we do not know yet.
+    ``NULL`` on the row means "never promoted / not read yet".
+    """
+
+    ACTIVE = "ACTIVE"
+    PAUSED = "PAUSED"
+    ENDED = "ENDED"
+    REMOVED = "REMOVED"
+    UNKNOWN = "UNKNOWN"
+
+
 class ListingFormat(enum.StrEnum):
     FIXED_PRICE = "FIXED_PRICE"
     AUCTION = "AUCTION"

@@ -153,7 +153,8 @@ def test_extra_parcel_classes_can_be_priced_and_are_used() -> None:
     assert margin.buyer_postage_cents == 4900
 
 
-def test_the_ad_rate_is_charged_on_the_item_price_only() -> None:
+def test_the_ad_rate_is_charged_on_gross_including_buyer_postage() -> None:
+    """eBay UK computes Promoted Listings Standard on the total sale amount, like the FVF."""
     document = {
         **SEEDED,
         "final_value_fee_percent": 0.0,
@@ -165,9 +166,93 @@ def test_the_ad_rate_is_charged_on_the_item_price_only() -> None:
         1000, cost_cents=0, postage_preset="small_parcel", defaults=document
     )
 
-    assert margin.ad_fee_cents == 100
+    # 1000 + 295 = 1295 gross; 10% = 129.5p -> 130p half-up (not 100p on the item price only).
+    assert margin.gross_cents == 1295
+    assert margin.ad_fee_cents == 130
     assert margin.final_value_fee_cents == 0
-    assert margin.total_fees_cents == 100
+    assert margin.total_fees_cents == 130
+    assert margin.ad_rate_source == "default"
+
+
+def test_a_per_item_ad_rate_overrides_the_account_default() -> None:
+    document = {
+        **SEEDED,
+        "final_value_fee_percent": 0.0,
+        "fixed_fee_cents": 0,
+        "ad_rate_percent": 5.0,
+        "postage": {"small_parcel": {"cost_cents": 0, "charged_cents": 0}},
+    }
+
+    overridden = pricing.compute_margin(
+        1000,
+        cost_cents=0,
+        postage_preset="small_parcel",
+        ad_rate_pct=12.5,
+        defaults=document,
+    )
+    assert overridden.ad_rate_percent == 12.5
+    assert overridden.ad_rate_source == "product"
+    assert overridden.ad_fee_cents == 125
+
+    # 0 is an explicit opt-out: no ad fee at all, even though the account default is 5%.
+    opted_out = pricing.compute_margin(
+        1000, cost_cents=0, postage_preset="small_parcel", ad_rate_pct=0, defaults=document
+    )
+    assert opted_out.ad_rate_percent == 0.0
+    assert opted_out.ad_rate_source == "product"
+    assert opted_out.ad_fee_cents == 0
+    assert opted_out.total_fees_cents == 0
+
+
+def test_break_even_includes_the_ad_rate_on_gross() -> None:
+    document = {
+        **SEEDED,
+        "final_value_fee_percent": 0.0,
+        "fixed_fee_cents": 0,
+        "ad_rate_percent": 10.0,
+        "postage": {"small_parcel": {"cost_cents": 0, "charged_cents": 0}},
+    }
+    margin = pricing.compute_margin(
+        1000, cost_cents=500, postage_preset="small_parcel", defaults=document
+    )
+    # p - 10% p = 500 -> p = 555.56, so 556 is the first price that does not lose money.
+    assert margin.break_even_price_cents == 556
+    at = pricing.compute_margin(
+        margin.break_even_price_cents,
+        cost_cents=500,
+        postage_preset="small_parcel",
+        defaults=document,
+    )
+    below = pricing.compute_margin(
+        (margin.break_even_price_cents or 0) - 1,
+        cost_cents=500,
+        postage_preset="small_parcel",
+        defaults=document,
+    )
+    assert at.net_profit_cents is not None and at.net_profit_cents >= 0
+    assert below.net_profit_cents is not None and below.net_profit_cents < 0
+
+
+def test_ad_rate_validation_accepts_only_null_zero_or_two_to_hundred_one_dp() -> None:
+    for valid in (None, 0, 0.0, 2.0, 5, 12.5, 100, 100.0):
+        assert pricing.ad_rate_pct_error(valid) is None, valid
+    for invalid in (-1, 1.9, 0.1, 100.1, 250, 5.25, "not a number"):
+        assert pricing.ad_rate_pct_error(invalid) is not None, invalid
+
+    assert pricing.normalise_ad_rate_pct(None) is None
+    assert pricing.normalise_ad_rate_pct(0) == 0.0
+    assert pricing.normalise_ad_rate_pct(5) == 5.0
+    assert pricing.normalise_ad_rate_pct(12.5) == 12.5
+
+
+def test_effective_ad_rate_inherits_or_opts_out_and_ignores_sub_minimum_rates() -> None:
+    # Seeded default 0.0 means "not promoted", never a 0% campaign line.
+    assert pricing.effective_ad_rate_pct(None, 0.0) is None
+    assert pricing.effective_ad_rate_pct(None, 1.5) is None
+    assert pricing.effective_ad_rate_pct(0, 5.0) is None
+    assert pricing.effective_ad_rate_pct(0.0, 5.0) is None
+    assert pricing.effective_ad_rate_pct(None, 5.0) == 5.0
+    assert pricing.effective_ad_rate_pct(7.5, 5.0) == 7.5
 
 
 def test_fees_round_half_up_to_the_penny_not_via_binary_floats() -> None:

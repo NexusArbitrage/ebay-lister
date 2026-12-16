@@ -76,6 +76,22 @@ function formatTime(value: string | null): string {
   return new Date(value).toLocaleString();
 }
 
+/** One line describing the non-fatal Promoted Listings stage recorded on a run. */
+function describeAdSummary(summary: Record<string, unknown>): string {
+  const status = typeof summary.status === "string" ? summary.status : "UNKNOWN";
+  const promoted = typeof summary.promoted === "number" ? summary.promoted : 0;
+  const failed = typeof summary.failed === "number" ? summary.failed : 0;
+  const reason = typeof summary.reason === "string" ? summary.reason : null;
+  if (reason) return `Promoted Listings: ${status} (${reason}).`;
+  if (status === "DRY_RUN") {
+    return `Promoted Listings: would promote ${String(summary.planned ?? 0)} item(s) — 0 calls.`;
+  }
+  if (status === "ERROR") {
+    return `Promoted Listings: error — ${String(summary.message ?? "see server logs")}.`;
+  }
+  return `Promoted Listings: ${status} — ${promoted} promoted, ${failed} failed.`;
+}
+
 
 function Stat({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
@@ -180,6 +196,9 @@ function RunRow({
 
       {run.error_summary ? (
         <p className="px-4 pb-2 text-xs text-amber-700">{run.error_summary}</p>
+      ) : null}
+      {run.ad_summary ? (
+        <p className="px-4 pb-2 text-xs text-slate-500">{describeAdSummary(run.ad_summary)}</p>
       ) : null}
 
       {expanded ? (
@@ -366,7 +385,9 @@ export function PublishPage() {
               <span className="font-mono">
                 bulkCreateOrReplaceInventoryItem → bulkCreateOffer → bulkPublishOffer
               </span>
-              . Images are uploaded once to R2 and reused on every later run.
+              . When a Promoted Listings campaign is linked and auto-advertise is on, one extra
+              chunk per 25 promoted items creates their ads after publishing (non-fatal). Images are
+              uploaded once to R2 and reused on every later run.
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -401,7 +422,9 @@ export function PublishPage() {
             value={String(estimate?.total_ebay_calls ?? 0)}
             hint={
               estimate
-                ? `3 × ⌈${estimate.items}/${estimate.chunk_size}⌉ = ${estimate.total_ebay_calls}`
+                ? `3 × ⌈${estimate.items}/${estimate.chunk_size}⌉${
+                    estimate.ad_calls > 0 ? ` + ${estimate.ad_calls} ad` : ""
+                  } = ${estimate.total_ebay_calls}`
                 : undefined
             }
           />

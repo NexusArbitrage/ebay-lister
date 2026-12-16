@@ -37,6 +37,7 @@ EXPECTED_SETTING_KEYS = {
     "ebay.marketplace",
     "ebay.default_policies",
     "ebay.postage_presets",
+    "ebay.promoted_listings",
     "pricing.margin_defaults",
     "labels.defaults",
     "ingest.photos",
@@ -170,6 +171,107 @@ def test_seeded_margin_defaults_are_readable(engine) -> None:
     assert sorted(row.value["postage"]) == sorted(
         name for name, _label in postage.DEFAULT_PRESET_LABELS
     )
+
+
+def test_seeded_promoted_listings_are_readable(engine) -> None:
+    """The P6 seed must be exactly the document the marketing service normalises (0 calls)."""
+    from app.db.base import get_session_factory
+    from app.models.settings import AppSetting
+    from app.services.ebay import marketing
+    from sqlalchemy import select
+
+    with get_session_factory()() as session:
+        row = session.execute(
+            select(AppSetting).where(AppSetting.key == "ebay.promoted_listings")
+        ).scalar_one()
+
+    assert isinstance(row.value, dict)
+    assert marketing.normalise_promoted_listings(row.value) == marketing.default_promoted_listings()
+    # No campaign linked yet, but auto-advertise is ready for when one is.
+    assert row.value["campaign_id"] == ""
+    assert row.value["auto_advertise"] is True
+
+
+def test_ad_rate_pct_is_guarded_to_zero_hundred(engine) -> None:
+    """The CHECK constraint refuses a negative or >100 ad rate, however it is written."""
+    from app.db.base import session_scope
+    from app.models.product import Product
+    from app.models.sku import Sku
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    with session_scope() as db:
+        sku = Sku(code="SKU-AD", prefix="SKU", sequence_number=990002)
+        db.add(sku)
+        db.flush()
+        db.add(Product(sku_id=sku.id, sku_code="SKU-AD"))
+
+    for bad in ("-1", "100.5"):
+        with pytest.raises(IntegrityError):
+            with session_scope() as db:
+                db.execute(
+                    text(f"UPDATE products SET ad_rate_pct = {bad} WHERE sku_code = 'SKU-AD'")
+                )
+
+
+def test_promoted_listings_migration_round_trips(tmp_path) -> None:
+    """``0011`` must upgrade, downgrade cleanly and upgrade again on a fresh database."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "promoted.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    def describe() -> tuple[set[str], set[str], set[str], set[str]]:
+        from sqlalchemy import create_engine
+
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                product_columns = {
+                    row[1] for row in connection.exec_driver_sql("PRAGMA table_info(products)")
+                }
+                listing_columns = {
+                    row[1]
+                    for row in connection.exec_driver_sql("PRAGMA table_info(product_listings)")
+                }
+                run_columns = {
+                    row[1] for row in connection.exec_driver_sql("PRAGMA table_info(publish_runs)")
+                }
+                setting_keys = {
+                    row[0]
+                    for row in connection.exec_driver_sql("SELECT key FROM app_settings")
+                }
+        finally:
+            local.dispose()
+        return product_columns, listing_columns, run_columns, setting_keys
+
+    command.upgrade(config, "head")
+    product_columns, listing_columns, run_columns, setting_keys = describe()
+    assert "ad_rate_pct" in product_columns
+    assert {"ad_id", "ad_rate_pct", "ad_status"} <= listing_columns
+    assert "ad_summary" in run_columns
+    assert "ebay.promoted_listings" in setting_keys
+
+    command.downgrade(config, "0010")
+    product_columns, listing_columns, run_columns, setting_keys = describe()
+    assert "ad_rate_pct" not in product_columns
+    assert not ({"ad_id", "ad_rate_pct", "ad_status"} & listing_columns)
+    assert "ad_summary" not in run_columns
+    assert "ebay.promoted_listings" not in setting_keys
+    assert "id" in product_columns
+
+    command.upgrade(config, "head")
+    product_columns, listing_columns, run_columns, setting_keys = describe()
+    assert "ad_rate_pct" in product_columns
+    assert {"ad_id", "ad_rate_pct", "ad_status"} <= listing_columns
+    assert "ad_summary" in run_columns
+    assert "ebay.promoted_listings" in setting_keys
 
 
 def test_cost_columns_are_guarded_against_negative_pence(engine) -> None:

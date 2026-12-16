@@ -71,14 +71,23 @@ def _execute(run_id: int, settings: Settings, storage: ObjectStorage, client: Eb
     summary="Preview the R2 uploads and eBay calls a run would cost",
 )
 def estimate(
-    payload: PublishEstimateRequest, db: DbSession, settings: SettingsDep
+    payload: PublishEstimateRequest,
+    db: DbSession,
+    settings: SettingsDep,
+    client: EbayClientDep,
 ) -> PublishEstimateResponse:
-    """Local arithmetic only: ``3 × ⌈N/25⌉`` eBay calls plus one R2 PUT per uncached photo."""
+    """Local arithmetic only: ``3 × ⌈N/25⌉`` eBay calls plus one R2 PUT per uncached photo.
+
+    When a Promoted Listings campaign is linked and auto-advertise is on, the post-publish ad
+    chunks are counted too (``ad_calls``); reading ``client.auth.has_marketing_scope`` never
+    spends a call.
+    """
     result = publisher.estimate_publish(
         db,
         product_ids=payload.product_ids,
         all_approved=payload.all_approved,
         settings=settings,
+        client=client,
     )
     return PublishEstimateResponse(
         items=result.items,
@@ -86,6 +95,7 @@ def estimate(
         inventory_calls=result.inventory_calls,
         offer_calls=result.offer_calls,
         publish_calls=result.publish_calls,
+        ad_calls=result.ad_calls,
         total_ebay_calls=result.total_ebay_calls,
         chunk_size=result.chunk_size,
         product_ids=result.product_ids,
@@ -118,6 +128,7 @@ def start_run(
         dry_run=payload.dry_run,
         trigger=payload.trigger,
         settings=settings,
+        client=client,
     )
     db.commit()
     run_id = run.id
@@ -190,7 +201,9 @@ def retry_failed(
     """
     dry_run = bool(payload and payload.dry_run)
     wait = bool(payload and payload.wait)
-    new_run = publisher.plan_retry_run(db, run_id, dry_run=dry_run, settings=settings)
+    new_run = publisher.plan_retry_run(
+        db, run_id, dry_run=dry_run, settings=settings, client=client
+    )
     db.commit()
     new_run_id = new_run.id
 
@@ -222,7 +235,9 @@ def publish_one(
     wait: bool = Query(False, description="Block until the run finishes"),
 ) -> PublishRunDetail:
     """Single-item convenience path; the ledger row is identical to a batch run's."""
-    run = publisher.plan_product_run(db, product_id, dry_run=dry_run, settings=settings)
+    run = publisher.plan_product_run(
+        db, product_id, dry_run=dry_run, settings=settings, client=client
+    )
     db.commit()
     run_id = run.id
 

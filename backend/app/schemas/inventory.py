@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.db.enums import OfferStatus, ProductStatus
+from app.db.enums import AdStatus, OfferStatus, ProductStatus
 from app.schemas.common import BinStr, UtcDatetime
 from app.schemas.photo import PhotoRead
 from app.schemas.pricing import MarginBreakdownRead, MarginSummaryRead
@@ -55,6 +55,21 @@ class InventoryCounts(BaseModel):
     margin: MarginSummaryRead = Field(default_factory=MarginSummaryRead)
 
 
+class InventoryAdRead(BaseModel):
+    """Promoted Listings state of one inventory row (assumption vs what eBay confirmed).
+
+    ``ad_rate_pct`` is the item's own override (``None`` = account default, ``0`` = opt out),
+    ``effective_ad_rate_pct`` the rate an Apply would send (``None`` = not promoted) and
+    ``live_ad_rate_pct`` / ``ad_id`` / ``ad_status`` what eBay last confirmed.
+    """
+
+    ad_rate_pct: float | None = None
+    effective_ad_rate_pct: float | None = None
+    ad_id: str | None = None
+    ad_status: AdStatus | None = None
+    live_ad_rate_pct: float | None = None
+
+
 class InventoryItemRead(BaseModel):
     """One inventory row: the product, its offer state and the last sync result."""
 
@@ -88,6 +103,8 @@ class InventoryItemRead(BaseModel):
     #: stored assumptions. Computed by the route; never ``None`` — a draft simply has null
     #: money fields inside it.
     margin: MarginBreakdownRead
+    #: Promoted Listings state: the item override, the effective rate and what eBay confirmed.
+    ad: InventoryAdRead = Field(default_factory=InventoryAdRead)
 
     # --- eBay identifiers ------------------------------------------------- #
     storage_bin: str | None = None
@@ -117,6 +134,7 @@ class InventoryItemRead(BaseModel):
         row: Any,
         *,
         margin: MarginBreakdown,
+        ad: InventoryAdRead | None = None,
         photo_count: int = 0,
         primary_photo_id: int | None = None,
     ) -> InventoryItemRead:
@@ -149,6 +167,7 @@ class InventoryItemRead(BaseModel):
             cost_cents=product.cost_cents,
             postage_cost_cents=product.postage_cost_cents,
             margin=MarginBreakdownRead.model_validate(margin),
+            ad=ad or InventoryAdRead(),
             storage_bin=product.storage_bin,
             postage_preset=product.postage_preset,
             fulfillment_policy_id=product.fulfillment_policy_id,
@@ -219,6 +238,10 @@ class InventoryUpdate(BaseModel):
     cost_cents: Annotated[int, Field(ge=0, le=100_000_000)] | None = None
     postage_cost_cents: Annotated[int, Field(ge=0, le=100_000_000)] | None = None
 
+    #: Promoted Listings ad rate override (percent). Local only (0 eBay calls): a live ad is
+    #: changed by the explicit Apply/Remove actions, never by saving this field.
+    ad_rate_pct: float | None = None
+
     storage_bin: BinStr | None = None
 
     #: Postage overrides. ``postage_preset`` names a parcel class from
@@ -250,6 +273,21 @@ class InventoryEndResponse(BaseModel):
     item: InventoryDetail
     ebay_calls: int = 0
     listing_id: str | None = None
+
+
+class InventoryAdResponse(BaseModel):
+    """Result of ``POST/DELETE /inventory/{product_id}/ad`` and ``POST .../ads/sync``.
+
+    One counted action on one live listing: ``ebay_calls`` is the metered delta (0 when the
+    action was skipped for a reason the row explains, 1 when it reached eBay).
+    """
+
+    item: InventoryDetail
+    ad: InventoryAdRead
+    outcome: Literal["SUCCEEDED", "SKIPPED", "FAILED"]
+    code: str | None = None
+    message: str | None = None
+    ebay_calls: int = 0
 
 
 class InventorySyncResponse(BaseModel):
@@ -335,6 +373,8 @@ __all__ = [
     "DispatchPickList",
     "DispatchPickRead",
     "DispatchPickResponse",
+    "InventoryAdRead",
+    "InventoryAdResponse",
     "InventoryCounts",
     "InventoryDetail",
     "InventoryEditResponse",

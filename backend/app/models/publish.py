@@ -62,6 +62,9 @@ class PublishRun(Base):
     started_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     finished_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     error_summary: Mapped[str | None] = mapped_column(sa.Text)
+    #: What the non-fatal Promoted Listings post-publish stage did: status, campaign id,
+    #: promoted/failed counts and each SKU's reason. ``NULL`` when the run had no ad stage.
+    ad_summary: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
     created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
 
     items: Mapped[list[PublishItem]] = relationship(

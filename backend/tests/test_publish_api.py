@@ -75,6 +75,8 @@ def test_estimate_reports_one_call_per_stage(client, inbox, ebay) -> None:
     assert body["inventory_calls"] == 1
     assert body["offer_calls"] == 1
     assert body["publish_calls"] == 1
+    # Seeded settings link no campaign and default the ad rate to 0, so no ad calls are planned.
+    assert body["ad_calls"] == 0
     assert body["total_ebay_calls"] == 3
     assert body["chunk_size"] == 25
     assert body["skipped"] == []

@@ -36,6 +36,11 @@ class EbayAuthStatusResponse(BaseModel):
     token_seconds_remaining: int | None = None
     policy_cache: CacheStatus = Field(default_factory=CacheStatus)
     category_cache: CategoryCacheStatus = Field(default_factory=CategoryCacheStatus)
+    #: Whether the refresh token carries ``sell.marketing`` — ``None`` until a token exchange
+    #: has happened in this process (reading it never spends a call).
+    marketing_scope: bool | None = None
+    #: ``True`` when a token exchange proved the marketing scope is missing (re-auth needed).
+    marketing_reauth_required: bool = False
 
 
 class EbayTokenRefreshResponse(BaseModel):
@@ -46,6 +51,8 @@ class EbayTokenRefreshResponse(BaseModel):
     seconds_remaining: int | None = None
     environment: str
     marketplace_id: str
+    #: ``True``/``False`` once this exchange proved which scope tier the refresh token grants.
+    marketing_scope: bool | None = None
 
 
 class EbayPolicyRead(BaseModel):

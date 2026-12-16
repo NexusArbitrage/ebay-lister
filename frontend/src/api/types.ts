@@ -401,6 +401,11 @@ export interface Product {
   /** COGS and the owner's postage estimate (local only; `null` is "not known yet"). */
   cost_cents: number | null;
   postage_cost_cents: number | null;
+  /**
+   * Promoted Listings Standard ad rate override (percent). `null` inherits the account default,
+   * `0` opts the item out and `2.0–100.0` promotes at that rate. Saved locally (0 eBay calls).
+   */
+  ad_rate_pct: number | null;
   currency: string;
   quantity: number;
 
@@ -471,6 +476,8 @@ export interface ProductUpdatePayload {
   cost_cents?: number | null;
   /** The owner's outbound postage estimate; `null` inherits the parcel class's default. */
   postage_cost_cents?: number | null;
+  /** Promoted Listings ad rate override (percent); `null` inherits the account default. */
+  ad_rate_pct?: number | null;
   currency?: string;
   quantity?: number;
   storage_bin?: string | null;
@@ -526,6 +533,13 @@ export interface PostagePresetAssignPayload {
   product_ids: number[];
   /** Send `null` to clear back to the account default; the key is required. */
   postage_preset: string | null;
+}
+
+/** Body for `POST /products/ad-rate/assign`: batch Promoted Listings ad rate (0 eBay calls). */
+export interface AdRateAssignPayload {
+  product_ids: number[];
+  /** `null` clears back to the account default, `0` opts out, `2.0–100.0` promotes at that rate. */
+  ad_rate_pct: number | null;
 }
 
 export type AiGenerationStatus = "PENDING" | "RUNNING" | "SUCCESS" | "ERROR";
@@ -723,6 +737,8 @@ export interface PublishEstimate {
   inventory_calls: number;
   offer_calls: number;
   publish_calls: number;
+  /** Promoted Listings ad chunks; `0` unless a campaign is linked and items carry a rate. */
+  ad_calls: number;
   total_ebay_calls: number;
   chunk_size: number;
   product_ids: number[];
@@ -788,6 +804,8 @@ export interface PublishRun {
   started_at: string | null;
   finished_at: string | null;
   error_summary: string | null;
+  /** Non-fatal Promoted Listings stage verdict: status, campaign id, promoted/failed counts. */
+  ad_summary: Record<string, unknown> | null;
   created_at: string;
   counts: PublishRunCounts;
 }
@@ -825,6 +843,10 @@ export interface EbayAuthStatus {
   token_seconds_remaining: number | null;
   policy_cache: CacheStatus;
   category_cache: CategoryCacheStatus;
+  /** Whether the refresh token carries `sell.marketing`; `null` until a token exchange ran. */
+  marketing_scope: boolean | null;
+  /** `true` once an exchange proved the marketing scope is missing (re-auth needed). */
+  marketing_reauth_required: boolean;
 }
 
 export interface EbayTokenRefresh {
@@ -833,6 +855,7 @@ export interface EbayTokenRefresh {
   seconds_remaining: number | null;
   environment: string;
   marketplace_id: string;
+  marketing_scope: boolean | null;
 }
 
 export type EbayPolicyType = "FULFILLMENT" | "PAYMENT" | "RETURN";
@@ -972,6 +995,8 @@ export interface MarginQuoteRequest {
   cost_cents?: number | null;
   postage_cost_cents?: number | null;
   postage_preset?: string | null;
+  /** The item's Promoted Listings override; omit for the account default, `0` for no ad fee. */
+  ad_rate_pct?: number | null;
 }
 
 /** One item's margin, line by line (mirrors `app/services/pricing.py`). */
@@ -984,6 +1009,8 @@ export interface MarginBreakdown {
   final_value_fee_cents: number | null;
   fixed_fee_cents: number;
   ad_rate_percent: number;
+  /** `product` when the item's own override applied, else the account default. */
+  ad_rate_source: "product" | "default";
   ad_fee_cents: number | null;
   total_fees_cents: number | null;
   cost_cents: number | null;
@@ -1157,6 +1184,23 @@ export const OFFER_STATUSES = [
 
 export type OfferStatus = (typeof OFFER_STATUSES)[number];
 
+/** eBay Promoted Listings ad lifecycle (mirrors `app.db.enums.AdStatus`). */
+export const AD_STATUSES = ["ACTIVE", "PAUSED", "ENDED", "REMOVED", "UNKNOWN"] as const;
+
+export type AdStatus = (typeof AD_STATUSES)[number];
+
+/** Promoted Listings state of one inventory row: assumption vs what eBay confirmed. */
+export interface InventoryAd {
+  /** The item's own override (percent); `null` = account default, `0` = explicitly not promoted. */
+  ad_rate_pct: number | null;
+  /** The rate an Apply would send right now; `null` when the item must not be promoted. */
+  effective_ad_rate_pct: number | null;
+  ad_id: string | null;
+  ad_status: AdStatus | null;
+  /** The bid percentage eBay last confirmed (`null` when no ad is on record). */
+  live_ad_rate_pct: number | null;
+}
+
 /** The `sort` values `GET /inventory` accepts (mirrors `inventory_service.SORT_KEYS`). */
 export type InventorySort =
   | "updated"
@@ -1211,6 +1255,8 @@ export interface InventoryItem {
   /** The owner's outbound postage estimate; `null` uses the parcel class's default. */
   postage_cost_cents: number | null;
   margin: MarginBreakdown;
+  /** Promoted Listings state: the item override, effective rate and what eBay confirmed. */
+  ad: InventoryAd;
 
   storage_bin: string | null;
   /** Parcel class from `ebay.postage_presets` (P3); `null` inherits the account default. */
@@ -1260,6 +1306,11 @@ export interface InventoryUpdatePayload {
   /** Local money (0 eBay calls): COGS and the outbound postage estimate. `null` clears. */
   cost_cents?: number | null;
   postage_cost_cents?: number | null;
+  /**
+   * Promoted Listings ad rate override (percent). Local only (0 eBay calls): a live ad changes
+   * only through the explicit Apply / Remove actions.
+   */
+  ad_rate_pct?: number | null;
   /** Postage rides on the offer, so changing either of these is the 2-call copy path. */
   postage_preset?: string | null;
   fulfillment_policy_id?: string | null;
@@ -1342,5 +1393,80 @@ export interface DispatchPickResponse {
   already_picked: boolean;
   /** Rows still open after this one was stamped. */
   remaining: number;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Promoted Listings Standard (P6) — `/marketing/*` and the inventory ad actions
+ *
+ * Reads of the campaign link are 0 eBay calls; verify is 1, ensure 1–3, and every ad action
+ * is ⌈N/25⌉ and reports its `ebay_calls` in the response.
+ * ------------------------------------------------------------------------- */
+
+/** `GET /marketing/campaign` — the stored campaign link and auto-advertise switch (0 calls). */
+export interface PromotedListings {
+  marketplace_id: string;
+  campaign_id: string;
+  campaign_name: string;
+  auto_advertise: boolean;
+  campaign_status: string | null;
+  verified_at: string | null;
+}
+
+/** `PUT /marketing/campaign` — local settings only (0 calls). */
+export interface PromotedListingsUpdate {
+  campaign_id?: string | null;
+  campaign_name?: string | null;
+  auto_advertise?: boolean | null;
+}
+
+/** `POST /marketing/campaign/ensure` — verify/find/create (1–3 calls). */
+export interface CampaignEnsureRequest {
+  create?: boolean;
+  campaign_name?: string | null;
+}
+
+/** Result of ensure/verify: the stored document plus what the call did and cost. */
+export interface CampaignMutationResponse {
+  campaign: PromotedListings;
+  created: boolean;
+  verified: boolean;
+  ebay_calls: number;
+  warnings: string[];
+}
+
+export type AdBatchAction = "APPLY" | "REMOVE";
+
+/** What one ad action did to one product. */
+export interface AdBatchRow {
+  product_id: number;
+  sku_code: string | null;
+  outcome: BatchOutcomeStatus;
+  code: string | null;
+  message: string | null;
+  ad_id: string | null;
+  ad_rate_pct: number | null;
+  ad_status: AdStatus | null;
+}
+
+/** The per-SKU ledger of one ad action plus the calls it spent. */
+export interface AdBatchResponse {
+  action: AdBatchAction | "SYNC";
+  campaign_id: string | null;
+  total: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  ebay_calls: number;
+  results: AdBatchRow[];
+}
+
+/** `POST/DELETE /inventory/{id}/ad` and `POST /inventory/{id}/ads/sync` — one listing. */
+export interface InventoryAdResponse {
+  item: InventoryDetail;
+  ad: InventoryAd;
+  outcome: BatchOutcomeStatus;
+  code: string | null;
+  message: string | null;
+  ebay_calls: number;
 }
 

@@ -18,12 +18,13 @@ import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 
 import { ApiError, api } from "../api/client";
-import { aiApi, ebayApi, pricingApi, settingsApi } from "../api/endpoints";
+import { aiApi, ebayApi, marketingApi, pricingApi, settingsApi } from "../api/endpoints";
 import type {
   AppConfigResponse,
   EbayAuthStatus,
   EbayPolicyListResponse,
   MarginDefaults,
+  PromotedListings,
   SeoRulesResponse,
   StatsResponse,
   StorageTestResponse,
@@ -60,6 +61,9 @@ type Action =
   | "defaults"
   | "presets"
   | "margin"
+  | "promoted"
+  | "ensure-campaign"
+  | "verify-campaign"
   | null;
 
 function message(error: unknown): string {
@@ -293,6 +297,8 @@ export function SettingsPage() {
   const [newPresetName, setNewPresetName] = useState("");
   // The margin assumptions, edited on the card below and saved via `PUT /pricing/defaults`.
   const [marginDraft, setMarginDraft] = useState<MarginDefaults | null>(null);
+  // The Promoted Listings campaign link (`ebay.promoted_listings`), read with 0 eBay calls.
+  const [promotedDraft, setPromotedDraft] = useState<PromotedListings | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -300,15 +306,17 @@ export function SettingsPage() {
 
     const load = async () => {
       try {
-        const [config, stats, auth, policies, rules, settings, margin] = await Promise.all([
-          api.config(),
-          api.stats(),
-          ebayApi.authStatus(controller.signal),
-          ebayApi.policies(),
-          aiApi.rules(controller.signal),
-          settingsApi.list(),
-          pricingApi.defaults(controller.signal),
-        ]);
+        const [config, stats, auth, policies, rules, settings, margin, promoted] =
+          await Promise.all([
+            api.config(),
+            api.stats(),
+            ebayApi.authStatus(controller.signal),
+            ebayApi.policies(),
+            aiApi.rules(controller.signal),
+            settingsApi.list(),
+            pricingApi.defaults(controller.signal),
+            marketingApi.campaign(controller.signal),
+          ]);
         if (!active) return;
         const defaultsEntry = settings.items.find((item) => item.key === "listing.defaults");
         const defaults =
@@ -324,6 +332,7 @@ export function SettingsPage() {
         setDefaultDraft({ ...defaults });
         setPostageDraft(postageDraftFrom(postageEntry?.value));
         setMarginDraft(margin);
+        setPromotedDraft(promoted);
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") return;
         if (active) setState({ status: "error", message: message(error) });
@@ -415,6 +424,41 @@ export function SettingsPage() {
       });
       setMarginDraft(saved);
       return `Margin assumptions saved — ${saved.final_value_fee_percent}% final value fee plus ${formatMoney(saved.fixed_fee_cents, saved.currency)} per order.`;
+    });
+
+  const updatePromoted = (patch: Partial<PromotedListings>) =>
+    setPromotedDraft((current) => (current ? { ...current, ...patch } : current));
+
+  const savePromoted = () =>
+    runAction("promoted", async () => {
+      if (!promotedDraft) return "The Promoted Listings settings have not loaded yet.";
+      const saved = await marketingApi.updateCampaign({
+        campaign_id: promotedDraft.campaign_id.trim(),
+        campaign_name: promotedDraft.campaign_name.trim(),
+        auto_advertise: promotedDraft.auto_advertise,
+      });
+      setPromotedDraft(saved);
+      return saved.campaign_id
+        ? `Promoted Listings saved — campaign ${saved.campaign_id} (0 eBay calls).`
+        : "Promoted Listings saved — no campaign linked yet (0 eBay calls; auto-advertise will skip).";
+    });
+
+  const ensureCampaign = () =>
+    runAction("ensure-campaign", async () => {
+      const result = await marketingApi.ensureCampaign({
+        create: true,
+        campaign_name: promotedDraft?.campaign_name ?? null,
+      });
+      setPromotedDraft(result.campaign);
+      const verb = result.created ? "created" : "verified";
+      return `Campaign "${result.campaign.campaign_name}" ${verb} (${result.campaign.campaign_id}) — ${result.ebay_calls} eBay call(s).`;
+    });
+
+  const verifyCampaign = () =>
+    runAction("verify-campaign", async () => {
+      const result = await marketingApi.verifyCampaign();
+      setPromotedDraft(result.campaign);
+      return `Campaign ${result.campaign.campaign_id} verified (${result.campaign.campaign_status ?? "unknown status"}) — ${result.ebay_calls} eBay call(s).`;
     });
 
 
@@ -905,7 +949,7 @@ export function SettingsPage() {
                     />
                   </label>
                   <label className="grid gap-1">
-                    <span className="text-xs text-slate-600">Ad rate % (optional)</span>
+                    <span className="text-xs text-slate-600">Account default ad rate %</span>
                     <input
                       type="number"
                       min={0}
@@ -964,7 +1008,111 @@ export function SettingsPage() {
             )}
           </Card>
 
+          <Card
+            title="Promoted Listings"
+            description="Promoted Listings Standard (cost-per-sale) needs a campaign on the account. Saving the link is free; Verify costs 1 eBay call and Find or create 1–3. Ads are only created for items whose resolved rate is at least 2%."
+            actions={
+              <>
+                <Button
+                  label={action === "promoted" ? "Saving…" : "Save link"}
+                  busy={action === "promoted"}
+                  disabled={!promotedDraft}
+                  onClick={() => void savePromoted()}
+                />
+                <Button
+                  label={action === "ensure-campaign" ? "Finding…" : "Find or create"}
+                  busy={action === "ensure-campaign"}
+                  tone="primary"
+                  disabled={!state.auth.configured}
+                  onClick={() => void ensureCampaign()}
+                />
+                <Button
+                  label={action === "verify-campaign" ? "Verifying…" : "Verify"}
+                  busy={action === "verify-campaign"}
+                  disabled={!state.auth.configured || !promotedDraft?.campaign_id.trim()}
+                  onClick={() => void verifyCampaign()}
+                />
+              </>
+            }
+          >
+            {state.auth.marketing_reauth_required ? (
+              <p className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                The eBay refresh token lacks the <span className="font-mono">sell.marketing</span>{" "}
+                scope, so Promoted Listings calls will be refused. Re-run{" "}
+                <span className="font-mono">scripts/ebay_oauth_bootstrap.py</span> and replace{" "}
+                <span className="font-mono">EBAY_REFRESH_TOKEN</span>, then restart the API.
+              </p>
+            ) : null}
+            {promotedDraft ? (
+              <div className="grid gap-2">
+                <div className="mb-1 flex flex-wrap gap-2">
+                  <Flag
+                    label={promotedDraft.campaign_id ? "campaign linked" : "no campaign"}
+                    on={Boolean(promotedDraft.campaign_id)}
+                  />
+                  <Flag
+                    label={`auto-advertise ${promotedDraft.auto_advertise ? "on" : "off"}`}
+                    on={promotedDraft.auto_advertise}
+                  />
+                  <Flag
+                    label={`marketing scope ${
+                      state.auth.marketing_scope === null
+                        ? "unknown"
+                        : state.auth.marketing_scope
+                          ? "granted"
+                          : "missing"
+                    }`}
+                    on={state.auth.marketing_scope !== false}
+                  />
+                </div>
 
+                <label className="flex items-center justify-between gap-3 border-b border-slate-100 py-1.5">
+                  <span className="text-xs text-slate-600">Campaign id</span>
+                  <input
+                    type="text"
+                    value={promotedDraft.campaign_id}
+                    placeholder="leave blank to link later"
+                    onChange={(event) => updatePromoted({ campaign_id: event.target.value })}
+                    className="w-56 rounded border border-slate-300 px-2 py-1 font-mono text-xs text-slate-800"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-3 border-b border-slate-100 py-1.5">
+                  <span className="text-xs text-slate-600">Campaign name</span>
+                  <input
+                    type="text"
+                    value={promotedDraft.campaign_name}
+                    onChange={(event) => updatePromoted({ campaign_name: event.target.value })}
+                    className="w-72 rounded border border-slate-300 px-2 py-1 text-xs text-slate-800"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between gap-3 border-b border-slate-100 py-1.5">
+                  <span className="text-xs text-slate-600">
+                    Auto-apply ads after publish
+                    <span className="mt-0.5 block text-[11px] text-slate-400">
+                      Off means ads are only ever created by an explicit Apply.
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={promotedDraft.auto_advertise}
+                    onChange={(event) => updatePromoted({ auto_advertise: event.target.checked })}
+                    className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-200"
+                  />
+                </label>
+
+                <Row label="Campaign status" value={promotedDraft.campaign_status ?? "not verified"} />
+                <Row label="Verified" value={formatTime(promotedDraft.verified_at)} />
+                <p className="text-[11px] text-slate-400">
+                  Per-item overrides live on the draft (review queue) and the inventory drawer; a
+                  blank override uses the account default ad rate on the Margin assumptions card.
+                </p>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">Loading the Promoted Listings settings…</p>
+            )}
+          </Card>
 
           <div className="grid gap-4 md:grid-cols-2">
             <Card title="Environment">

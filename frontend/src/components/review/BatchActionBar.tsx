@@ -13,7 +13,17 @@ import type { PostagePresetOption } from "./reviewOptions";
 /** A selection of `__default__` means "clear the preset back to the account default". */
 export const CLEAR_PRESET_CHOICE = "__default__";
 
-export type BatchBusy = "generate" | "postage" | "approve" | "dry-run" | "live" | null;
+/** A blank ad-rate input means "clear the override back to the account default". */
+export const CLEAR_AD_RATE_CHOICE = "";
+
+export type BatchBusy =
+  | "generate"
+  | "postage"
+  | "ad-rate"
+  | "approve"
+  | "dry-run"
+  | "live"
+  | null;
 
 export interface BatchAiProgress {
   /** 1-based slice currently running. */
@@ -30,12 +40,16 @@ interface BatchActionBarProps {
   force: boolean;
   presetChoice: string;
   presetOptions: PostagePresetOption[];
+  /** Promoted Listings ad rate as typed: "" = clear to account default, "0" = opt out. */
+  adRateChoice: string;
   aiProgress: BatchAiProgress | null;
   stopping: boolean;
   onToggleForce: (value: boolean) => void;
   onPresetChange: (value: string) => void;
+  onAdRateChange: (value: string) => void;
   onGenerate: () => void;
   onAssignPostage: () => void;
+  onAssignAdRate: () => void;
   onApprove: () => void;
   onPublish: (dryRun: boolean) => void;
   onStopAfterCurrent: () => void;
@@ -51,12 +65,15 @@ export function BatchActionBar({
   force,
   presetChoice,
   presetOptions,
+  adRateChoice,
   aiProgress,
   stopping,
   onToggleForce,
   onPresetChange,
+  onAdRateChange,
   onGenerate,
   onAssignPostage,
+  onAssignAdRate,
   onApprove,
   onPublish,
   onStopAfterCurrent,
@@ -129,6 +146,33 @@ export function BatchActionBar({
           className={SECONDARY}
         >
           {busy === "postage" ? "Applying postage…" : "Apply postage"}
+        </button>
+
+        <span className="mx-1 hidden h-5 w-px bg-slate-200 sm:block" />
+
+        <label className="flex items-center gap-1.5 text-xs text-slate-600">
+          <span className="sr-only">Promoted Listings ad rate for the selected products</span>
+          <input
+            type="number"
+            min={0}
+            max={100}
+            step={0.1}
+            value={adRateChoice}
+            disabled={working}
+            placeholder="Ad rate %"
+            aria-label="Promoted Listings ad rate for the selected products"
+            onChange={(event) => onAdRateChange(event.target.value)}
+            className="w-24 rounded-lg border border-slate-300 px-2 py-1.5 text-xs text-slate-800 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100 disabled:bg-slate-50"
+          />
+        </label>
+        <button
+          type="button"
+          onClick={onAssignAdRate}
+          disabled={working || selectedCount === 0}
+          title="Set (or clear, when blank) the Promoted Listings ad rate on each selected product — 0 eBay calls"
+          className={SECONDARY}
+        >
+          {busy === "ad-rate" ? "Setting rate…" : "Apply ad rate"}
         </button>
 
         <span className="mx-1 hidden h-5 w-px bg-slate-200 sm:block" />

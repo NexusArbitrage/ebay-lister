@@ -76,6 +76,8 @@ class MarginQuoteRequest(BaseModel):
     cost_cents: int | None = Field(default=None, ge=0)
     postage_cost_cents: int | None = Field(default=None, ge=0)
     postage_preset: str | None = Field(default=None, max_length=64)
+    #: The item's Promoted Listings override; ``None`` prices the account default, ``0`` no ad.
+    ad_rate_pct: float | None = None
 
 
 class MarginBreakdownRead(BaseModel):
@@ -96,6 +98,8 @@ class MarginBreakdownRead(BaseModel):
     final_value_fee_cents: int | None = None
     fixed_fee_cents: int = 0
     ad_rate_percent: float = 0.0
+    #: ``product`` when the item's own override applied, else the account default.
+    ad_rate_source: Literal["product", "default"] = "default"
     ad_fee_cents: int | None = None
     total_fees_cents: int | None = None
     cost_cents: int | None = None
