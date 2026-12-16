@@ -79,6 +79,14 @@ function endable(item: InventoryItem): boolean {
   );
 }
 
+/**
+ * "End & recreate" needs a live listing, or a refresh that withdrew the offer and never
+ * republished it (`refresh_pending`) — that stranded row is finished, not started over.
+ */
+function refreshable(item: InventoryItem): boolean {
+  return Boolean(item.ebay_offer_id) && (item.state === "LIVE" || item.refresh_pending);
+}
+
 interface InventoryTableProps {
   items: InventoryItem[];
   busyProductId: number | null;
@@ -92,6 +100,7 @@ interface InventoryTableProps {
   onInlineUpdate: (item: InventoryItem, patch: InventoryUpdatePayload) => void;
   onInlineBinUpdate: (item: InventoryItem, storageBin: string | null) => void;
   onEnd: (item: InventoryItem) => void;
+  onRefresh: (item: InventoryItem) => void;
 }
 
 export function InventoryTable({
@@ -105,6 +114,7 @@ export function InventoryTable({
   onInlineUpdate,
   onInlineBinUpdate,
   onEnd,
+  onRefresh,
 }: InventoryTableProps) {
   const allSelected =
     items.length > 0 && items.every((item) => selectedIds.has(item.product_id));
@@ -188,6 +198,42 @@ export function InventoryTable({
                   >
                     {STATE_LABELS[item.state]}
                   </span>
+                  <div className="mt-1 flex flex-wrap items-center gap-1">
+                    {item.state === "LIVE" && item.stale_days !== null ? (
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] tabular-nums ${
+                          item.stale_days >= 60
+                            ? "bg-amber-50 text-amber-700"
+                            : "bg-slate-100 text-slate-500"
+                        }`}
+                        title={`Listed ${item.stale_days} day(s) ago${
+                          item.refreshed_at ? " (since its last refresh)" : ""
+                        }`}
+                      >
+                        {item.stale_days}d listed
+                      </span>
+                    ) : null}
+                    {item.refresh_count > 0 ? (
+                      <span
+                        className="rounded bg-brand-50 px-1.5 py-0.5 text-[10px] font-medium text-brand-700"
+                        title={`Refreshed ${item.refresh_count} time(s)${
+                          item.refreshed_at
+                            ? `; last on ${formatSyncTime(item.refreshed_at)}`
+                            : ""
+                        }`}
+                      >
+                        ↻ {item.refresh_count}
+                      </span>
+                    ) : null}
+                    {item.refresh_pending ? (
+                      <span
+                        className="rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700"
+                        title="A refresh withdrew this listing and has not republished it yet — use Recreate to finish."
+                      >
+                        refresh pending
+                      </span>
+                    ) : null}
+                  </div>
                 </td>
                 <td className="w-28 px-2 py-2">
                   <EditableBinCell
@@ -262,6 +308,19 @@ export function InventoryTable({
                     </button>
                     <button
                       type="button"
+                      onClick={() => onRefresh(item)}
+                      disabled={!refreshable(item) || busy}
+                      title={
+                        item.refresh_pending
+                          ? "Finish the interrupted refresh: republish the withdrawn offer"
+                          : "End & recreate: withdraw, reprice and republish to look newly listed"
+                      }
+                      className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-300 disabled:hover:bg-transparent"
+                    >
+                      {item.refresh_pending ? "Finish" : "Recreate"}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onEnd(item)}
                       disabled={!endable(item) || busy}
                       className="rounded-md border border-rose-200 px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-300 disabled:hover:bg-transparent"
@@ -279,7 +338,9 @@ export function InventoryTable({
         Price and quantity cells save in one eBay call. The bin cell is local data — moving or
         clearing a shelf label costs nothing and works in every status. Everything else is edited
         in the drawer, which costs two: the inventory item is replaced, then the offer. A
-        purchase cost is local money — saving one alone costs nothing.
+        purchase cost is local money — saving one alone costs nothing. Recreate withdraws the
+        offer and republishes it as a new listing (1–3 calls, quoted in the dialog before it
+        runs); the age chip counts from the last publish or refresh.
       </p>
     </div>
   );

@@ -80,6 +80,19 @@ are additive. Each priority is independently shippable and independently testabl
       ~8 title words — no SEO tail, no internal `product_code` — and the panel's search box (or
       `q` / `{"query": …}` on the routes) lets the owner override it without editing the title.
 
+- [x] **P7 — Stale Stock End & Recreate (Search Refresh):** Withdraw a live offer and republish
+      the same offer (new `listingId`, fresh "listed" timestamp) for stock that has gone stale in
+      search, with a 0-call estimate, optional markdown clamped to a margin floor, and resumable
+      post-withdraw failures. — shipped as `app/services/inventory_refresh.py` (`plan_refresh` /
+      `refresh_listings`) behind `POST /api/v1/inventory/refresh[/estimate]`,
+      `products.refreshed_at` / `refresh_count` / `previous_listing_id` (migration
+      `0012_stock_refresh`), server-side `?stale_days=` (LIVE only) and `sort=stale` on
+      `GET /inventory`, `pricing.discounted_price_cents` / `pricing.minimum_price_for_margin`,
+      and the `/inventory` stale chips + `RefreshListingsDialog` (markdown %, margin floor, live
+      call count). A failure after the withdraw is recorded as `ENDED` with the offer id kept
+      (`refresh_pending`), so the next run resumes at stage 2 with no second withdraw call; the
+      test fake enforces withdraw-before-repricing (`25109`) and republish listing ids (`-2`).
+
 ## Production Cutover Checklist
 
 Run this **once**, after every priority above is either done or explicitly deferred, and

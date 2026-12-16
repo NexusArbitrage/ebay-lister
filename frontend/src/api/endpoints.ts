@@ -59,6 +59,9 @@ import type {
   InventoryEditResponse,
   InventoryEndResponse,
   InventoryPage,
+  InventoryRefreshEstimate,
+  InventoryRefreshRequest,
+  InventoryRefreshResponse,
   InventorySort,
   InventoryState,
   InventorySyncResponse,
@@ -450,6 +453,8 @@ export interface InventoryListQuery extends PageQuery {
   state?: InventoryState | "ALL";
   storageBin?: string;
   hasBin?: boolean;
+  /** Only `LIVE` listings at least this many days stale (a server-side filter). */
+  staleDays?: number;
   sort?: InventorySort;
 }
 
@@ -468,6 +473,7 @@ export const inventoryApi = {
     state = "ALL",
     storageBin,
     hasBin,
+    staleDays,
     sort = "updated",
   }: InventoryListQuery = {}): Promise<InventoryPage> =>
     request<InventoryPage>(
@@ -478,6 +484,7 @@ export const inventoryApi = {
         state: state === "ALL" ? undefined : state,
         storage_bin: storageBin,
         has_bin: hasBin === undefined ? undefined : String(hasBin),
+        stale_days: staleDays,
         sort,
       })}`,
     ),
@@ -515,6 +522,32 @@ export const inventoryApi = {
     request<InventoryEndResponse>(`/inventory/${productId}/end`, {
       method: "POST",
       timeoutMs: 60_000,
+    }),
+
+  /**
+   * Price a stale-stock refresh — **0 eBay calls**, so the dialog can re-quote on every edit.
+   *
+   * The plan is `withdraw 1 + reprice (0|1) + publish ⌈N/25⌉ (+ ad ⌈promoted/25⌉)` per item, and
+   * the execute call spends exactly the number this returns.
+   */
+  estimateRefresh: (payload: InventoryRefreshRequest): Promise<InventoryRefreshEstimate> =>
+    request<InventoryRefreshEstimate>("/inventory/refresh/estimate", {
+      method: "POST",
+      body: payload,
+      timeoutMs: 30_000,
+    }),
+
+  /**
+   * End & recreate: withdraw the offer, `PUT` the new price, republish the same offer.
+   *
+   * Withdrawing takes the listing down immediately, so the dialog confirms first. A failure after
+   * the withdraw leaves the row `ENDED` and resumable (`refresh_pending`), never half-live.
+   */
+  refresh: (payload: InventoryRefreshRequest): Promise<InventoryRefreshResponse> =>
+    request<InventoryRefreshResponse>("/inventory/refresh", {
+      method: "POST",
+      body: payload,
+      timeoutMs: INVENTORY_SYNC_TIMEOUT_MS,
     }),
 
   /** Apply the item's resolved Promoted Listings rate — one counted eBay call. */

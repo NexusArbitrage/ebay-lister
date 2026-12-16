@@ -406,3 +406,53 @@ def test_migration_seed_is_idempotent(engine, alembic_cfg) -> None:
     before = counts()
     command.upgrade(alembic_cfg, "head")
     assert counts() == before
+
+
+def test_stock_refresh_migration_round_trips(tmp_path) -> None:
+    """``0012`` must upgrade, downgrade cleanly and upgrade again on a fresh database."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "refresh.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    added = {"refreshed_at", "refresh_count", "previous_listing_id"}
+
+    def product_columns() -> set[str]:
+        from sqlalchemy import create_engine
+
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                return {
+                    row[1]
+                    for row in connection.exec_driver_sql("PRAGMA table_info(products)")
+                }
+        finally:
+            local.dispose()
+
+    command.upgrade(config, "head")
+    assert added <= product_columns()
+    from sqlalchemy import create_engine
+
+    local = create_engine(f"sqlite:///{db_path}")
+    try:
+        with local.connect() as connection:
+            # The server default is what keeps an upgraded row non-null with refresh_count = 0.
+            row = connection.exec_driver_sql(
+                "SELECT dflt_value FROM pragma_table_info('products') WHERE name = 'refresh_count'"
+            ).one()
+            assert str(row[0]) == "0"
+    finally:
+        local.dispose()
+
+    command.downgrade(config, "0011")
+    assert not (added & product_columns())
+    assert "id" in product_columns()
+
+    command.upgrade(config, "head")
+    assert added <= product_columns()

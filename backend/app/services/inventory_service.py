@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Final, Literal
 
 from sqlalchemy import select
@@ -117,8 +118,24 @@ PRICING_FIELDS: Final = ("price_cents", "quantity")
 LOCAL_FIELDS: Final = ("storage_bin", "cost_cents", "postage_cost_cents", "ad_rate_pct")
 
 #: Accepted ``sort`` values for ``GET /api/v1/inventory``.
-SORT_KEYS: Final = ("updated", "newest", "oldest", "title", "price", "quantity", "sku", "bin")
+SORT_KEYS: Final = (
+    "updated",
+    "newest",
+    "oldest",
+    "title",
+    "price",
+    "quantity",
+    "sku",
+    "bin",
+    "stale",
+)
 DEFAULT_SORT: Final = "updated"
+
+#: Product statuses whose listing may be *resumed* by a refresh: ``PUBLISHED`` covers a live
+#: listing and a run that crashed after the withdraw, ``ENDED`` covers a previous refresh whose
+#: republish failed. Both carry an offer in ``CREATED`` state, so the next refresh finishes at
+#: Stage 2 without spending another withdraw call.
+REFRESHABLE_RESUME_STATUSES: Final = frozenset({ProductStatus.PUBLISHED, ProductStatus.ENDED})
 
 NO_CHANGES_CODE = "INVENTORY_NO_CHANGES"
 NO_OFFER_CODE = "NO_EBAY_OFFER"
@@ -152,6 +169,21 @@ class InventoryRow:
         if self.listing is not None and self.listing.quantity is not None:
             return int(self.listing.quantity)
         return int(self.product.quantity or 0)
+
+    @property
+    def stale_since(self) -> datetime | None:
+        """Day-0 of the stale clock (see :func:`stale_since`)."""
+        return stale_since(self.product, self.listing)
+
+    @property
+    def stale_days(self) -> int | None:
+        """Whole days since the stale clock (see :func:`stale_age_days`)."""
+        return stale_age_days(self)
+
+    @property
+    def refresh_pending(self) -> bool:
+        """``True`` when a refresh withdrew the offer and never republished (see the helper)."""
+        return refresh_pending(self.product, self.listing)
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +227,51 @@ def inventory_state(product: Product, listing: ProductListing | None) -> Invento
         quantity = listing.quantity if listing.quantity is not None else product.quantity
         return STATE_OUT_OF_STOCK if int(quantity or 0) <= 0 else STATE_LIVE
     return STATE_NOT_LISTED
+
+
+def refresh_pending(product: Product, listing: ProductListing | None) -> bool:
+    """``True`` when a stock refresh was started and never finished for this product.
+
+    The marker is the listing's offer status: Stage 1 of a refresh (the withdraw) moves it to
+    ``CREATED`` and clears the dead ``ebay_listing_id``; only Stage 3 (publish) moves it back to
+    ``PUBLISHED``. So a ``CREATED`` offer on a ``PUBLISHED`` product is a crash between those
+    stages, and on an ``ENDED`` product it is a republish that failed after the withdraw — the
+    next refresh resumes at Stage 2 with no withdraw call. The inventory row surfaces this as
+    ``refresh_pending`` so the stranded items are one click away from being finished.
+    """
+    return (
+        listing is not None
+        and listing.offer_status is OfferStatus.CREATED
+        and bool(str(listing.ebay_offer_id or "").strip())
+        and product.status in REFRESHABLE_RESUME_STATUSES
+    )
+
+
+def stale_since(product: Product, listing: ProductListing | None) -> datetime | None:
+    """Day-0 of the stale clock: ``COALESCE(refreshed_at, published_at)``.
+
+    A listing that has been refreshed ages from its refresh; one that never has ages from its
+    first publish. ``listing.listed_at`` is the last-resort fallback for a row a sync found
+    without a ``published_at``, so a listing that exists is never "not stale" by accident.
+    """
+    moment = product.refreshed_at or product.published_at
+    if moment is None and listing is not None:
+        moment = listing.listed_at
+    return moment
+
+
+def stale_age_days(row: InventoryRow, *, now: datetime | None = None) -> int | None:
+    """Whole days since :func:`stale_since`, or ``None`` for a row that was never listed."""
+    since = stale_since(row.product, row.listing)
+    if since is None:
+        return None
+    return max(0, ((now or utcnow()) - since).days)
+
+
+def stale_sort_key(row: InventoryRow) -> tuple[bool, datetime]:
+    """Stalest first; a row with no stale clock sorts last (``(True, datetime.max)``)."""
+    since = stale_since(row.product, row.listing)
+    return (since is None, since or datetime.max)
 
 
 def margin_breakdowns(
@@ -265,20 +342,32 @@ def list_inventory(
     state: str | None = None,
     storage_bin: str | None = None,
     has_bin: bool | None = None,
+    stale_days: int | None = None,
     sort: str = DEFAULT_SORT,
     page: int = 1,
     page_size: int = DEFAULT_PAGE_SIZE,
     marketplace_id: str | None = None,
 ) -> InventoryPageRows:
-    """The inventory table: matching rows, their margins, the unpaginated total and the KPIs."""
+    """The inventory table: matching rows, their margins, the unpaginated total and the KPIs.
+
+    ``stale_days`` is a server-side filter, not a client-side one: the table is paginated, so
+    filtering in the browser would hide most stale stock on page two onwards.
+    """
     page, page_size = _normalise_pagination(page, page_size)
-    rows = _scan(db, _marketplace(marketplace_id))
+    rows = scan_rows(db, _marketplace(marketplace_id))
     margins = margin_breakdowns(db, rows)
     counts = _counts(rows, margin=pricing.summarise_margins(margins))
     matching = [
         row
         for row in rows
-        if _matches(row, q=q, state=state, storage_bin=storage_bin, has_bin=has_bin)
+        if _matches(
+            row,
+            q=q,
+            state=state,
+            storage_bin=storage_bin,
+            has_bin=has_bin,
+            stale_days=stale_days,
+        )
     ]
     ordered = _sorted(matching, sort)
     start = (page - 1) * page_size
@@ -296,7 +385,7 @@ def list_inventory(
 
 def inventory_counts(db: Session, *, marketplace_id: str | None = None) -> InventoryCounts:
     """Just the KPI numbers (one scan, no filtering)."""
-    rows = _scan(db, _marketplace(marketplace_id))
+    rows = scan_rows(db, _marketplace(marketplace_id))
     return _counts(rows, margin=pricing.summarise_margins(margin_breakdowns(db, rows)))
 
 
@@ -305,7 +394,7 @@ def get_inventory_row(
 ) -> InventoryRow:
     """One product's inventory row (``404`` when it does not exist)."""
     product = listing_service.get_product(db, product_id)
-    listing = _best_listing(_listings_for(db, product.id), _marketplace(marketplace_id))
+    listing = best_listing(_listings_for(db, product.id), _marketplace(marketplace_id))
     return InventoryRow(product=product, listing=listing)
 
 
@@ -313,7 +402,7 @@ def _marketplace(marketplace_id: str | None) -> str:
     return (marketplace_id or get_settings().ebay_marketplace_id).strip().upper()
 
 
-def _scan(db: Session, marketplace_id: str) -> list[InventoryRow]:
+def scan_rows(db: Session, marketplace_id: str) -> list[InventoryRow]:
     """Every non-archived product with its listing row, in two queries."""
     products = list(
         db.scalars(
@@ -335,7 +424,7 @@ def _scan(db: Session, marketplace_id: str) -> list[InventoryRow]:
     return [
         InventoryRow(
             product=product,
-            listing=_best_listing(listings.get(product.id, []), marketplace_id),
+            listing=best_listing(listings.get(product.id, []), marketplace_id),
         )
         for product in products
     ]
@@ -352,7 +441,7 @@ def _listings_for(db: Session, product_id: int) -> list[ProductListing]:
     )
 
 
-def _best_listing(rows: list[ProductListing], marketplace_id: str) -> ProductListing | None:
+def best_listing(rows: list[ProductListing], marketplace_id: str) -> ProductListing | None:
     """The row for the configured marketplace, else the newest one (a relist keeps old rows)."""
     for row in rows:
         if (row.marketplace_id or "").strip().upper() == marketplace_id:
@@ -382,10 +471,20 @@ def _matches(
     state: str | None,
     storage_bin: str | None = None,
     has_bin: bool | None = None,
+    stale_days: int | None = None,
 ) -> bool:
-    """State/bin filters plus a case-insensitive search over the fields an operator scans."""
+    """State, bin and staleness filters plus a search over the fields an operator scans."""
     if state and state != "ALL" and row.state != state:
         return False
+    if stale_days is not None:
+        # ``LIVE`` only — an ended or out-of-stock row is not stock a refresh would act on
+        # (``plan_refresh`` skips zero-quantity items), so the 30/60/90-day chips must not
+        # promise work the batch would then refuse.
+        if row.state != STATE_LIVE:
+            return False
+        age = stale_age_days(row)
+        if age is None or age < int(stale_days):
+            return False
     # Normalise both sides: legacy rows (" bin-1 ") equal a "BIN-1" filter, and a
     # whitespace-only label counts as unassigned (same rule as the schema normaliser).
     row_bin = bin_service.normalise_bin_value(row.product.storage_bin)
@@ -450,6 +549,8 @@ _SORT_KEYS: dict[str, tuple[Callable[[InventoryRow], Any], bool]] = {
     "sku": (lambda row: row.product.sku_code, False),
     # Natural shelf order: "A-2" before "A-10", with unassigned bins last.
     "bin": (lambda row: bin_service.bin_sort_key(row.product.storage_bin), False),
+    # Stalest first: the oldest stale clock sorts to the top, unlisted rows last.
+    "stale": (stale_sort_key, False),
 }
 
 
@@ -797,6 +898,7 @@ __all__ = [
     "MAX_PAGE_SIZE",
     "MAX_SCAN_ROWS",
     "PRICING_FIELDS",
+    "REFRESHABLE_RESUME_STATUSES",
     "SORT_KEYS",
     "STATE_ENDED",
     "STATE_LIVE",
@@ -804,12 +906,18 @@ __all__ = [
     "STATE_OUT_OF_STOCK",
     "STATE_SOLD",
     "ad_reads",
+    "best_listing",
     "end_listing",
     "get_inventory_row",
     "inventory_counts",
     "inventory_state",
     "list_inventory",
     "margin_breakdowns",
+    "refresh_pending",
+    "scan_rows",
+    "stale_age_days",
+    "stale_since",
+    "stale_sort_key",
     "update_listing_details",
 ]
 

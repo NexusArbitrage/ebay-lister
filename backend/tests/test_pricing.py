@@ -348,3 +348,57 @@ def test_an_unknown_preset_falls_back_instead_of_pricing_at_zero() -> None:
 
     assert margin.postage_preset == postage.DEFAULT_PRESET_NAME
     assert margin.postage_cost_cents == 295
+
+
+# --------------------------------------------------------------------------- #
+# Stock refresh: markdown & margin floor (P7)
+# --------------------------------------------------------------------------- #
+def test_discounted_price_rounds_half_up_and_never_reaches_zero() -> None:
+    """A 5% cut of 24.50 is 1.225 -> 1.23 (half-up), and a 90% cut of 1p stays at 1p."""
+    assert pricing.discounted_price_cents(2_450, 5) == 2_327
+    assert pricing.discounted_price_cents(2_450, 0) == 2_450
+    assert pricing.discounted_price_cents(2_450, None) == 2_450
+    # 10% of 2450 is exactly 245.00: no drift through a binary float.
+    assert pricing.discounted_price_cents(2_450, 10) == 2_205
+    assert pricing.discounted_price_cents(1, 90) == 1
+    # A markdown above the ceiling is clamped to 90%, not applied at 100%.
+    assert pricing.discounted_price_cents(1_000, 150) == 100
+
+
+def test_minimum_price_is_the_cheapest_price_that_reports_the_target() -> None:
+    """The floor is found on the *same* margin arithmetic ``compute_margin`` reports."""
+    floor = pricing.minimum_price_for_margin(30.0, cost_cents=800)
+    assert floor is not None
+    at_floor = pricing.compute_margin(floor, cost_cents=800)
+    below_floor = pricing.compute_margin(floor - 1, cost_cents=800)
+    assert at_floor.margin_percent is not None and at_floor.margin_percent >= 30.0
+    assert below_floor.margin_percent is not None and below_floor.margin_percent < 30.0
+
+
+def test_minimum_price_without_a_cost_is_unknown_not_zero() -> None:
+    """``NULL`` is not zero: no cost means no floor, so the caller must skip (``NO_COST``)."""
+    assert pricing.minimum_price_for_margin(30.0, cost_cents=None) is None
+
+
+def test_minimum_price_at_a_zero_target_is_the_break_even_region() -> None:
+    floor = pricing.minimum_price_for_margin(0, cost_cents=800)
+    assert floor is not None and floor > 0
+    at_floor = pricing.compute_margin(floor, cost_cents=800)
+    assert at_floor.margin_percent is not None and at_floor.margin_percent >= 0.0
+    assert (at_floor.net_profit_cents or 0) >= 0
+
+
+def test_minimum_price_is_none_when_fees_leave_nothing_to_keep() -> None:
+    """A 100% final value fee means no price can reach any margin — the floor is ``None``."""
+    defaults = {**pricing.default_margin_defaults(), "final_value_fee_percent": 100.0}
+    assert pricing.minimum_price_for_margin(10.0, cost_cents=800, defaults=defaults) is None
+
+
+def test_minimum_price_follows_the_item_postage_and_ad_rate() -> None:
+    """A dearer parcel or an ad rate raises the floor (the same inputs the row's margin uses)."""
+    base = pricing.minimum_price_for_margin(20.0, cost_cents=800)
+    tracked = pricing.minimum_price_for_margin(20.0, cost_cents=800, postage_preset="tracked")
+    advertised = pricing.minimum_price_for_margin(20.0, cost_cents=800, ad_rate_pct=5.0)
+    assert base is not None and tracked is not None and advertised is not None
+    assert tracked > base
+    assert advertised > base

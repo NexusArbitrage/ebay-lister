@@ -580,6 +580,7 @@ def build_offer_payload(
     policies: ResolvedPolicies,
     *,
     settings: Settings | None = None,
+    price_cents: int | None = None,
 ) -> dict[str, Any]:
     """The ``Offer`` for stage 2 (``bulkCreateOffer``): fixed price, qty 1, cached policies.
 
@@ -587,9 +588,13 @@ def build_offer_payload(
     marketplace's own currency, the category is a leaf id, the description is non-empty and
     ``merchantLocationKey`` appears only when a location is configured (an empty string makes
     eBay reject the *whole* bulk call, and the field is optional).
+
+    ``price_cents`` is an optional override for callers that must send a price the product does
+    not store yet (the stale-stock refresh sends the markdown-then-floor price *before* it is
+    persisted, so a rejected ``PUT`` never leaves a price in our rows that eBay refused).
     """
     resolved = settings or get_settings()
-    price = money_value(product.price_cents)
+    price = money_value(product.price_cents if price_cents is None else price_cents)
     payload: dict[str, Any] = {
         "sku": require_sku(product),
         "marketplaceId": resolved.ebay_marketplace_id,

@@ -24,6 +24,7 @@ import type {
   InventoryCounts,
   InventoryDetail,
   InventoryItem,
+  InventoryRefreshRequest,
   InventorySort,
   InventoryState,
   InventoryUpdatePayload,
@@ -35,6 +36,10 @@ import { DispatchPickList } from "../components/inventory/DispatchPickList";
 import { EndListingDialog } from "../components/inventory/EndListingDialog";
 import { InventoryKpiBar } from "../components/inventory/InventoryKpiBar";
 import { InventoryTable } from "../components/inventory/InventoryTable";
+import {
+  RefreshListingsDialog,
+  type RefreshTarget,
+} from "../components/inventory/RefreshListingsDialog";
 import { useStorageBins } from "../hooks/useStorageBins";
 
 const PAGE_SIZE = 25;
@@ -42,6 +47,17 @@ const SEARCH_DEBOUNCE_MS = 300;
 //: The bin filter's sentinel for "has no bin", so the dropdown needs no second control.
 const UNASSIGNED_FILTER = "__UNASSIGNED__";
 const BIN_LIST_ID = "inventory-bin-options";
+
+//: Server-side stale chips (``?stale_days=``): LIVE listings at least this old, counted from
+//: the last publish or refresh. ``0`` means "any age" (no filter).
+const STALE_CHIPS: { value: number; label: string }[] = [
+  { value: 0, label: "Any age" },
+  { value: 30, label: "30d+" },
+  { value: 60, label: "60d+" },
+  { value: 90, label: "90d+" },
+];
+//: The batch the page-level button targets when no stale chip is active.
+const DEFAULT_STALE_DAYS = 30;
 
 const EMPTY_COUNTS: InventoryCounts = {
   total: 0,
@@ -74,6 +90,7 @@ const SORT_OPTIONS: { value: InventorySort; label: string }[] = [
   { value: "quantity", label: "Stock low→high" },
   { value: "sku", label: "SKU" },
   { value: "bin", label: "Bin (shelf order)" },
+  { value: "stale", label: "Stalest first" },
 ];
 
 const STATE_OPTIONS: { value: InventoryState | "ALL"; label: string }[] = [
@@ -100,6 +117,7 @@ export function InventoryPage() {
   const [search, setSearch] = useState("");
   const [state, setState] = useState<InventoryState | "ALL">("ALL");
   const [binFilter, setBinFilter] = useState<string>("");
+  const [staleDays, setStaleDays] = useState(0);
   const [sort, setSort] = useState<InventorySort>("updated");
 
   const [busyId, setBusyId] = useState<number | null>(null);
@@ -118,6 +136,11 @@ export function InventoryPage() {
   const [endTarget, setEndTarget] = useState<InventoryItem | null>(null);
   const [endBusy, setEndBusy] = useState(false);
   const [endError, setEndError] = useState<string | null>(null);
+
+  // End & recreate: the dialog previews the 0-call estimate; this holds what it will act on.
+  const [refreshTarget, setRefreshTarget] = useState<RefreshTarget | null>(null);
+  const [refreshBusy, setRefreshBusy] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
 
   const reload = useCallback(() => setReloadToken((token) => token + 1), []);
 
@@ -141,6 +164,7 @@ export function InventoryPage() {
         state,
         storageBin: binFilter && binFilter !== UNASSIGNED_FILTER ? binFilter : undefined,
         hasBin: binFilter === UNASSIGNED_FILTER ? false : undefined,
+        staleDays: staleDays > 0 ? staleDays : undefined,
         sort,
       })
       .then((result) => {
@@ -164,7 +188,7 @@ export function InventoryPage() {
     return () => {
       active = false;
     };
-  }, [page, search, state, binFilter, sort, reloadToken]);
+  }, [page, search, state, binFilter, staleDays, sort, reloadToken]);
 
   const inlineUpdate = async (item: InventoryItem, patch: InventoryUpdatePayload) => {
     setBusyId(item.product_id);
@@ -290,6 +314,61 @@ export function InventoryPage() {
     }
   };
 
+  const openRefreshForItem = (item: InventoryItem) => {
+    setRefreshError(null);
+    setRefreshTarget({
+      productIds: [item.product_id],
+      label: `${item.title || item.sku_code} · ${item.sku_code}${
+        item.refresh_pending ? " (finishing an interrupted refresh)" : ""
+      }`,
+    });
+  };
+
+  const openRefreshForStale = () => {
+    const days = staleDays > 0 ? staleDays : DEFAULT_STALE_DAYS;
+    setRefreshError(null);
+    setRefreshTarget({
+      staleDays: days,
+      label: `Every live listing at least ${days} days old (stalest first, up to 25 per run).`,
+    });
+  };
+
+  /** Execute the refresh the dialog quoted: withdraw → reprice → republish, then report it. */
+  const confirmRefresh = async (payload: InventoryRefreshRequest) => {
+    setRefreshBusy(true);
+    setRefreshError(null);
+    setMessage(null);
+    try {
+      const response = await inventoryApi.refresh(payload);
+      const notes: string[] = [];
+      if (response.skipped > 0) notes.push(`${response.skipped} skipped`);
+      if (response.failed > 0) {
+        const failures = response.rows
+          .filter((row) => row.outcome === "FAILED")
+          .map((row) => `${row.sku_code} (${row.code ?? "failed"})`);
+        notes.push(`${response.failed} failed: ${failures.join(", ")}`);
+      }
+      const belowFloor = response.rows.filter(
+        (row) => row.outcome === "REFRESHED" && row.below_floor,
+      );
+      if (belowFloor.length > 0) {
+        notes.push(`${belowFloor.length} relisted at an already-below-floor price`);
+      }
+      setRefreshTarget(null);
+      setMessage({
+        tone: response.failed > 0 ? "error" : "ok",
+        text: `Refreshed ${response.refreshed} listing(s) in ${response.ebay_calls} eBay call(s)${
+          notes.length > 0 ? ` — ${notes.join("; ")}` : ""
+        }.`,
+      });
+      reload();
+    } catch (error) {
+      setRefreshError(errorMessage(error));
+    } finally {
+      setRefreshBusy(false);
+    }
+  };
+
   const onSaved = (item: InventoryDetail, ebayCalls: number) => {
     setMessage({
       tone: "ok",
@@ -396,6 +475,40 @@ export function InventoryPage() {
             </option>
           ))}
         </select>
+        <div
+          className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-1"
+          role="group"
+          aria-label="Filter by listing age"
+        >
+          {STALE_CHIPS.map((chip) => (
+            <button
+              key={chip.value}
+              type="button"
+              onClick={() => {
+                setStaleDays(chip.value);
+                // The stale filter is LIVE-only on the server: a stale chip plus "Ended" would
+                // always be empty, so selecting an age resets the state filter to All.
+                if (chip.value > 0) setState("ALL");
+                setPage(1);
+              }}
+              className={`rounded-md px-2 py-1 text-xs font-medium ${
+                staleDays === chip.value
+                  ? "bg-brand-600 text-white"
+                  : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              {chip.label}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={openRefreshForStale}
+          title="Withdraw, optionally reprice and republish stale listings so they look newly listed"
+          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+        >
+          End &amp; recreate {staleDays > 0 ? `${staleDays}d+` : `${DEFAULT_STALE_DAYS}d+`} stale…
+        </button>
       </section>
 
       {/* One options list shared by the bulk bar and every inline bin cell in the table. */}
@@ -492,6 +605,7 @@ export function InventoryPage() {
               setEndError(null);
               setEndTarget(item);
             }}
+            onRefresh={openRefreshForItem}
           />
         )}
       </section>
@@ -533,6 +647,7 @@ export function InventoryPage() {
           setEndError(null);
           setEndTarget(item);
         }}
+        onRefresh={openRefreshForItem}
       />
 
       {endTarget ? (
@@ -545,6 +660,20 @@ export function InventoryPage() {
             setEndError(null);
           }}
           onConfirm={() => void confirmEnd()}
+        />
+      ) : null}
+
+      {refreshTarget ? (
+        <RefreshListingsDialog
+          target={refreshTarget}
+          items={items}
+          busy={refreshBusy}
+          error={refreshError}
+          onCancel={() => {
+            setRefreshTarget(null);
+            setRefreshError(null);
+          }}
+          onConfirm={(payload) => void confirmRefresh(payload)}
         />
       ) : null}
     </>

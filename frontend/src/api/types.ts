@@ -1210,7 +1210,8 @@ export type InventorySort =
   | "price"
   | "quantity"
   | "sku"
-  | "bin";
+  | "bin"
+  | "stale";
 
 
 /** KPI bar numbers: the whole catalogue, not the current page or filter. */
@@ -1274,6 +1275,17 @@ export interface InventoryItem {
   last_synced_at: string | null;
   last_sync_error: string | null;
   updated_at: string;
+
+  /** Day-0 of the stale clock: `COALESCE(refreshed_at, published_at)` (P7). */
+  stale_since: string | null;
+  /** Whole days since `stale_since`; `null` when the row was never listed. */
+  stale_days: number | null;
+  refreshed_at: string | null;
+  refresh_count: number;
+  /** The listing id the most recent refresh withdrew. */
+  previous_listing_id: string | null;
+  /** `true` when a refresh withdrew the offer and never republished it — resumable. */
+  refresh_pending: boolean;
 
   photo_count: number;
   primary_photo_id: number | null;
@@ -1348,6 +1360,107 @@ export interface InventorySyncResponse {
   finished_at: string;
   orders_error: string | null;
   errors: string[];
+}
+
+/* ------------------------------------------------------------------------- *
+ * Stale stock end & recreate — `POST /inventory/refresh[/estimate]` (P7)
+ *
+ * `estimate` is pure arithmetic (**0 eBay calls**): withdraw 1 + reprice 0|1 + publish ⌈N/25⌉
+ * (+ ad ⌈promoted/25⌉). `refresh` executes exactly that plan, committing after every stage.
+ * ------------------------------------------------------------------------- */
+
+/** Body of both refresh routes: explicit ids (≤ 25) or `stale_days` auto-targeting. */
+export interface InventoryRefreshRequest {
+  product_ids?: number[];
+  /** Auto-target LIVE listings at least this many days stale (server-side selection). */
+  stale_days?: number;
+  /** Price cut applied on relist, 0–90% (0 keeps the current price). */
+  markdown_pct?: number;
+  /**
+   * Optional minimum margin % the markdown may not cross; `null` = no floor and `0` = "not
+   * below break-even". Only read when `markdown_pct > 0`, so a plain recreate never needs a COGS.
+   */
+  min_margin_pct?: number | null;
+}
+
+/** One product in the 0-call estimate. */
+export interface InventoryRefreshEstimateItem {
+  product_id: number;
+  sku_code: string;
+  title: string | null;
+  eligible: boolean;
+  /** Why the row would be skipped (`NO_COST`, `OPEN_ORDER`, `STATUS_LOCKED`, …). */
+  code: string | null;
+  message: string | null;
+  stale_days: number | null;
+  current_price_cents: number | null;
+  /** The price that would be sent (markdown applied, margin floor respected). */
+  price_cents: number | null;
+  floor_price_cents: number | null;
+  below_floor: boolean;
+  needs_withdraw: boolean;
+  needs_update: boolean;
+  /** Withdraw + update calls attributable to this item (the publish chunk is pooled). */
+  calls: number;
+  warnings: string[];
+}
+
+export interface InventoryRefreshEstimate {
+  marketplace_id: string;
+  stale_days: number | null;
+  markdown_pct: number;
+  min_margin_pct: number | null;
+  items: InventoryRefreshEstimateItem[];
+  eligible: number;
+  skipped: number;
+  /** Stale rows beyond the 25-item batch cap that this run would not touch. */
+  overflow: number;
+  withdraw_calls: number;
+  update_calls: number;
+  publish_calls: number;
+  ad_calls: number;
+  ebay_calls: number;
+  chunk_size: number;
+  /** Why the ad stage would do nothing (`DISABLED` / `NOT_LINKED` / `SCOPE_MISSING`). */
+  ad_reason: string | null;
+}
+
+export type InventoryRefreshOutcome = "REFRESHED" | "SKIPPED" | "FAILED";
+
+/** What happened to one product in an executed refresh. */
+export interface InventoryRefreshRow {
+  product_id: number;
+  sku_code: string;
+  title: string | null;
+  outcome: InventoryRefreshOutcome;
+  code: string | null;
+  message: string | null;
+  stale_days: number | null;
+  current_price_cents: number | null;
+  price_cents: number | null;
+  floor_price_cents: number | null;
+  below_floor: boolean;
+  previous_listing_id: string | null;
+  listing_id: string | null;
+  refreshed_at: string | null;
+  refresh_count: number | null;
+  warnings: string[];
+}
+
+/** Result of `POST /inventory/refresh`: one row per requested product plus the calls spent. */
+export interface InventoryRefreshResponse {
+  marketplace_id: string;
+  markdown_pct: number;
+  min_margin_pct: number | null;
+  stale_days: number | null;
+  rows: InventoryRefreshRow[];
+  refreshed: number;
+  skipped: number;
+  failed: number;
+  ebay_calls: number;
+  started_at: string;
+  finished_at: string;
+  ad_summary: Record<string, unknown> | null;
 }
 
 /* ------------------------------------------------------------------------- *

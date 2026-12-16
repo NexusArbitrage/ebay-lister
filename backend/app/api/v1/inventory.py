@@ -11,7 +11,9 @@ Two halves, and the split is what keeps the eBay bill small:
 
 Route order matters: ``/inventory/sync`` is declared before ``/inventory/{product_id}`` so the
 literal path is never parsed as a product id. The dispatch routes (the pick list, 0 eBay calls)
-sit in the same block for exactly that reason.
+and the stale-stock refresh routes (``/inventory/refresh``, ``/inventory/refresh/estimate``) sit
+in the same block for exactly that reason: ``/inventory/refresh`` must never be parsed as
+``product_id="refresh"``.
 """
 
 from __future__ import annotations
@@ -33,11 +35,16 @@ from app.schemas.inventory import (
     InventoryEndResponse,
     InventoryItemRead,
     InventoryPage,
+    InventoryRefreshEstimate,
+    InventoryRefreshEstimateItem,
+    InventoryRefreshRequest,
+    InventoryRefreshResponse,
+    InventoryRefreshRow,
     InventorySyncResponse,
     InventoryUpdate,
 )
 from app.schemas.photo import PhotoRead
-from app.services import dispatch_service, inventory_service, listing_service
+from app.services import dispatch_service, inventory_refresh, inventory_service, listing_service
 from app.services.ebay import marketing
 from app.services.inventory_sync import SyncOutcome, sync_inventory
 
@@ -50,6 +57,10 @@ BinQuery = Annotated[
     str | None, Query(description="Exact storage bin (trimmed, case-insensitive)")
 ]
 HasBinQuery = Annotated[bool | None, Query(description="true=has a bin, false=unassigned")]
+StaleDaysQuery = Annotated[
+    int | None,
+    Query(ge=1, le=3650, description="Only LIVE listings at least this many days stale"),
+]
 StateFilter = Literal["ALL", "LIVE", "OUT_OF_STOCK", "ENDED", "SOLD", "NOT_LISTED"]
 StateQuery = Annotated[StateFilter | None, Query(description="Derived listing state")]
 SortQuery = Annotated[str, Query(description=" | ".join(inventory_service.SORT_KEYS))]
@@ -135,6 +146,83 @@ def _pick_list(picks: dispatch_service.PickList) -> DispatchPickList:
     )
 
 
+def _refresh_estimate(plan: inventory_refresh.RefreshPlan) -> InventoryRefreshEstimate:
+    """The dry-run plan as the JSON the dialog previews (0 calls, one row per candidate)."""
+    return InventoryRefreshEstimate(
+        marketplace_id=plan.marketplace_id,
+        stale_days=plan.stale_days,
+        markdown_pct=plan.markdown_pct,
+        min_margin_pct=plan.min_margin_pct,
+        items=[
+            InventoryRefreshEstimateItem(
+                product_id=item.product_id,
+                sku_code=item.sku_code,
+                title=item.title,
+                eligible=item.eligible,
+                code=item.code,
+                message=item.message,
+                stale_days=item.stale_days,
+                current_price_cents=item.current_price_cents,
+                price_cents=item.price_cents,
+                floor_price_cents=item.floor_price_cents,
+                below_floor=item.below_floor,
+                needs_withdraw=item.needs_withdraw,
+                needs_update=item.needs_update,
+                calls=item.calls,
+                warnings=list(item.warnings),
+            )
+            for item in plan.items
+        ],
+        eligible=plan.eligible,
+        skipped=plan.skipped,
+        overflow=plan.overflow,
+        withdraw_calls=plan.withdraw_calls,
+        update_calls=plan.update_calls,
+        publish_calls=plan.publish_calls,
+        ad_calls=plan.ad_calls,
+        ebay_calls=plan.ebay_calls,
+        chunk_size=plan.chunk_size,
+        ad_reason=plan.ad_reason,
+    )
+
+
+def _refresh_response(outcome: inventory_refresh.RefreshOutcome) -> InventoryRefreshResponse:
+    return InventoryRefreshResponse(
+        marketplace_id=outcome.marketplace_id,
+        markdown_pct=outcome.markdown_pct,
+        min_margin_pct=outcome.min_margin_pct,
+        stale_days=outcome.stale_days,
+        rows=[
+            InventoryRefreshRow(
+                product_id=row.product_id,
+                sku_code=row.sku_code,
+                title=row.title,
+                outcome=row.outcome,
+                code=row.code,
+                message=row.message,
+                stale_days=row.stale_days,
+                current_price_cents=row.current_price_cents,
+                price_cents=row.price_cents,
+                floor_price_cents=row.floor_price_cents,
+                below_floor=row.below_floor,
+                previous_listing_id=row.previous_listing_id,
+                listing_id=row.listing_id,
+                refreshed_at=row.refreshed_at,
+                refresh_count=row.refresh_count,
+                warnings=list(row.warnings),
+            )
+            for row in outcome.rows
+        ],
+        refreshed=outcome.refreshed,
+        skipped=outcome.skipped,
+        failed=outcome.failed,
+        ebay_calls=outcome.ebay_calls,
+        started_at=outcome.started_at,
+        finished_at=outcome.finished_at,
+        ad_summary=outcome.ad_summary,
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Reads
 # --------------------------------------------------------------------------- #
@@ -151,6 +239,7 @@ def list_inventory(
     state: StateQuery = None,
     storage_bin: BinQuery = None,
     has_bin: HasBinQuery = None,
+    stale_days: StaleDaysQuery = None,
     sort: SortQuery = inventory_service.DEFAULT_SORT,
     page: PageQuery = 1,
     page_size: PageSizeQuery = inventory_service.DEFAULT_PAGE_SIZE,
@@ -162,6 +251,7 @@ def list_inventory(
         state=state,
         storage_bin=storage_bin,
         has_bin=has_bin,
+        stale_days=stale_days,
         sort=sort,
         page=page,
         page_size=page_size,
@@ -239,6 +329,77 @@ def pick_dispatch_unit(unit_id: int, db: DbSession) -> DispatchPickResponse:
     return DispatchPickResponse(
         item=item, already_picked=picked.already_picked, remaining=remaining
     )
+
+
+@router.post(
+    "/inventory/refresh/estimate",
+    response_model=InventoryRefreshEstimate,
+    summary="Price a stale-stock refresh (0 eBay calls)",
+    responses={
+        422: {
+            "description": (
+                "No targets, more than 25 explicit ids, invalid stale_days or markdown percentage"
+            )
+        },
+    },
+)
+def estimate_refresh(
+    payload: InventoryRefreshRequest,
+    db: DbSession,
+    settings: SettingsDep,
+    client: EbayClientDep,
+) -> InventoryRefreshEstimate:
+    """What a refresh *would* do and cost, without spending a call.
+
+    The ``client`` dependency is only read for ``has_marketing_scope`` (the ad guardrail); no
+    request goes out, so a page can re-estimate on every keystroke of the markdown field.
+    """
+    plan = inventory_refresh.plan_refresh(
+        db,
+        product_ids=payload.product_ids,
+        stale_days=payload.stale_days,
+        markdown_pct=payload.markdown_pct,
+        min_margin_pct=payload.min_margin_pct,
+        settings=settings,
+        client=client,
+    )
+    return _refresh_estimate(plan)
+
+
+@router.post(
+    "/inventory/refresh",
+    response_model=InventoryRefreshResponse,
+    summary="End & recreate stale listings: withdraw → reprice (PUT) → republish",
+    responses={
+        422: {
+            "description": (
+                "No targets, more than 25 explicit ids, invalid stale_days or markdown percentage"
+            )
+        },
+    },
+)
+def refresh_listings(
+    payload: InventoryRefreshRequest,
+    db: DbSession,
+    settings: SettingsDep,
+    client: EbayClientDep,
+) -> InventoryRefreshResponse:
+    """Withdraw each target's offer, ``PUT`` the new price, then republish the same offer.
+
+    Costs ``1 + (0|1) + ⌈N/25⌉`` calls per item (plus ``⌈promoted/25⌉`` for ads). Every stage
+    commits before the next starts, so a mid-batch failure leaves each row describing eBay's
+    real state; a failure after the withdraw is recorded as ``ENDED`` and stays resumable.
+    """
+    outcome = inventory_refresh.refresh_listings(
+        db,
+        client=client,
+        product_ids=payload.product_ids,
+        stale_days=payload.stale_days,
+        markdown_pct=payload.markdown_pct,
+        min_margin_pct=payload.min_margin_pct,
+        settings=settings,
+    )
+    return _refresh_response(outcome)
 
 
 @router.get(

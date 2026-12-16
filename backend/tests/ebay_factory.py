@@ -265,6 +265,25 @@ OFFER_NOT_FOUND_ERROR: dict[str, Any] = {
     "message": "Offer not found.",
 }
 
+#: eBay's answer to a price-changing ``PUT /offer/{offerId}`` on a **live** offer: the offer is
+#: published, so it must be withdrawn before it is repriced. This is the hard reason the stock
+#: refresh withdraws first and reprices second.
+OFFER_LIVE_UPDATE_ERROR: dict[str, Any] = {
+    "errorId": 25109,
+    "domain": "API_INVENTORY",
+    "category": "REQUEST",
+    "message": "This offer is published; withdraw it before changing its price.",
+}
+
+#: eBay's answer to ``bulk_publish_offer`` for an offer that is already live: an offer is either
+#: unpublished or published, never published twice.
+OFFER_ALREADY_PUBLISHED_ERROR: dict[str, Any] = {
+    "errorId": 25010,
+    "domain": "API_INVENTORY",
+    "category": "REQUEST",
+    "message": "The offer is already published.",
+}
+
 #: The per-item rejection Sell Marketing's bulk ad endpoints put inside ``responses[]``.
 AD_ITEM_ERROR: dict[str, Any] = {
     "errorId": 35002,
@@ -361,6 +380,23 @@ class FakeEbay:
     rejected_price_quantity_skus: set[str] = field(default_factory=set)
     #: When set, ``withdraw`` answers with this status.
     withdraw_failure_status: int | None = None
+    #: Offer ids this fake has published and not yet withdrawn: ``_publish`` adds, ``_withdraw``
+    #: removes. A second ``bulk_publish_offer`` of a live offer is refused (``25010``), exactly
+    #: as eBay does — an offer is either unpublished or published.
+    live_offers: set[str] = field(default_factory=set)
+    #: offerId → the listing id its current live listing has. ``_publish`` writes it, ``_withdraw``
+    #: pops it and answers with it; a republish gets ``LISTING-{offerId}-2``, a third ``-3``, …
+    live_listings: dict[str, str] = field(default_factory=dict)
+    #: offerId → how many times this fake has published it (1-based).
+    publish_counts: dict[str, int] = field(default_factory=dict)
+    #: offerId → the price (``"24.50"``) the offer was created — or last repriced — with.
+    offer_prices: dict[str, str] = field(default_factory=dict)
+    #: When True, a ``PUT`` that changes the price of a LIVE offer is refused (``25109``): the
+    #: refresh must withdraw before it reprices. Opt-in because the inventory drawer's content
+    #: edit legitimately ``PUT``s a live offer (copy and price together) in existing tests.
+    enforce_withdraw_before_repricing: bool = False
+    #: Offer ids whose price-changing ``PUT`` was refused by the rule above.
+    rejected_offer_updates: list[str] = field(default_factory=list)
 
     # --- Promoted Listings (Sell Marketing, P6) -------------------------- #
     #: Campaign rows ``GET /ad_campaign`` and ``GET /ad_campaign/{id}`` serve. A POST appends
@@ -400,6 +436,15 @@ class FakeEbay:
     def bulk_call_count(self) -> int:
         """Bulk stage calls only (token exchanges excluded) — the ledger's own metric."""
         return self.count(INVENTORY_PATH) + self.count(OFFER_PATH) + self.count(PUBLISH_PATH)
+
+    @property
+    def call_log(self) -> list[str]:
+        """Every request in arrival order as ``"METHOD /path"`` — for call-order assertions.
+
+        Token exchanges are included: a test that asserts "withdraw before PUT before publish"
+        filters this list (or takes a slice of it), and the order is the same order eBay saw.
+        """
+        return [f"{request.method} {request.url.path}" for request in self.requests]
 
     def bodies_for(self, suffix: str) -> list[dict[str, Any]]:
         """Decoded JSON bodies of every request to ``suffix``."""
@@ -626,7 +671,13 @@ class FakeEbay:
             elif sku in self.rejected_offer_skus:
                 responses.append({"statusCode": 400, "sku": sku, "errors": [ITEM_ERROR]})
             else:
-                responses.append({"statusCode": 200, "sku": sku, "offerId": f"OFFER-{sku}"})
+                offer_id = f"OFFER-{sku}"
+                price = str(
+                    ((offer.get("pricingSummary") or {}).get("price") or {}).get("value") or ""
+                ).strip()
+                if price:
+                    self.offer_prices[offer_id] = price
+                responses.append({"statusCode": 200, "sku": sku, "offerId": offer_id})
         return httpx.Response(200, json={"responses": responses})
 
     def _offer_lookup(self, request: httpx.Request) -> httpx.Response:
@@ -667,8 +718,28 @@ class FakeEbay:
 
 
     def _offer_update(self, path: str, body: dict[str, Any]) -> httpx.Response:
-        """``PUT /sell/inventory/v1/offer/{offerId}`` — eBay answers ``204`` with no body."""
+        """``PUT /sell/inventory/v1/offer/{offerId}`` — eBay answers ``204`` with no body.
+
+        With ``enforce_withdraw_before_repricing`` on, a price change on a *live* offer is
+        refused (``25109``): the offer has to be withdrawn first, which is the invariant the
+        stock refresh is built around. A content-only replace of a live offer still succeeds.
+        """
         offer_id = path.rsplit("/", 1)[-1]
+        price = str(
+            ((body.get("pricingSummary") or {}).get("price") or {}).get("value") or ""
+        ).strip()
+        current = self.offer_prices.get(offer_id)
+        if (
+            self.enforce_withdraw_before_repricing
+            and offer_id in self.live_offers
+            and price
+            and current is not None
+            and price != current
+        ):
+            self.rejected_offer_updates.append(offer_id)
+            return httpx.Response(400, json={"errors": [OFFER_LIVE_UPDATE_ERROR]})
+        if price:
+            self.offer_prices[offer_id] = price
         self.updated_offers.append({"offerId": offer_id, **body})
         return httpx.Response(204)
 
@@ -720,7 +791,9 @@ class FakeEbay:
             )
         offer_id = path.split("/")[-2]
         self.withdrawn_offers.append(offer_id)
-        return httpx.Response(200, json={"listingId": f"LISTING-{offer_id}"})
+        listing_id = self.live_listings.pop(offer_id, f"LISTING-{offer_id}")
+        self.live_offers.discard(offer_id)
+        return httpx.Response(200, json={"listingId": listing_id})
 
     def _browse(self) -> httpx.Response:
         """``GET /buy/browse/v1/item_summary/search`` — live asking prices only (P5)."""
@@ -1046,14 +1119,31 @@ class FakeEbay:
         ]
 
     def _publish(self, body: dict[str, Any]) -> httpx.Response:
+        """``bulk_publish_offer`` — a first publish is ``LISTING-{offerId}``, a republish adds
+        ``-2`` (``-3``, …). publishing an offer that is already live is refused."""
         responses = []
         for entry in body.get("requests", []):
             offer_id = str(entry.get("offerId") or "")
             if offer_id in self.rejected_publish_offer_ids:
                 responses.append({"statusCode": 400, "offerId": offer_id, "errors": [ITEM_ERROR]})
-            else:
+            elif offer_id in self.live_offers:
                 responses.append(
-                    {"statusCode": 200, "offerId": offer_id, "listingId": f"LISTING-{offer_id}"}
+                    {
+                        "statusCode": 400,
+                        "offerId": offer_id,
+                        "errors": [OFFER_ALREADY_PUBLISHED_ERROR],
+                    }
+                )
+            else:
+                count = self.publish_counts.get(offer_id, 0) + 1
+                self.publish_counts[offer_id] = count
+                listing_id = (
+                    f"LISTING-{offer_id}" if count == 1 else f"LISTING-{offer_id}-{count}"
+                )
+                self.live_offers.add(offer_id)
+                self.live_listings[offer_id] = listing_id
+                responses.append(
+                    {"statusCode": 200, "offerId": offer_id, "listingId": listing_id}
                 )
         return httpx.Response(200, json={"responses": responses})
 

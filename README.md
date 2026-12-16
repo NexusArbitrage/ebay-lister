@@ -237,10 +237,12 @@ data/
 
 | Method | Path | Purpose | eBay calls |
 |---|---|---|---|
-| GET | `/api/v1/inventory` | `?q=&state=&storage_bin=&has_bin=&sort=&page=&page_size=` → rows + KPI counts for every derived state (`sort=bin` = natural shelf order, unassigned last) | 0 |
+| GET | `/api/v1/inventory` | `?q=&state=&storage_bin=&has_bin=&stale_days=&sort=&page=&page_size=` → rows + KPI counts for every derived state (`sort=bin` = natural shelf order, unassigned last; `sort=stale` = stalest first; `stale_days=` keeps only `LIVE` listings at least that old) | 0 |
 | GET | `/api/v1/inventory/{product_id}` | one row plus its listing photos (the drawer) | 0 |
 | PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → inventory item + offer; `storage_bin`/`cost_cents`/`postage_cost_cents`/`ad_rate_pct` are local data → nothing sent | 1, 2 or 0 |
 | POST | `/api/v1/inventory/{product_id}/end` | withdraw the offer; product → `ENDED` with an audit row (`409` when already ended/sold) | 1 |
+| POST | `/api/v1/inventory/refresh/estimate` | `{product_ids? (≤ 25), stale_days?, markdown_pct?, min_margin_pct?}` → per-item plan (`needs_withdraw`, `needs_update`, `price_cents`, `floor_price_cents`, `below_floor`, skip `code`) plus `withdraw_calls`/`update_calls`/`publish_calls`/`ad_calls`/`ebay_calls`; the plan the execute call runs, priced **before** anything is spent | 0 |
+| POST | `/api/v1/inventory/refresh` | end & recreate stale stock: withdraw each offer → `PUT` the (optionally marked-down) price → `bulk_publish_offer` the same offers, committing after every stage; `422 NO_REFRESH_TARGETS` / `TOO_MANY_REFRESH_ITEMS` | `N_withdraw + N_reprice + ⌈N/25⌉` (+ `⌈promoted/25⌉` ads) |
 | POST | `/api/v1/inventory/{product_id}/ad` | apply the resolved Promoted Listings rate to a live listing → `{item, ad, outcome, code, message, ebay_calls}`; skips/refusals are typed `409` (`NO_RATE`, `RATE_ZERO`, `NO_LISTING_ID`, `STATUS_LOCKED`, `AD_CAMPAIGN_NOT_CONFIGURED`, `MARKETING_SCOPE_MISSING`) | 1 (0 on a skip) |
 | DELETE | `/api/v1/inventory/{product_id}/ad` | remove the listing's ad by inventory reference (`product_listings.ad_status` → `REMOVED`); `409 NO_AD` when nothing is on record | 1 (0 on a skip) |
 | POST | `/api/v1/inventory/{product_id}/ads/sync` | read `adId` / bid % / status back from eBay and mirror them locally | 1 |
@@ -709,6 +711,75 @@ recorded on the worker's status instead of killing the thread.
 * Status changes that come from eBay (`SOLD`, `ENDED`, a listing that turns out to be live) are
   appended to `product_status_history` with `actor=EBAY`.
 
+### Stale stock end & recreate (search refresh, P7)
+
+eBay sorts search results by "newly listed", so a tee that has sat unsold for weeks drifts down
+the results pages. The refresh that keeps every photo, aspect and offer id intact is to
+**withdraw the offer and publish it again**: same `offerId`, same SKU, same inventory item, a new
+`listingId` and a fresh "listed" timestamp. `app/services/inventory_refresh.py` is the whole
+feature; the `/inventory` page reaches it through `POST /inventory/refresh/estimate` (0 calls)
+and `POST /inventory/refresh`.
+
+| Stage | Call | When it is spent |
+|---|---|---|
+| 1 | `POST /offer/{offerId}/withdraw` | always — **except** when resuming a row that already withdrew |
+| 2 | `PUT /offer/{offerId}` | only when the price changes (markdown applied, or the price differs) |
+| 3 | `POST /bulk_publish_offer` | `⌈N/25⌉` for the batch |
+| 4 | `POST /ad_campaign/{id}/bulk_create_ads_by_inventory_reference` | only when a campaign is linked, auto-advertise is on and an item resolves to a 2%+ rate; **never fatal** |
+
+So one item costs `1 (+1) + ⌈N/25⌉` calls — **25 items with a markdown cost 51 calls**, not 75.
+The estimate is the *same* plan the executor runs (`plan_refresh` is the only definition of the
+maths), and it spends **0** calls, so the dialog re-quotes on every keystroke.
+
+**Withdraw comes first because eBay requires it.** `PUT /offer/{offerId}` is refused while the
+offer is published (a live listing's price moves through `bulkUpdatePriceQuantity`), and
+`bulk_publish_offer` needs an unpublished offer. The refresh is repricing a listing that is
+about to be relisted, so stage 1 is not a nicety. The test fake enforces the same rule
+(`enforce_withdraw_before_repricing`: a price-changing `PUT` on a live offer answers `25109`), so
+"withdraw < PUT < publish" is proven in `fake.call_log` rather than assumed.
+
+**Optional markdown, optional floor — and a floor only exists to clamp a markdown.**
+`markdown_pct` (0–90) cuts the price with `pricing.discounted_price_cents` (Decimal,
+`ROUND_HALF_UP`, never below 1p). `min_margin_pct` is optional: `null` means "no floor", `0` means
+"never below break-even", and it is read **only** when `markdown_pct > 0` — so recreating a
+listing at today's price is one click with no COGS, and neither is a floor-less markdown. When
+both are set the floor is priced with `pricing.minimum_price_for_margin` — a binary search over
+whole pence on the same arithmetic `compute_margin` reports (so a 30% floor really shows ≥ 30.0%
+in the table) — and the markdown stops there. Worked example, seeded assumptions (12.8% + 30p,
+`small_parcel` postage cost 295p, no ad): cost 800p, price 3000p, markdown 60%, minimum margin
+45% → 60% off is 1200p, but the 45% floor is 2371p, so the listing is republished at **2371p**
+(31.00 → 23.71). A price that is *already* below the floor is **never raised**: no markdown is
+applied, no `PUT` is sent, the row is flagged `BELOW_FLOOR` and the listing is still relisted at
+today's price. In the dialog the minimum-margin field starts blank and is disabled until a
+markdown is typed, and it is sent as `min_margin_pct: null` while it stays blank or unused.
+(`target_margin_pct` is still accepted as an alias of `min_margin_pct` on the request.)
+
+**Stale clock and targeting.** `products.refreshed_at` (migration `0012_stock_refresh`) is Day-0
+of the stale clock: the age shown in the table and filtered on is
+`COALESCE(refreshed_at, published_at)`. `GET /inventory?stale_days=30` keeps **`LIVE` listings
+only** (an out-of-stock or ended row is not stock a refresh would act on), and the chips
+(Any age / 30d+ / 60d+ / 90d+) plus `sort=stale` are server-side because the table is paginated.
+`POST /inventory/refresh {"stale_days": 30}` auto-targets those rows, stalest first, capped at
+25 per run (`overflow` reports the rest). Explicit `product_ids` are capped at 25 as well.
+
+**Guardrails (0 calls, checked in this order):** `NOT_FOUND`, `STATUS_LOCKED` (a non-live,
+non-resumable status), `PUBLISH_IN_FLIGHT` (queued in an active publish run),
+`NO_OFFER`, `SOLD`, `ALREADY_ENDED`, `OUT_OF_STOCK` (quantity 0), `OPEN_ORDER` (an unpicked
+`dispatch_units` row — never end a parcel still owed to a buyer), `NO_PRICE` (no price = nothing
+to relist), `NO_COST` (**only** for `cost_cents = NULL` *with* `markdown_pct > 0` *and* a
+`min_margin_pct` set — NULL is not zero, so that one floor cannot be priced; clear the floor or
+add the cost). A listing without a cost therefore recreates cleanly at its current price, and a
+markdown without a floor does too. Skipped rows are reported per item and cost nothing.
+
+**Crash safety and resume.** Each stage commits before the next starts: after stage 1 the listing
+row is `CREATED` with the dead `ebay_listing_id` cleared (it moves to
+`products.previous_listing_id`) and the old ad state cleared (`ad_id = NULL`, `ad_status = ENDED`);
+stage 2 stores the new price only after eBay accepted the `PUT`; stage 3 writes the new
+`listing_id`, `refreshed_at` and `refresh_count`. A failure **after** the withdraw is recorded as
+`ENDED` with the offer id kept, so the inventory row shows `refresh_pending` and the next refresh
+resumes at stage 2 with **no second withdraw call** — whether the product status is `PUBLISHED`
+(a crash between stages) or `ENDED` (a failed republish).
+
 ### Smoke checklist
 
 | Check | Expected |
@@ -723,6 +794,11 @@ recorded on the worker's status instead of killing the thread.
 | `GET /inventory/dispatch` after a sync that saw an order | one row per order and SKU, `to_pick` summed, 0 eBay requests |
 | `POST /inventory/dispatch/{id}/pick` twice | second call is `200 already_picked=true` with the same `picked_at`, `remaining` drops once |
 | A row whose product has less stock than `to_pick` | `available` < `to_pick`, counted in `short`, shown red in the table |
+| `POST /inventory/refresh/estimate` on a live row | `200` with `eligible=1`, `ebay_calls=3` (with markdown) and **0** eBay requests recorded by the fake |
+| Refresh a live row that has no `cost_cents`, markdown `0` | one click: `eligible=1`, `ebay_calls=2`, price unchanged, no `NO_COST` — the margin field is disabled and sent as `null` |
+| `POST /inventory/refresh` with a markdown | `ebay_calls=3`, fake call log shows `withdraw → PUT → bulk_publish_offer`, the listing id becomes `…-2`, `refresh_count=1`, `previous_listing_id` is the old id |
+| Refresh whose republish is refused | row `FAILED PUBLISH_FAILED`, product `ENDED`, `refresh_pending=true`, offer id kept; the next refresh spends **1** call (publish only) and returns it to `LIVE` |
+| `GET /inventory?stale_days=30` | only `LIVE` rows at least 30 days old (an out-of-stock or ended row is excluded), 0 eBay requests |
 
 ## Database
 ## COGS, margin and eBay UK comps (ROADMAP P5)

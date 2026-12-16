@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from app.db.enums import AdStatus, OfferStatus, ProductStatus
 from app.schemas.common import BinStr, UtcDatetime
@@ -124,6 +124,17 @@ class InventoryItemRead(BaseModel):
     last_sync_error: str | None = None
     updated_at: UtcDatetime
 
+    # --- Stock refresh (stale clock) -------------------------------------- #
+    #: Day-0 of the stale clock: ``COALESCE(refreshed_at, published_at)`` and its age in days.
+    stale_since: UtcDatetime | None = None
+    stale_days: int | None = None
+    #: When the listing was last withdrawn and republished, how many times, and what it replaced.
+    refreshed_at: UtcDatetime | None = None
+    refresh_count: int = 0
+    previous_listing_id: str | None = None
+    #: ``True`` when a refresh withdrew the offer and never republished it — resumable.
+    refresh_pending: bool = False
+
     # --- Table helpers ---------------------------------------------------- #
     photo_count: int = 0
     primary_photo_id: int | None = None
@@ -183,6 +194,12 @@ class InventoryItemRead(BaseModel):
             last_synced_at=listing.last_synced_at if listing is not None else None,
             last_sync_error=listing.last_sync_error if listing is not None else None,
             updated_at=product.updated_at,
+            stale_since=row.stale_since,
+            stale_days=row.stale_days,
+            refreshed_at=product.refreshed_at,
+            refresh_count=int(product.refresh_count or 0),
+            previous_listing_id=product.previous_listing_id,
+            refresh_pending=row.refresh_pending,
             photo_count=photo_count,
             primary_photo_id=primary_photo_id,
         )
@@ -313,6 +330,127 @@ class InventorySyncResponse(BaseModel):
     #: Set when the order feed could not be read (a missing ``sell.fulfillment`` scope, say).
     orders_error: str | None = None
     errors: list[str] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- #
+# Stale stock end & recreate (P7)
+# --------------------------------------------------------------------------- #
+class InventoryRefreshRequest(BaseModel):
+    """Body of ``POST /api/v1/inventory/refresh`` and ``.../refresh/estimate``.
+
+    Either ``product_ids`` (explicit, capped at 25) or ``stale_days`` (every ``LIVE`` listing at
+    least that old, stalest first). ``markdown_pct`` re-prices the listing as part of the
+    refresh; ``min_margin_pct`` is the optional floor that markdown may not cross. The floor is
+    read **only** when ``markdown_pct > 0``: ``null`` (the default) means "no floor", and neither
+    a plain recreate nor a floor-less markdown needs a purchase cost.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    #: Products to refresh. Explicit ids may include a resumable ``ENDED`` row (a failed republish).
+    product_ids: list[int] | None = Field(
+        default=None, description="Products to refresh (at most 25)"
+    )
+    #: Auto-target ``LIVE`` listings at least this many days stale (server-side selection).
+    stale_days: Annotated[int | None, Field(ge=1, le=3650)] = None
+    #: Price cut applied on relist, 0–90% (0 keeps the current price).
+    markdown_pct: Annotated[float, Field(ge=0, le=90)] = 0.0
+    #: Optional margin floor (percent) that clamps the markdown; ``null`` = no floor and
+    #: ``0`` = "do not go below break-even" (both only read when ``markdown_pct > 0``).
+    #: ``target_margin_pct`` is accepted as an alias for callers that used the first name.
+    min_margin_pct: Annotated[
+        float | None,
+        Field(
+            ge=0,
+            le=90,
+            validation_alias=AliasChoices("min_margin_pct", "target_margin_pct"),
+            description="Optional margin floor %; null = no floor, only read with a markdown",
+        ),
+    ] = None
+
+
+class InventoryRefreshEstimateItem(BaseModel):
+    """One product in the dry-run estimate — what *would* happen, before any call."""
+
+    product_id: int
+    sku_code: str = ""
+    title: str | None = None
+    eligible: bool = False
+    #: Why the row would be skipped (``NO_COST``, ``OPEN_ORDER``, ``STATUS_LOCKED``, …).
+    code: str | None = None
+    message: str | None = None
+    stale_days: int | None = None
+    current_price_cents: int | None = None
+    #: The price that would be sent (markdown applied, margin floor respected).
+    price_cents: int | None = None
+    floor_price_cents: int | None = None
+    below_floor: bool = False
+    needs_withdraw: bool = False
+    needs_update: bool = False
+    #: Withdraw + update calls attributable to this item (the publish chunk is pooled).
+    calls: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+class InventoryRefreshEstimate(BaseModel):
+    """Result of ``POST /api/v1/inventory/refresh/estimate`` — **0 eBay calls**."""
+
+    marketplace_id: str
+    stale_days: int | None = None
+    markdown_pct: float = 0.0
+    min_margin_pct: float | None = None
+    items: list[InventoryRefreshEstimateItem] = Field(default_factory=list)
+    eligible: int = 0
+    skipped: int = 0
+    #: Stale items beyond the 25-item batch cap that this run would not touch.
+    overflow: int = 0
+    withdraw_calls: int = 0
+    update_calls: int = 0
+    publish_calls: int = 0
+    ad_calls: int = 0
+    ebay_calls: int = 0
+    chunk_size: int = 25
+    #: Why the ad stage would do nothing (``DISABLED`` / ``NOT_LINKED`` / ``SCOPE_MISSING``).
+    ad_reason: str | None = None
+
+
+class InventoryRefreshRow(BaseModel):
+    """What happened to one product in an executed refresh."""
+
+    product_id: int
+    sku_code: str = ""
+    title: str | None = None
+    outcome: Literal["REFRESHED", "SKIPPED", "FAILED"]
+    code: str | None = None
+    message: str | None = None
+    stale_days: int | None = None
+    current_price_cents: int | None = None
+    price_cents: int | None = None
+    floor_price_cents: int | None = None
+    below_floor: bool = False
+    #: The listing id this refresh withdrew, and the replacement eBay returned.
+    previous_listing_id: str | None = None
+    listing_id: str | None = None
+    refreshed_at: UtcDatetime | None = None
+    refresh_count: int | None = None
+    warnings: list[str] = Field(default_factory=list)
+
+
+class InventoryRefreshResponse(BaseModel):
+    """Result of ``POST /api/v1/inventory/refresh`` — one row per requested product."""
+
+    marketplace_id: str
+    markdown_pct: float = 0.0
+    min_margin_pct: float | None = None
+    stale_days: int | None = None
+    rows: list[InventoryRefreshRow] = Field(default_factory=list)
+    refreshed: int = 0
+    skipped: int = 0
+    failed: int = 0
+    ebay_calls: int = 0
+    started_at: UtcDatetime
+    finished_at: UtcDatetime
+    ad_summary: dict[str, Any] | None = None
 
 
 class DispatchPickRead(BaseModel):

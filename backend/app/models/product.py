@@ -101,6 +101,18 @@ class Product(Base):
     ebay_listing_id: Mapped[str | None] = mapped_column(sa.String(64))
     ebay_marketplace_id: Mapped[str | None] = mapped_column(sa.String(32))
 
+    # --- Stock refresh (P7: stale stock end & recreate) -------------------
+    #: When the listing was last withdrawn and republished on eBay — Day-0 of the stale clock
+    #: (``COALESCE(refreshed_at, published_at)``). ``NULL`` until the first refresh.
+    refreshed_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    #: How many successful refreshes this listing has had (migration 0012, default ``0``).
+    refresh_count: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    #: The ``listingId`` the most recent refresh withdrew, kept so the dead listing stays
+    #: traceable after ``ebay_listing_id`` moves to the replacement.
+    previous_listing_id: Mapped[str | None] = mapped_column(sa.String(64))
+
     # --- Lifecycle timestamps --------------------------------------------
     published_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     sold_at: Mapped[datetime | None] = mapped_column(sa.DateTime)

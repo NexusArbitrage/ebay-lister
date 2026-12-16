@@ -203,6 +203,8 @@ interface DetailDrawerProps {
   onClose: () => void;
   onSaved: (item: InventoryDetail, ebayCalls: number) => void;
   onEnd: (item: InventoryItem) => void;
+  /** Open the "End & recreate" dialog for this listing (withdraw → reprice → republish). */
+  onRefresh: (item: InventoryItem) => void;
 }
 
 type Busy = "save" | "sync" | "ad" | null;
@@ -229,7 +231,7 @@ function Field({
   );
 }
 
-export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawerProps) {
+export function DetailDrawer({ productId, onClose, onSaved, onEnd, onRefresh }: DetailDrawerProps) {
   const [detail, setDetail] = useState<InventoryDetail | null>(null);
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [busy, setBusy] = useState<Busy>(null);
@@ -387,6 +389,10 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
   }
 
   const live = detail?.state === "LIVE" || detail?.state === "OUT_OF_STOCK";
+  // A refresh needs a live listing, or a refresh that withdrew the offer and never republished.
+  const canRefresh =
+    Boolean(detail?.ebay_offer_id) &&
+    (detail?.state === "LIVE" || Boolean(detail?.refresh_pending));
   const titleLength = form.title.trim().length;
 
   return (
@@ -478,9 +484,22 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
                   <dt className="text-slate-500">Last sync</dt>
                   <dd>{detail.last_synced_at ? new Date(detail.last_synced_at).toLocaleString() : "never"}</dd>
                 </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-slate-500">Listing age</dt>
+                  <dd className="tabular-nums">
+                    {detail.stale_days === null ? "—" : `${detail.stale_days} day(s)`}
+                    {detail.refresh_count > 0 ? ` · refreshed ${detail.refresh_count}×` : ""}
+                  </dd>
+                </div>
                 {detail.last_sync_error ? (
                   <div className="sm:col-span-2 rounded bg-rose-50 px-2 py-1 text-rose-700">
                     {detail.last_sync_error}
+                  </div>
+                ) : null}
+                {detail.refresh_pending ? (
+                  <div className="sm:col-span-2 rounded bg-rose-50 px-2 py-1 text-rose-700">
+                    A refresh withdrew this listing and has not republished it yet — use End &amp;
+                    recreate to finish it (no second withdraw call).
                   </div>
                 ) : null}
               </dl>
@@ -768,14 +787,29 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd }: DetailDrawe
         </div>
 
         <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 px-4 py-3">
-          <button
-            type="button"
-            onClick={() => detail && onEnd(detail)}
-            disabled={!detail || !live || busy !== null}
-            className="rounded-lg border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-300 disabled:hover:bg-transparent"
-          >
-            End listing
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => detail && onEnd(detail)}
+              disabled={!detail || !live || busy !== null}
+              className="rounded-lg border border-rose-200 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-300 disabled:hover:bg-transparent"
+            >
+              End listing
+            </button>
+            <button
+              type="button"
+              onClick={() => detail && onRefresh(detail)}
+              disabled={!detail || !canRefresh || busy !== null}
+              title={
+                detail?.refresh_pending
+                  ? "Finish the interrupted refresh: republish the withdrawn offer"
+                  : "Withdraw, optionally reprice, then republish as a new listing (1–3 eBay calls)"
+              }
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-300 disabled:hover:bg-transparent"
+            >
+              End &amp; recreate
+            </button>
+          </div>
           <div className="flex items-center gap-2">
             <button
               type="button"

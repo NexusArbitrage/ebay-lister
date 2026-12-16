@@ -264,7 +264,7 @@ def estimate_publish(
     return _estimate_for(db, selection, resolved, client=client)
 
 
-def _ad_guardrail(
+def ad_guardrail(
     db: Session, settings: Settings, client: EbayClient | None = None
 ) -> str | None:
     """Why the post-publish ad stage would do nothing, or ``None`` when it would run.
@@ -283,7 +283,7 @@ def _ad_guardrail(
     return None
 
 
-def _planned_ad_calls(
+def planned_ad_calls(
     db: Session,
     products: Sequence[Product],
     settings: Settings,
@@ -292,7 +292,7 @@ def _planned_ad_calls(
     client: EbayClient | None = None,
 ) -> int:
     """How many ``bulk_create_ads_by_inventory_reference`` chunks a run would spend."""
-    if not products or _ad_guardrail(db, settings, client) is not None:
+    if not products or ad_guardrail(db, settings, client) is not None:
         return 0
     defaults = pricing.margin_defaults(db)
     promotable = sum(
@@ -320,7 +320,7 @@ def _estimate_for(
     inventory_calls = chunking.chunk_count(items, chunk_size)
     offer_calls = chunking.chunk_count(items, chunk_size)
     publish_calls = chunking.chunk_count(items, chunk_size)
-    ad_calls = _planned_ad_calls(
+    ad_calls = planned_ad_calls(
         db, selection.products, settings, chunk_size=chunk_size, client=client
     )
 
@@ -1176,7 +1176,7 @@ def _dry_run_ad_summary(
     """What the ad stage *would* do, recorded on a dry run without spending a call.
 
     A dry run never publishes, so the products have no ``ebay_listing_id`` yet: the count is
-    taken from the resolved rates (the same rule :func:`_planned_ad_calls` uses), not from a
+    taken from the resolved rates (the same rule :func:`planned_ad_calls` uses), not from a
     live listing.
     """
     defaults = pricing.margin_defaults(db)
@@ -1188,7 +1188,7 @@ def _dry_run_ad_summary(
     )
     if not promotable:
         return None
-    reason = _ad_guardrail(db, settings, client)
+    reason = ad_guardrail(db, settings, client)
     if reason is not None:
         return {"status": "SKIPPED", "reason": reason, "planned": promotable, "promoted": 0}
     return {"status": "DRY_RUN", "planned": promotable, "promoted": 0}
@@ -1215,7 +1215,7 @@ def _stage_adverts(
         plan = marketing.plan_ads(products, defaults=pricing.margin_defaults(db))
         if not plan.ads:
             return
-        reason = _ad_guardrail(db, settings, client)
+        reason = ad_guardrail(db, settings, client)
         if reason is not None:
             run.ad_summary = {
                 "status": "SKIPPED",
@@ -1597,6 +1597,7 @@ __all__ = [
     "PublishEstimate",
     "PublishSelection",
     "PublishedItem",
+    "ad_guardrail",
     "estimate_publish",
     "execute_run",
     "execute_run_in_session",
@@ -1607,6 +1608,7 @@ __all__ = [
     "listing_photos",
     "pending_image_count",
     "plan_product_run",
+    "planned_ad_calls",
     "plan_retry_run",
     "plan_run",
     "publish_product",

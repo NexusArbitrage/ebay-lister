@@ -449,6 +449,111 @@ def summarise_margins(breakdowns: Iterable[MarginBreakdown]) -> MarginSummary:
 
 
 # --------------------------------------------------------------------------- #
+# Stock refresh: markdown & margin floor (P7, 0 eBay calls)
+# --------------------------------------------------------------------------- #
+#: Hard ceiling on an auto-markdown and on a target margin (percent). A refresh may never cut
+#: a price by 100%, nor chase a margin no fee model can reach.
+MARKDOWN_MAX_PERCENT: Final = 90.0
+TARGET_MARGIN_MAX_PERCENT: Final = 90.0
+
+#: The highest price :func:`minimum_price_for_margin` will search (a sanity ceiling, not a
+#: business rule): £10,000,000 — far above any single eBay listing this tool manages.
+_MARGIN_FLOOR_CEILING_CENTS: Final = 1_000_000_000
+
+
+def discounted_price_cents(price_cents: int, markdown_pct: Any) -> int:
+    """``price_cents`` cut by ``markdown_pct`` percent, rounded half-up to the penny.
+
+    Pure arithmetic (0 eBay calls). The result never drops below 1p (a zero price cannot be
+    published) and the markdown is clamped to :data:`MARKDOWN_MAX_PERCENT`. A blank or zero
+    markdown returns the price unchanged.
+    """
+    price = max(0, int(price_cents))
+    if price == 0:
+        return 0
+    percent = min(max(_percent(markdown_pct, 0.0), 0.0), MARKDOWN_MAX_PERCENT)
+    if percent <= 0:
+        return price
+    cut = (Decimal(price) * Decimal(str(percent)) / Decimal(100)).quantize(
+        Decimal("1"), rounding=ROUND_HALF_UP
+    )
+    return max(1, int(Decimal(price) - cut))
+
+
+def minimum_price_for_margin(
+    target_margin_pct: Any,
+    *,
+    cost_cents: int | None,
+    postage_cost_cents: int | None = None,
+    postage_preset: str | None = None,
+    ad_rate_pct: float | None = None,
+    defaults: Any = None,
+) -> int | None:
+    """The cheapest price whose reported margin is at least ``target_margin_pct``.
+
+    The floor an auto-markdown may not cross. ``None`` when the purchase cost is unknown
+    (``NULL`` is not zero — see the module docstring) or when the fee assumptions leave no
+    price that can reach the target (fee rate + ad rate at or above 100%).
+
+    A binary search over whole pence on the *same* arithmetic :func:`compute_margin` reports
+    (``net / gross`` quantised to two decimals), so the floor never disagrees with the margin
+    the table shows by a rounding penny. A target of ``0`` yields the break-even price.
+    """
+    if cost_cents is None:
+        return None
+    target = min(max(_percent(target_margin_pct, 0.0), 0.0), TARGET_MARGIN_MAX_PERCENT)
+    document = normalise_margin_defaults(
+        default_margin_defaults() if defaults is None else defaults
+    )
+    fee_rate = _rate(document["final_value_fee_percent"])
+    if ad_rate_pct is None:
+        ad_rate_value = float(document["ad_rate_percent"])
+    else:
+        ad_rate_value = _percent(ad_rate_pct, 0.0)
+    ad_rate = _rate(ad_rate_value)
+    if Decimal(1) - fee_rate - ad_rate <= 0:
+        return None
+    fixed_fee = int(document["fixed_fee_cents"])
+    preset_cost, buyer_postage = postage_assumption(document, postage_preset)
+    postage_cost = preset_cost if postage_cost_cents is None else max(0, int(postage_cost_cents))
+    cost = max(0, int(cost_cents))
+
+    def margin_at(price: int) -> float | None:
+        gross = price + buyer_postage
+        if gross <= 0:
+            return None
+        net = _net_at_price(
+            price,
+            cost=cost,
+            postage_cost=postage_cost,
+            buyer_postage=buyer_postage,
+            fixed_fee=fixed_fee,
+            fee_rate=fee_rate,
+            ad_rate=ad_rate,
+        )
+        return _ratio(net, gross)
+
+    def meets(price: int) -> bool:
+        value = margin_at(price)
+        return value is not None and value >= target
+
+    low = 0
+    high = max(100, cost * 2)
+    while not meets(high):
+        low = high
+        high *= 2
+        if high > _MARGIN_FLOOR_CEILING_CENTS:
+            return None
+    while low + 1 < high:
+        middle = (low + high) // 2
+        if meets(middle):
+            high = middle
+        else:
+            low = middle
+    return high
+
+
+# --------------------------------------------------------------------------- #
 # Arithmetic
 # --------------------------------------------------------------------------- #
 def _fee(amount_cents: int, rate: Decimal) -> int:
@@ -579,6 +684,8 @@ __all__ = [
     "DEFAULT_POSTAGE_ASSUMPTIONS",
     "MARGIN_DEFAULTS_DESCRIPTION",
     "MARGIN_DEFAULTS_KEY",
+    "MARKDOWN_MAX_PERCENT",
+    "TARGET_MARGIN_MAX_PERCENT",
     "AdRateSource",
     "MarginBreakdown",
     "MarginSummary",
@@ -587,9 +694,11 @@ __all__ = [
     "compute_margin",
     "default_margin_defaults",
     "default_preset_name",
+    "discounted_price_cents",
     "effective_ad_rate_pct",
     "effective_preset",
     "margin_defaults",
+    "minimum_price_for_margin",
     "normalise_ad_rate_pct",
     "normalise_margin_defaults",
     "postage_assumption",
