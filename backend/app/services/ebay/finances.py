@@ -16,19 +16,30 @@ the publisher:
 Everything here is transport: pagination, host routing, the 403 → typed conflict translation
 and the empty-body (``204`` / ``{}``) handling. Parsing and persistence live in
 :mod:`app.services.finances_service`.
+
+UK/EU accounts must **sign** every call (RFC 9421, Ed25519 — see
+:mod:`app.services.ebay.signing`). The signature headers are attached at this single choke
+point, :func:`_get_json`, whenever ``EBAY_SIGNING_JWE`` + ``EBAY_SIGNING_PRIVATE_KEY`` are
+configured; without them the request goes out unsigned and eBay's 403 is classified: a
+signature error (``errorId`` 215000–215999, or a body that says "signature") becomes
+:class:`~app.services.ebay.errors.EbayDigitalSignatureError`, anything else stays
+:class:`~app.services.ebay.errors.FinancesScopeMissingError`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from typing import Any, Final
 
 from app.core.config import Settings
 from app.core.logging import get_logger
+from app.services.ebay import signing
 from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import (
     EbayApiError,
+    EbayDigitalSignatureError,
     FinancesMarketplaceUnsupportedError,
     FinancesScopeMissingError,
 )
@@ -99,14 +110,69 @@ def date_range_filter(field: str, start: datetime, end: datetime) -> str:
     return f"{field}:[{ebay_timestamp(start)}..{ebay_timestamp(end)}]"
 
 
+@lru_cache(maxsize=4)
+def _cached_signer(jwe: str, private_key: str) -> signing.EbayRequestSigner:
+    """One signer per configured key pair — loading the key on every call would be wasteful."""
+    return signing.EbayRequestSigner(jwe, private_key)
+
+
+def request_signer(settings: Settings) -> signing.EbayRequestSigner | None:
+    """The configured signer, or ``None`` when signing is not set up (unsigned requests)."""
+    if not settings.ebay_signing_configured:
+        return None
+    return _cached_signer(
+        settings.ebay_signing_jwe.strip(), settings.ebay_signing_private_key.strip()
+    )
+
+
+def request_url(client: EbayClient, path: str) -> str:
+    """Absolute URL for a Finances ``path`` — relative (``/sell/...``) or an absolute ``next``.
+
+    Pagination answers can carry a full ``next`` link on ``apiz``; both shapes must produce the
+    exact URL whose ``@path``/``@authority`` go into the signature base.
+    """
+    if path.startswith(("http://", "https://")):
+        return path
+    if not path:
+        return client.finances_base_url
+    if path.startswith("/"):
+        return f"{client.finances_base_url}{path}"
+    return f"{client.finances_base_url}/{path}"
+
+
+def signed_headers(
+    client: EbayClient, method: str, path: str, *, body: bytes | None = None
+) -> dict[str, str]:
+    """RFC 9421 headers for one ``apiz`` request, or ``{}`` when no signing key is configured."""
+    signer = request_signer(client.settings)
+    if signer is None:
+        return {}
+    return signer.headers(method, request_url(client, path), body)
+
+
 def _get_json(
     client: EbayClient, path: str, params: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """One metered GET on the ``apiz`` host, with eBay's 403 translated to the scope error."""
+    """One metered GET on the ``apiz`` host: signed when configured, 403 classified.
+
+    eBay answers both "no sell.finances scope" and "missing/invalid RFC 9421 signature" with a
+    403, so the body decides which typed conflict is raised — a missing signature must never
+    be reported as a missing scope.
+    """
+    headers = signed_headers(client, "GET", path)
     try:
-        return client.get_json(path, params=params, base=client.finances_base_url)
+        return client.get_json(
+            path, params=params, base=client.finances_base_url, extra_headers=headers
+        )
     except EbayApiError as exc:
         if exc.http_status == 403:
+            if signing.looks_like_signature_error(exc.errors, message=exc.message):
+                raise EbayDigitalSignatureError(
+                    details={
+                        **dict(exc.details or {}),
+                        "signing_configured": client.settings.ebay_signing_configured,
+                    }
+                ) from None
             raise FinancesScopeMissingError(details=dict(exc.details or {})) from None
         raise
 
@@ -211,7 +277,10 @@ __all__ = [
     "get_payout",
     "list_payouts",
     "list_transactions",
+    "request_signer",
+    "request_url",
     "scope_guard",
     "seller_funds_summary",
+    "signed_headers",
     "supported_marketplace",
 ]

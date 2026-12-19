@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from app.core.exceptions import NotFoundError, ValidationAppError
@@ -25,17 +26,20 @@ from app.models.sku import Sku
 from app.services import finance_breakdown, finances_service, settings_service
 from app.services.ebay import finances
 from app.services.ebay.errors import FinancesMarketplaceUnsupportedError, FinancesScopeMissingError
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from ebay_factory import (
+    PRODUCTION_PAYOUT_ID,
     FakeEbay,
+    debit_transaction,
     fee_line,
     make_client,
     make_settings,
     payout_row,
     sale_transaction,
     uk_payout_transactions,
+    uk_production_payout_transactions,
 )
 
 
@@ -252,7 +256,10 @@ def test_a_second_run_replaces_fee_lines_instead_of_duplicating(db_session: Sess
     settings = _settings()
     finances_service.run_sync(db_session, client, settings=settings)
 
-    fake.transactions[0]["fees"] = [fee_line("FINAL_VALUE_FEE", "4.00")]
+    fake.transactions[0]["orderLineItems"][0]["marketplaceFees"] = [
+        fee_line("FINAL_VALUE_FEE", "4.00")
+    ]
+    fake.transactions[0]["totalFeeAmount"] = {"value": "4.00", "currency": "GBP"}
     result = finances_service.run_sync(db_session, client, settings=settings, force=True)
     db_session.flush()
 
@@ -365,7 +372,8 @@ def test_breakdown_buckets_the_uk_payout_and_matches_cogs(db_session: Session) -
     detail = finances_service.payout_detail(db_session, "PAYOUT-UK-1")
     b = detail.view.breakdown
 
-    assert b.gross_sales_cents == 4349  # 24.99 + 18.50
+    # Buyer-paid gross: eBay's SALE amount is net of its fees, so fee lines are added back.
+    assert b.gross_sales_cents == 5016  # (24.99 + 4.00) + (18.50 + 2.67)
     assert b.refunds_cents == -1000
     assert b.shipping_labels_cents == -270
     assert b.other_charges_cents == -150
@@ -374,6 +382,15 @@ def test_breakdown_buckets_the_uk_payout_and_matches_cogs(db_session: Session) -
     assert b.ad_fees_cents == 50
     assert b.other_fees_cents == 0
     assert b.total_fees_cents == 667
+    # The identity: gross − fees + other movements == the signed amounts' sum.
+    assert (
+        b.gross_sales_cents
+        + b.refunds_cents
+        - b.total_fees_cents
+        + b.shipping_labels_cents
+        + b.other_charges_cents
+        == b.transaction_total_cents
+    )
     assert b.reconciled is True and b.difference_cents == 0
     assert b.matched_cogs_cents == 1100
     assert b.cogs_matched_orders == 2
@@ -400,7 +417,7 @@ def test_summary_renders_funds_and_totals_with_zero_calls(db_session: Session) -
     assert view.currency == "GBP"
     assert view.payouts_count == 1
     assert view.payout_total_cents == 2929
-    assert view.gross_sales_cents == 4349
+    assert view.gross_sales_cents == 5016
     assert view.refunds_cents == -1000
     assert view.shipping_labels_cents == -270
     assert view.total_fees_cents == 667
@@ -440,11 +457,11 @@ def test_standard_vat_reduces_realized_profit(db_session: Session) -> None:
 
     b = finances_service.payout_detail(db_session, "PAYOUT-UK-1").view.breakdown
 
-    # Net sales 4349 - 1000 = 3349; VAT-inclusive 20% => 3349 x 20 / 120 = 558.17 -> 558.
+    # Net sales 5016 - 1000 = 4016; VAT-inclusive 20% => 4016 x 20 / 120 = 669.33 -> 669.
     assert b.vat_scheme == "STANDARD"
-    assert b.seller_output_vat_cents == 558
+    assert b.seller_output_vat_cents == 669
     assert b.fee_input_vat_cents == 111  # 667 x 20/120
-    assert b.realized_net_profit_cents == 2929 - 558 - 1100 == 1271
+    assert b.realized_net_profit_cents == 2929 - 669 - 1100 == 1160
 
 
 def test_flat_rate_and_margin_schemes_use_their_own_bases(db_session: Session) -> None:
@@ -453,14 +470,14 @@ def test_flat_rate_and_margin_schemes_use_their_own_bases(db_session: Session) -
 
     _set_vat(db_session, vat_scheme="FLAT_RATE", flat_rate_pct=10.0)
     flat = finances_service.payout_detail(db_session, "PAYOUT-UK-1").view.breakdown
-    assert flat.seller_output_vat_cents == 335  # 3349 x 10% = 334.90 -> 335
-    assert flat.realized_net_profit_cents == 2929 - 335 - 1100 == 1494
+    assert flat.seller_output_vat_cents == 402  # 4016 x 10% = 401.60 -> 402
+    assert flat.realized_net_profit_cents == 2929 - 402 - 1100 == 1427
 
     _set_vat(db_session, vat_scheme="MARGIN", vat_rate_pct=20.0)
     margin = finances_service.payout_detail(db_session, "PAYOUT-UK-1").view.breakdown
-    # Margin = 3349 - 1100 = 2249; VAT = 2249 x 20/120 = 374.83 -> 375.
-    assert margin.seller_output_vat_cents == 375
-    assert margin.realized_net_profit_cents == 2929 - 375 - 1100 == 1454
+    # Margin = 4016 - 1100 = 2916; VAT = 2916 x 20/120 = 486.00 -> 486.
+    assert margin.seller_output_vat_cents == 486
+    assert margin.realized_net_profit_cents == 2929 - 486 - 1100 == 1343
 
 
 def test_missing_cogs_leaves_profit_unset_and_names_the_orders(db_session: Session) -> None:
@@ -499,7 +516,7 @@ def test_a_foreign_currency_transaction_is_flagged_and_never_summed(
     assert b.currency_mismatch is True
     assert b.currencies == ("GBP", "USD")
     assert b.foreign_currency_transactions == 1
-    assert b.gross_sales_cents == 4349  # the USD 5.00 is NOT added to GBP gross
+    assert b.gross_sales_cents == 5016  # the USD 5.00 is NOT added to GBP gross
     assert b.transaction_total_cents == 2929
     assert b.reconciled is False  # a mixed-currency payout is never called reconciled
     assert any("another currency" in warning for warning in b.warnings)
@@ -519,8 +536,9 @@ def test_payout_detail_refresh_spends_exactly_one_call(db_session: Session) -> N
     assert fake.finances_count() == calls_before + 1
     assert fake.finances_requests[-1]["path"] == "/sell/finances/v1/payout/PAYOUT-UK-1"
     assert detail.view.payout.bank_reference == "EBAY-REF-UPDATED"
-    # The transactions are untouched by a payout refresh.
+    # The transaction rows are re-parsed from their stored raw payloads — never re-fetched.
     assert len(detail.transactions) == 5
+    assert fake.finances_requests[-1]["path"].startswith("/sell/finances/v1/payout/")
 
 
 def test_unknown_payout_detail_and_csv_are_404s_with_no_calls(db_session: Session) -> None:
@@ -540,15 +558,332 @@ def test_export_csv_carries_signed_amounts_and_fee_lines(db_session: Session) ->
     lines = content.strip().splitlines()
 
     assert lines[0].startswith("payout_id,payout_date,currency,transaction_id")
-    assert len(lines) == 6  # header + five movements
+    # header + five movements + blank separator + 11 proof rows + the reconciled flag
+    assert len(lines) == 19
+    assert lines[6] == ""
     refund = next(line for line in lines if "TX-REFUND-1" in line)
     assert ",-10.00,-1000," in refund
     sale = next(line for line in lines if "TX-SALE-1" in line)
     assert ",24.99,2499," in sale
     assert "FINAL_VALUE_FEE=320;FINAL_VALUE_FEE_FIXED_PER_ORDER=30;AD_FEE=50" in sale
     assert sale.endswith(",yes")
-    assert all(line.endswith(",yes") for line in lines[1:])
+    assert lines[7:] == [
+        "RECONCILIATION,gross_sales,50.16,5016",
+        "RECONCILIATION,refunds,-10.00,-1000",
+        "RECONCILIATION,selling_fees,6.17,617",
+        "RECONCILIATION,promoted_listings_fees,0.50,50",
+        "RECONCILIATION,other_fees,0.00,0",
+        "RECONCILIATION,ebay_fees,-6.67,-667",
+        "RECONCILIATION,shipping_labels,-2.70,-270",
+        "RECONCILIATION,other_charges,-1.50,-150",
+        "RECONCILIATION,transactions_total,29.29,2929",
+        "RECONCILIATION,payout_amount,29.29,2929",
+        "RECONCILIATION,difference,0.00,0",
+        "RECONCILIATION,reconciled,yes",
+    ]
     assert fake.finances_count() == 3
+
+
+# --------------------------------------------------------------------------- #
+# Production payload shape: ``orderLineItems[].marketplaceFees`` + net SALE amounts
+# --------------------------------------------------------------------------- #
+def _production_fake_overrides() -> dict[str, object]:
+    """The production payout ``7901262943``: five movements summing to 97.55."""
+    return {
+        "payouts": [payout_row(PRODUCTION_PAYOUT_ID, amount="97.55")],
+        "transactions": uk_production_payout_transactions(),
+    }
+
+
+def _sync_production(db: Session):
+    return _synced(db, **_production_fake_overrides())
+
+
+def test_production_payout_reconciles_with_buyer_paid_gross_fees_and_vat(
+    db_session: Session,
+) -> None:
+    _set_vat(db_session, vat_scheme="STANDARD", vat_rate_pct=20.0)
+    fake, _client_, _settings_, result = _sync_production(db_session)
+
+    assert result.fees_recorded == 8  # 3 + 3 selling lines, one AD_FEE line per charge
+    assert result.reconciled_payouts == 1
+    assert result.unreconciled_payouts == 0
+    assert fake.finances_count() == 3
+
+    detail = finances_service.payout_detail(db_session, PRODUCTION_PAYOUT_ID)
+    b = detail.view.breakdown
+
+    assert b.gross_sales_cents == 12498  # (49.73 + 5.26) + (58.72 + 11.27)
+    assert b.refunds_cents == 0
+    assert b.shipping_labels_cents == -538
+    assert b.other_charges_cents == 0  # an AD_FEE debit *is* its fee, not an other charge
+    assert b.selling_fees_cents == 1653  # 526 + 1127
+    assert b.ad_fees_cents == 552  # 132 + 420
+    assert b.other_fees_cents == 0
+    assert b.total_fees_cents == 2205
+    assert b.transaction_total_cents == 9755
+    assert b.payout_amount_cents == 9755
+    assert b.reconciled is True and b.difference_cents == 0
+    assert (
+        b.gross_sales_cents
+        + b.refunds_cents
+        - b.total_fees_cents
+        + b.shipping_labels_cents
+        + b.other_charges_cents
+        == b.transaction_total_cents
+        == b.payout_amount_cents
+    )
+    assert b.seller_output_vat_cents == 2083  # 12498 x 20/120 = 2083.00
+    assert b.fee_input_vat_cents == 368  # 2205 x 20/120 = 367.50 -> 368
+    assert b.missing_cogs_orders == ("13-15578-21823", "19-15565-10956")
+    assert b.realized_net_profit_cents is None
+    assert detail.ebay_calls == 0
+
+    by_id = {tx.transaction_id: tx for tx in detail.transactions}
+    sale_a = [(f.fee_type, f.amount_cents, f.line_item_id) for f in by_id["TX-PROD-SALE-1"].fees]
+    assert sale_a == [
+        ("FINAL_VALUE_FEE_FIXED_PER_ORDER", 48, "LI-PROD-1"),
+        ("FINAL_VALUE_FEE", 455, "LI-PROD-1"),
+        ("REGULATORY_OPERATING_FEE", 23, "LI-PROD-1"),
+    ]
+    sale_b = [(f.fee_type, f.amount_cents, f.line_item_id) for f in by_id["TX-PROD-SALE-2"].fees]
+    assert sale_b == [
+        ("FINAL_VALUE_FEE_FIXED_PER_ORDER", 48, "LI-PROD-2"),
+        ("FINAL_VALUE_FEE", 1050, "LI-PROD-2"),
+        ("REGULATORY_OPERATING_FEE", 29, "LI-PROD-2"),
+    ]
+    # Promoted Listings: the fee is the charge itself, the order comes from ``references``.
+    assert [(f.fee_type, f.amount_cents) for f in by_id["TX-PROD-AD-1"].fees] == [("AD_FEE", 132)]
+    assert [(f.fee_type, f.amount_cents) for f in by_id["TX-PROD-AD-2"].fees] == [("AD_FEE", 420)]
+    assert by_id["TX-PROD-AD-1"].order_id == "13-15578-21823"
+    assert by_id["TX-PROD-AD-2"].order_id == "19-15565-10956"
+    assert by_id["TX-PROD-SALE-1"].total_fee_basis_amount_cents == 5499
+    assert by_id["TX-PROD-LABEL-1"].fees == []
+
+
+def _source_payloads() -> list[dict[str, Any]]:
+    """Three sales differing only in where the fee lines live."""
+    line_sourced = sale_transaction(
+        "TX-SRC-LINE",
+        order_id="ORDER-LINE",
+        amount="9.00",
+        fees=[
+            fee_line("FINAL_VALUE_FEE", "0.80"),
+            fee_line("FINAL_VALUE_FEE_FIXED_PER_ORDER", "0.30"),
+        ],
+        payout_id="PAYOUT-FEES-SRC",
+    )
+    line_sourced["fees"] = [fee_line("STALE_TOP_LEVEL_FEE", "99.00")]  # must be ignored
+
+    top_sourced = sale_transaction(
+        "TX-SRC-TOP",
+        order_id="ORDER-TOP",
+        amount="9.00",
+        fees=[fee_line("FINAL_VALUE_FEE", "1.00")],
+        payout_id="PAYOUT-FEES-SRC",
+    )
+    top_sourced["marketplaceFees"] = top_sourced["orderLineItems"][0].pop("marketplaceFees")
+    top_sourced["fees"] = [fee_line("STALE_TOP_LEVEL_FEE", "99.00")]
+
+    legacy_sourced = sale_transaction(
+        "TX-SRC-LEGACY",
+        order_id="ORDER-LEGACY",
+        amount="9.00",
+        fees=[fee_line("FINAL_VALUE_FEE", "1.20")],
+        payout_id="PAYOUT-FEES-SRC",
+    )
+    legacy_sourced["orderLineItems"][0].pop("marketplaceFees")
+    legacy_sourced["fees"] = [fee_line("FINAL_VALUE_FEE", "1.20")]
+    return [line_sourced, top_sourced, legacy_sourced]
+
+
+def test_fee_line_sources_prefer_line_items_then_marketplace_fees_then_legacy_fees(
+    db_session: Session,
+) -> None:
+    _synced(
+        db_session,
+        payouts=[payout_row("PAYOUT-FEES-SRC", amount="27.00")],
+        transactions=_source_payloads(),
+    )
+
+    detail = finances_service.payout_detail(db_session, "PAYOUT-FEES-SRC")
+    by_id = {tx.transaction_id: tx for tx in detail.transactions}
+    line_fees = [(f.fee_type, f.amount_cents, f.line_item_id) for f in by_id["TX-SRC-LINE"].fees]
+    assert line_fees == [
+        ("FINAL_VALUE_FEE", 80, "LI-1"),
+        ("FINAL_VALUE_FEE_FIXED_PER_ORDER", 30, "LI-1"),
+    ]
+    top_fees = [(f.fee_type, f.amount_cents, f.line_item_id) for f in by_id["TX-SRC-TOP"].fees]
+    assert top_fees == [("FINAL_VALUE_FEE", 100, "LI-1")]
+    legacy_row = by_id["TX-SRC-LEGACY"]
+    legacy_fees = [(f.fee_type, f.amount_cents, f.line_item_id) for f in legacy_row.fees]
+    assert legacy_fees == [("FINAL_VALUE_FEE", 120, "LI-1")]
+
+    b = detail.view.breakdown
+    assert b.gross_sales_cents == 3030  # (9.00 + 1.10) + (9.00 + 1.00) + (9.00 + 1.20)
+    assert b.selling_fees_cents == 330
+    assert b.other_fees_cents == 0  # the decoy top-level fees[] never wins when a source exists
+    assert b.total_fees_cents == 330
+    assert b.transaction_total_cents == 2700
+    assert b.reconciled is True and b.difference_cents == 0
+
+
+def test_derived_fees_cover_aggregate_sales_and_debit_only_non_sale_charges(
+    db_session: Session,
+) -> None:
+    aggregate = sale_transaction(
+        "TX-DERIVED-AGG", order_id="ORDER-AGG", amount="9.00", fees=[], payout_id="PAYOUT-DERIVED"
+    )
+    aggregate["totalFeeAmount"] = {"value": "1.50", "currency": "GBP"}
+    aggregate["totalFeeBasisAmount"] = {"value": "10.50", "currency": "GBP"}
+    ad_debit = debit_transaction(
+        "NON_SALE_CHARGE",
+        "TX-DERIVED-AD",
+        amount="2.00",
+        payout_id="PAYOUT-DERIVED",
+        memo="Promoted Listings - General fee",
+        fee_type="AD_FEE",
+    )
+    ad_credit = debit_transaction(
+        "NON_SALE_CHARGE",
+        "TX-DERIVED-CREDIT",
+        amount="0.50",
+        payout_id="PAYOUT-DERIVED",
+        memo="Promoted Listings credit",
+        fee_type="AD_FEE",
+    )
+    ad_credit["bookingEntry"] = "CREDIT"  # a future credit must never be counted twice
+    plain_charge = debit_transaction(
+        "NON_SALE_CHARGE",
+        "TX-DERIVED-PLAIN",
+        amount="1.00",
+        payout_id="PAYOUT-DERIVED",
+        memo="Store subscription",
+    )
+
+    _synced(
+        db_session,
+        payouts=[payout_row("PAYOUT-DERIVED", amount="6.50")],
+        transactions=[aggregate, ad_debit, ad_credit, plain_charge],
+    )
+
+    detail = finances_service.payout_detail(db_session, "PAYOUT-DERIVED")
+    by_id = {tx.transaction_id: tx for tx in detail.transactions}
+    assert [(f.fee_type, f.amount_cents) for f in by_id["TX-DERIVED-AGG"].fees] == [
+        ("TOTAL_FEES", 150)
+    ]
+    assert [(f.fee_type, f.amount_cents) for f in by_id["TX-DERIVED-AD"].fees] == [("AD_FEE", 200)]
+    assert by_id["TX-DERIVED-CREDIT"].fees == []
+    assert by_id["TX-DERIVED-PLAIN"].fees == []
+
+    b = detail.view.breakdown
+    assert b.gross_sales_cents == 1050  # 9.00 + the 1.50 totalFeeAmount
+    assert b.selling_fees_cents == 150  # the aggregate TOTAL_FEES line is a selling fee
+    assert b.ad_fees_cents == 200
+    assert b.total_fees_cents == 350
+    assert b.other_charges_cents == -50  # +0.50 credit, -1.00 subscription, 0 for the AD debit
+    assert b.transaction_total_cents == 650
+    assert b.reconciled is True and b.difference_cents == 0
+    assert (
+        b.gross_sales_cents
+        + b.refunds_cents
+        - b.total_fees_cents
+        + b.shipping_labels_cents
+        + b.other_charges_cents
+        == b.transaction_total_cents
+    )
+
+
+def _legacy_payloads() -> list[dict[str, Any]]:
+    """Production movements as the old parser stored them: no line fees, no references."""
+    payloads = uk_production_payout_transactions()
+    for payload in payloads:
+        if payload["transactionType"] == "SALE":
+            for item in payload["orderLineItems"]:
+                item.pop("marketplaceFees", None)
+        if payload["transactionType"] == "NON_SALE_CHARGE":
+            payload.pop("references", None)
+    return payloads
+
+
+def test_a_forced_resync_overwrites_fee_lines_and_order_ids_in_place(
+    db_session: Session,
+) -> None:
+    fake = _fake(**_production_fake_overrides())
+    fake.transactions = _legacy_payloads()
+    client = _client(fake)
+    settings = _settings()
+    first = finances_service.run_sync(db_session, client, settings=settings)
+
+    assert first.fees_recorded == 4  # two TOTAL_FEES aggregates + two derived AD_FEE lines
+    stale = finances_service.payout_detail(db_session, PRODUCTION_PAYOUT_ID)
+    stale_by_id = {tx.transaction_id: tx for tx in stale.transactions}
+    assert [f.fee_type for f in stale_by_id["TX-PROD-SALE-1"].fees] == ["TOTAL_FEES"]
+    assert stale_by_id["TX-PROD-AD-1"].order_id is None
+    assert stale.view.breakdown.total_fees_cents == 2205  # money right, fee lines coarse
+    assert stale.view.breakdown.reconciled is True
+
+    fake.transactions[:] = uk_production_payout_transactions()
+    second = finances_service.run_sync(db_session, client, settings=settings, force=True)
+
+    assert second.fees_recorded == 8
+    assert db_session.scalar(select(func.count()).select_from(EbayPayout)) == 1
+    assert db_session.scalar(select(func.count()).select_from(EbayFinanceTransaction)) == 5
+    assert db_session.scalar(select(func.count()).select_from(EbayTransactionFee)) == 8
+
+    fresh = finances_service.payout_detail(db_session, PRODUCTION_PAYOUT_ID)
+    fresh_by_id = {tx.transaction_id: tx for tx in fresh.transactions}
+    assert [f.fee_type for f in fresh_by_id["TX-PROD-SALE-1"].fees] == [
+        "FINAL_VALUE_FEE_FIXED_PER_ORDER",
+        "FINAL_VALUE_FEE",
+        "REGULATORY_OPERATING_FEE",
+    ]
+    assert fresh_by_id["TX-PROD-AD-1"].order_id == "13-15578-21823"
+    assert fresh_by_id["TX-PROD-AD-2"].order_id == "19-15565-10956"
+    b = fresh.view.breakdown
+    assert (b.gross_sales_cents, b.total_fees_cents, b.transaction_total_cents) == (
+        12498,
+        2205,
+        9755,
+    )
+    assert b.reconciled is True and b.difference_cents == 0
+
+
+def test_refreshing_a_payout_reparses_stored_payloads_with_zero_extra_calls(
+    db_session: Session,
+) -> None:
+    fake, client, settings, _ = _sync_production(db_session)
+    calls_after_sync = fake.finances_count()
+
+    # Simulate rows written by the old parser: no fee lines, no order link; raw is untouched.
+    stale = db_session.scalars(
+        select(EbayFinanceTransaction).where(
+            EbayFinanceTransaction.transaction_id == "TX-PROD-AD-1"
+        )
+    ).one()
+    db_session.execute(
+        delete(EbayTransactionFee).where(EbayTransactionFee.finance_transaction_id == stale.id)
+    )
+    stale.order_id = None
+    db_session.flush()
+    db_session.expire_all()
+
+    detail = finances_service.payout_detail(
+        db_session, PRODUCTION_PAYOUT_ID, refresh=True, client=client, settings=settings
+    )
+
+    assert detail.refreshed is True
+    assert detail.ebay_calls == 1
+    assert fake.finances_count() == calls_after_sync + 1
+    by_id = {tx.transaction_id: tx for tx in detail.transactions}
+    assert len(by_id) == 5
+    assert by_id["TX-PROD-AD-1"].order_id == "13-15578-21823"
+    assert [(f.fee_type, f.amount_cents) for f in by_id["TX-PROD-AD-1"].fees] == [("AD_FEE", 132)]
+    assert db_session.scalar(select(func.count()).select_from(EbayTransactionFee)) == 8
+    b = detail.view.breakdown
+    assert b.gross_sales_cents == 12498
+    assert b.ad_fees_cents == 552 and b.total_fees_cents == 2205
+    assert b.reconciled is True and b.difference_cents == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -676,13 +1011,23 @@ def test_unknown_fee_and_transaction_types_are_bucketed_not_dropped() -> None:
         cogs_by_order={"ORDER-1": 200},
     )
 
-    assert breakdown.other_charges_cents == 1000
+    # The CREDIT's amount is net of its 500p of fee lines: movement = 1000 + 500.
+    assert breakdown.other_charges_cents == 1500
     assert breakdown.gross_sales_cents == 500
     assert breakdown.other_fees_cents == 125
     assert breakdown.ad_fees_cents == 75
     assert breakdown.selling_fees_cents == 300
     assert breakdown.total_fees_cents == 500
     assert breakdown.ebay_collected_tax_cents == 200
+    assert breakdown.transaction_total_cents == 1500
+    assert (
+        breakdown.gross_sales_cents
+        + breakdown.refunds_cents
+        - breakdown.total_fees_cents
+        + breakdown.shipping_labels_cents
+        + breakdown.other_charges_cents
+        == breakdown.transaction_total_cents
+    )
     assert breakdown.reconciled is True
     assert breakdown.realized_net_profit_cents == 1500 - 200 == 1300
     assert finances.__name__ == "app.services.ebay.finances"  # module import sanity

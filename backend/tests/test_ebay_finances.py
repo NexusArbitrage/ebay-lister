@@ -13,6 +13,7 @@ import pytest
 from app.services.ebay import auth, finances
 from app.services.ebay.errors import (
     EbayApiError,
+    EbayDigitalSignatureError,
     FinancesMarketplaceUnsupportedError,
     FinancesScopeMissingError,
 )
@@ -23,8 +24,10 @@ from ebay_factory import (
     FakeEbay,
     make_client,
     make_settings,
+    make_signing_key,
     payout_row,
     uk_payout_transactions,
+    verify_signature,
 )
 
 WINDOW_START = datetime(2026, 9, 11, 0, 0, 0)
@@ -203,3 +206,106 @@ def test_a_marketing_only_token_keeps_falling_back_to_core() -> None:
     ]
     assert client.auth.has_marketing_scope is False
     assert client.auth.has_finances_scope is False
+
+
+def test_a_configured_signing_key_signs_every_finances_request() -> None:
+    key = make_signing_key()
+    fake = FakeEbay(payouts=[payout_row()])
+    client = make_client(fake, key.settings())
+
+    finances.list_payouts(client, window_start=WINDOW_START, window_end=WINDOW_END, max_pages=1)
+
+    entry = fake.finances_requests[0]
+    headers = entry["headers"]
+    assert headers["x-ebay-signature-key"] == key.jwe
+    assert headers["x-ebay-enforce-signature"] == "true"
+    assert headers["signature-input"].startswith('sig1=("x-ebay-signature-key"')
+    assert headers["signature"].startswith("sig1=:")
+    assert "content-digest" not in headers
+    # The same base eBay would rebuild from the wire request verifies against the public key.
+    verify_signature(key, "GET", f"https://{entry['host']}{entry['path']}", headers)
+
+
+def test_without_a_signing_key_finances_requests_go_out_unsigned() -> None:
+    fake = FakeEbay(payouts=[payout_row()])
+    client = _client(fake)
+
+    finances.list_payouts(client, window_start=WINDOW_START, window_end=WINDOW_END, max_pages=1)
+
+    headers = fake.finances_requests[0]["headers"]
+    assert "signature" not in headers
+    assert "signature-input" not in headers
+    assert "x-ebay-signature-key" not in headers
+
+
+def test_signed_headers_cover_relative_paths_and_absolute_next_urls() -> None:
+    key = make_signing_key()
+    client = make_client(FakeEbay(), key.settings())
+
+    relative = finances.request_url(client, finances.PAYOUTS_PATH)
+    assert relative == "https://apiz.sandbox.ebay.com/sell/finances/v1/payout"
+    assert finances.request_url(client, "sell/finances/v1/payout") == relative
+    next_url = f"{relative}?limit=100&offset=100"
+    assert finances.request_url(client, next_url) == next_url
+
+    for url in (relative, next_url):
+        headers = finances.signed_headers(client, "GET", url)
+        verify_signature(key, "GET", url, headers)
+
+
+def test_an_absolute_next_url_is_fetched_on_apiz_and_signed_over_its_own_path() -> None:
+    key = make_signing_key()
+    fake = FakeEbay(payouts=[payout_row()])
+    client = make_client(fake, key.settings())
+    url = f"{client.finances_base_url}{finances.PAYOUTS_PATH}"
+
+    payload = finances._get_json(
+        client,
+        url,
+        {
+            "limit": 100,
+            "offset": 0,
+            "filter": finances.date_range_filter("payoutDate", WINDOW_START, WINDOW_END),
+        },
+    )
+
+    assert payload["payouts"][0]["payoutId"] == "PAYOUT-UK-1"
+    entry = fake.finances_requests[0]
+    assert entry["host"] == "apiz.sandbox.ebay.com"
+    assert entry["path"] == finances.PAYOUTS_PATH
+    verify_signature(key, "GET", f"https://{entry['host']}{entry['path']}", entry["headers"])
+
+
+def test_a_403_with_a_signature_error_id_is_the_digital_signature_conflict() -> None:
+    fake = FakeEbay(
+        finances_failure_status=403,
+        finances_failure_errors=[
+            {"errorId": 215001, "message": "Missing x-ebay-signature-key header."}
+        ],
+    )
+    client = _client(fake)
+
+    with pytest.raises(EbayDigitalSignatureError) as excinfo:
+        finances.list_payouts(client, window_start=WINDOW_START, window_end=WINDOW_END)
+
+    assert excinfo.value.code == "EBAY_DIGITAL_SIGNATURE_REQUIRED"
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.details is not None
+    assert excinfo.value.details["signing_configured"] is False
+
+
+def test_a_403_whose_body_says_signature_is_not_reported_as_a_missing_scope() -> None:
+    key = make_signing_key()
+    fake = FakeEbay(
+        finances_failure_status=403,
+        finances_failure_errors=[{"message": "The request signature is invalid."}],
+    )
+    client = make_client(fake, key.settings())
+
+    # The funds-summary call is the one a sync degrades on; a signature refusal there must
+    # still surface (EbayDigitalSignatureError is not an EbayApiError).
+    with pytest.raises(EbayDigitalSignatureError) as excinfo:
+        finances.seller_funds_summary(client)
+
+    assert excinfo.value.details is not None
+    assert excinfo.value.details["signing_configured"] is True

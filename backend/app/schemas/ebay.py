@@ -45,6 +45,9 @@ class EbayAuthStatusResponse(BaseModel):
     finances_scope: bool | None = None
     #: ``True`` when a token exchange proved the finances scope is missing (re-auth needed).
     finances_reauth_required: bool = False
+    #: ``True`` when ``EBAY_SIGNING_JWE`` + ``EBAY_SIGNING_PRIVATE_KEY`` are both configured —
+    #: UK/EU Sell Finances calls are refused without an RFC 9421 signature.
+    finances_signing_key_configured: bool = False
 
 
 class EbayTokenRefreshResponse(BaseModel):

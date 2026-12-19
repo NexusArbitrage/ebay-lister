@@ -7,29 +7,38 @@ and the numbers unit-testable without a fake eBay.
 
 The buckets, all in the payout's own currency (signed pence unless noted):
 
-* ``gross_sales`` — ``SALE`` transactions (signed; buyer-paid postage stays inside because
-  the orders feed is not persisted, so there is no second source to split it from);
+* ``gross_sales`` — what buyers paid on ``SALE`` transactions. eBay's ``amount`` is the **net**
+  credit after the selling fees deducted from that sale, so the buyer-paid gross is
+  ``amount + Σ fee lines`` (which equals ``totalFeeBasisAmount`` on UK domestic sales, while
+  staying immune to eBay-collected tax);
 * ``refunds`` — ``REFUND`` transactions (negative);
 * ``shipping_labels`` — ``SHIPPING_LABEL`` transactions (negative — eBay labels);
-* ``other_charges`` — disputes, ``NON_SALE_CHARGE``, credits/debits/transfers and unknown
-  types;
-* ``selling_fees`` — positive magnitudes: final value, fixed-per-order, international,
-  payment processing and similar fee lines;
-* ``ad_fees`` — ``AD_FEE`` and its Promoted Listings spellings;
-* ``other_fees`` — every fee type not named above (unknown future types land here, never in
-  an error);
+* ``other_charges`` — disputes, non-fee ``NON_SALE_CHARGE`` rows, credits/debits/transfers
+  and unknown types;
+* ``selling_fees`` — positive magnitudes: final value, fixed-per-order, regulatory
+  operating, international, payment processing and similar fee lines (plus the
+  ``TOTAL_FEES`` aggregate used when a payload carried only ``totalFeeAmount``);
+* ``ad_fees`` — ``AD_FEE`` and any ``PROMOTED_*`` fee type: Promoted Listings spend, whether
+  it arrives as a fee line or as a ``NON_SALE_CHARGE`` whose amount *is* the fee;
+* ``other_fees`` — every fee type not named above (insertion, subscription, dispute and
+  unknown future types land here, never in an error);
 * ``ebay_collected_tax`` — tax eBay collected and remitted (informational; kept apart from
   the seller's own output VAT).
 
-Two identities make the report checkable rather than asserted:
+Two identities make the report checkable rather than asserted. eBay reports every movement
+net of the fees attached to it, so each transaction contributes ``amount + Σ fee lines`` to
+its movement bucket and ``Σ fee lines`` to the fee buckets (a ``NON_SALE_CHARGE`` whose amount
+is itself a fee therefore contributes 0 to ``other_charges``, never double-counting):
 
-* ``gross_sales + refunds + shipping_labels + other_charges == transaction_total`` — the
-  movements are partitioned by type, so nothing can be silently dropped;
+* ``gross_sales + refunds - total_fees + shipping_labels + other_charges == transaction_total``
+  where ``transaction_total`` is ``Σ signed amounts`` — the movements are partitioned by type,
+  so nothing can be silently dropped or counted twice;
 * ``transaction_total == payout.amount_cents`` → ``reconciled``; otherwise the exact
   ``difference_cents`` is shown.
 
 **VAT.** ``seller_output_vat_cents`` is 0 for ``NONE`` (not registered). ``STANDARD`` treats the
-gross as VAT-inclusive (UK retail prices are) and returns ``gross × rate / (100 + rate)``;
+buyer-paid gross as VAT-inclusive (UK retail prices are) and returns
+``gross × rate / (100 + rate)``;
 ``FLAT_RATE`` returns ``gross × flat_rate_pct``; ``MARGIN`` (second-hand goods) returns
 ``margin × rate / (100 + rate)`` with ``margin = net sales − matched COGS``. VAT rounding is
 ``Decimal`` + ``ROUND_HALF_UP``, the discipline ``app.services.pricing`` already uses.
@@ -52,7 +61,8 @@ from typing import Any, Final, Protocol
 #: The four VAT states the ``accounting.uk_vat`` card offers.
 VAT_SCHEMES: Final[tuple[str, ...]] = ("NONE", "STANDARD", "FLAT_RATE", "MARGIN")
 
-#: Fee types that are Promoted Listings spend, not selling fees.
+#: Fee types that are Promoted Listings spend, not selling fees. Any ``PROMOTED_*`` token is
+#: treated the same way by :func:`_fee_bucket`, so eBay's future spellings stay classified.
 AD_FEE_TYPES: Final[frozenset[str]] = frozenset(
     {
         "AD_FEE",
@@ -61,6 +71,11 @@ AD_FEE_TYPES: Final[frozenset[str]] = frozenset(
         "PROMOTED_LISTINGS_GENERAL_FEE",
     }
 )
+
+#: The aggregate fee line the importer synthesises from ``totalFeeAmount`` when a payload has
+#: no per-fee lines (``orderLineItems[].marketplaceFees`` / ``marketplaceFees``); it is a
+#: selling fee, not a separate kind of charge.
+AGGREGATE_FEE_TYPE: Final = "TOTAL_FEES"
 
 #: Fee types that belong to the "selling fees" bucket. Anything not listed (and not an ad fee)
 #: goes to ``other_fees`` — an unknown future type is reported, never dropped or crashed on.
@@ -73,6 +88,7 @@ SELLING_FEE_TYPES: Final[frozenset[str]] = frozenset(
         "REGULATORY_OPERATING_FEE",
         "VERIFICATION_FEE",
         "INTERNATIONAL_LISTING_FEE",
+        AGGREGATE_FEE_TYPE,
     }
 )
 
@@ -235,7 +251,7 @@ def fee_input_vat_cents(
 
 def _fee_bucket(fee_type: str) -> str:
     token = (fee_type or "").strip().upper()
-    if token in AD_FEE_TYPES:
+    if token in AD_FEE_TYPES or token.startswith("PROMOTED_"):
         return "ad"
     if token in SELLING_FEE_TYPES or token.startswith("FINAL_VALUE_FEE"):
         return "selling"
@@ -257,6 +273,7 @@ def build_breakdown(
     payout_currency = (payout.currency or "GBP").strip().upper()
     gross = refunds = labels = other = 0
     selling = ad = other_fees = total_fees = collected_tax = 0
+    movements = 0
     foreign = 0
     currencies: set[str] = {payout_currency}
     sale_orders: list[str] = []
@@ -270,27 +287,16 @@ def build_breakdown(
             foreign += 1
             continue
         amount = int(tx.amount_cents or 0)
-        kind = (tx.transaction_type or "").strip().upper()
-        if kind in SALE_TYPES:
-            gross += amount
-            if amount > 0:
-                order = (tx.order_id or "").strip() or f"transaction:{tx.transaction_id}"
-                if order not in seen_orders:
-                    seen_orders.add(order)
-                    sale_orders.append(order)
-        elif kind in REFUND_TYPES:
-            refunds += amount
-        elif kind in SHIPPING_LABEL_TYPES:
-            labels += amount
-        else:
-            other += amount
-        if tx.ebay_collected_tax_cents:
-            collected_tax += int(tx.ebay_collected_tax_cents)
+        # eBay's amount is already net of the fees attached to this transaction: the fee lines
+        # are bucketed as fees and added back here so each movement is counted at its pre-fee
+        # value. A NON_SALE_CHARGE whose amount *is* the fee nets to 0 in the movement buckets.
+        row_fee_total = 0
         for fee in tx.fees or ():
             fee_currency = (fee.currency or payout_currency).strip().upper()
             if fee_currency != payout_currency:
                 continue
             cents = int(fee.amount_cents or 0)
+            row_fee_total += cents
             total_fees += cents
             bucket = _fee_bucket(fee.fee_type)
             if bucket == "ad":
@@ -299,8 +305,26 @@ def build_breakdown(
                 selling += cents
             else:
                 other_fees += cents
+        movement = amount + row_fee_total
+        movements += amount
+        kind = (tx.transaction_type or "").strip().upper()
+        if kind in SALE_TYPES:
+            gross += movement
+            if amount > 0:
+                order = (tx.order_id or "").strip() or f"transaction:{tx.transaction_id}"
+                if order not in seen_orders:
+                    seen_orders.add(order)
+                    sale_orders.append(order)
+        elif kind in REFUND_TYPES:
+            refunds += movement
+        elif kind in SHIPPING_LABEL_TYPES:
+            labels += movement
+        else:
+            other += movement
+        if tx.ebay_collected_tax_cents:
+            collected_tax += int(tx.ebay_collected_tax_cents)
 
-    transaction_total = gross + refunds + labels + other
+    transaction_total = movements
     payout_amount = int(payout.amount_cents or 0)
     difference = transaction_total - payout_amount
     reconciled = difference == 0 and foreign == 0
@@ -397,6 +421,7 @@ def build_breakdown(
 
 __all__ = [
     "AD_FEE_TYPES",
+    "AGGREGATE_FEE_TYPE",
     "DEFAULT_FLAT_RATE_PCT",
     "DEFAULT_VAT_RATE_PCT",
     "REFUND_TYPES",

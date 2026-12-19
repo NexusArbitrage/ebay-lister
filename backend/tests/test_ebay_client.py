@@ -18,6 +18,7 @@ from app.services.ebay.client import (
 )
 from app.services.ebay.metering import CallTracker
 from app.services.ebay.transport import (
+    CONNECTION_RETRIES,
     DEFAULT_TIMEOUT_SECONDS,
     LOCAL_ADDRESS,
     build_http_client,
@@ -344,6 +345,26 @@ def test_factory_pins_ipv4_and_defaults_to_a_thirty_second_timeout() -> None:
         # 0.0.0.0 forces IPv4, so a macOS box without a working IPv6 route cannot stall.
         assert _pool_local_address(http) == "0.0.0.0" == LOCAL_ADDRESS
         assert http.timeout == httpx.Timeout(30.0) == httpx.Timeout(DEFAULT_TIMEOUT_SECONDS)
+
+
+def test_the_transport_retries_dropped_connections_before_the_client_sees_them() -> None:
+    with build_http_client() as http:
+        pool = getattr(http._transport, "_pool", None)
+        assert pool is not None
+        assert pool._retries == CONNECTION_RETRIES == 2
+
+
+def test_get_and_get_json_pass_extra_headers_through() -> None:
+    fake = FakeEbay()
+    client = make_client(fake, make_settings())
+    extra = {"X-ebay-Signature-Key": "jwe-blob", "Signature-Input": "sig1=()"}
+
+    client.get_json(INVENTORY_PATH, extra_headers=extra)
+
+    request = fake.requests[-1]
+    assert request.headers["x-ebay-signature-key"] == "jwe-blob"
+    assert request.headers["signature-input"] == "sig1=()"
+    assert request.headers["authorization"] == f"Bearer {ACCESS_TOKEN}"
 
 
 def test_client_and_auth_manager_both_use_the_pinned_transport() -> None:

@@ -210,6 +210,12 @@ function VatCardBody({
           on={auth.finances_scope !== false}
         />
         <Flag
+          label={`finances signing key ${
+            auth.finances_signing_key_configured ? "configured" : "missing"
+          }`}
+          on={auth.finances_signing_key_configured}
+        />
+        <Flag
           label={`eBay fees ${draft.ebay_fees_include_vat ? "include" : "exclude"} VAT`}
           on={draft.ebay_fees_include_vat}
         />
@@ -1390,6 +1396,16 @@ export function SettingsPage() {
                 scope, so the Finances sync will be refused. Re-run{" "}
                 <span className="font-mono">scripts/ebay_oauth_bootstrap.py</span> and replace{" "}
                 <span className="font-mono">EBAY_REFRESH_TOKEN</span>, then restart the API.
+              </p>
+            ) : null}
+            {!state.auth.finances_signing_key_configured ? (
+              <p className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                No RFC 9421 signing key is configured, so Sell Finances calls go out unsigned —
+                eBay UK/EU accounts refuse those with a 403 (it looks like a missing scope but
+                is not). Run <span className="font-mono">scripts/ebay_signing_key_bootstrap.py</span>{" "}
+                once, add <span className="font-mono">EBAY_SIGNING_JWE</span> and{" "}
+                <span className="font-mono">EBAY_SIGNING_PRIVATE_KEY</span> to{" "}
+                <span className="font-mono">backend/.env</span>, then restart the API.
               </p>
             ) : null}
             {vatDraft ? <VatCardBody draft={vatDraft} auth={state.auth} onChange={updateVat} /> : (

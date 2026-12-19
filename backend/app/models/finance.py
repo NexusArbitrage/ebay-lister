@@ -12,7 +12,12 @@ Four tables, one purpose: make ``GET /finances/*`` a **0-call local read** once 
   nullable and indexed because eBay can list a transaction before it lands in a payout.
 * :class:`EbayTransactionFee` — the fee breakdown of a transaction (``FINAL_VALUE_FEE``,
   ``AD_FEE``, ``SHIPPING_LABEL``, …), stored as positive magnitudes exactly as eBay reports
-  them. Replaced wholesale on every sync so a re-run can never leave stale lines.
+  them. A line comes from one of three places: eBay's ``orderLineItems[].marketplaceFees[]``
+  (or a top-level ``marketplaceFees[]``), the top-level ``feeType`` of a ``NON_SALE_CHARGE``
+  debit (whose amount *is* the fee), or a ``TOTAL_FEES`` aggregate synthesised from
+  ``totalFeeAmount`` when the payload carried no per-fee lines. Replaced wholesale on every
+  sync — and re-parsed from the stored ``raw`` payload on a payout refresh — so a re-run can
+  never leave stale lines.
 * :class:`EbayFinanceSyncRun` — one audit row per sync: window, counts, calls spent and the
   cached ``sellerFundsSummary`` payload (so Available / Processing / On Hold renders with 0
   calls).

@@ -851,6 +851,8 @@ export interface EbayAuthStatus {
   finances_scope: boolean | null;
   /** `true` once an exchange proved the finances scope is missing (re-auth needed). */
   finances_reauth_required: boolean;
+  /** `true` when EBAY_SIGNING_JWE + EBAY_SIGNING_PRIVATE_KEY are both configured. */
+  finances_signing_key_configured: boolean;
 }
 
 export interface EbayTokenRefresh {

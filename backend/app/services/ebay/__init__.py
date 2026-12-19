@@ -12,6 +12,7 @@ from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import (
     EbayApiError,
     EbayAuthError,
+    EbayDigitalSignatureError,
     EbayError,
     EbayNotConfiguredError,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "EbayAuthError",
     "EbayAuthManager",
     "EbayClient",
+    "EbayDigitalSignatureError",
     "EbayError",
     "EbayNotConfiguredError",
 ]

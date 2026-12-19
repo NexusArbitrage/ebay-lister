@@ -13,8 +13,9 @@ Call costs are the contract:
 * ``GET /finances/payouts/{id}?refresh=true`` — **exactly 1 call** (``getPayout``).
 
 Failures are typed: a refresh token without ``sell.finances`` is 409
-``FINANCES_SCOPE_MISSING`` (refused before any call when the exchange already proved it),
-a marketplace Finances does not serve is 422 ``FINANCES_MARKETPLACE_UNSUPPORTED``.
+``FINANCES_SCOPE_MISSING`` (refused before any call when the exchange already proved it), a
+missing/invalid UK/EU RFC 9421 digital signature is 409 ``EBAY_DIGITAL_SIGNATURE_REQUIRED``,
+and a marketplace Finances does not serve is 422 ``FINANCES_MARKETPLACE_UNSUPPORTED``.
 """
 
 from __future__ import annotations
@@ -94,7 +95,7 @@ def estimate_sync(
     response_model=SyncResponse,
     summary="Fetch payouts, transactions and fees into the mirror (3+ eBay calls)",
     responses={
-        409: {"description": "The refresh token lacks sell.finances"},
+        409: {"description": "Missing sell.finances scope or RFC 9421 digital signature"},
         422: {"description": "Unsupported marketplace or invalid window"},
     },
 )
@@ -200,7 +201,11 @@ def list_payouts(
     summary="One payout's breakdown and transactions (0 calls; refresh=true spends 1)",
     responses={
         404: {"description": "Unknown payout id (run a sync first)"},
-        409: {"description": "The refresh token lacks sell.finances (refresh only)"},
+        409: {
+            "description": (
+                "Missing sell.finances scope or RFC 9421 digital signature (refresh only)"
+            )
+        },
     },
 )
 def payout_detail(

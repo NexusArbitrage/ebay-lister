@@ -38,6 +38,10 @@ os.environ.update(
         "EBAY_CLIENT_ID": "",
         "EBAY_CLIENT_SECRET": "",
         "EBAY_REFRESH_TOKEN": "",
+        # Blank so a developer's real signing key never signs or leaks into the suite.
+        "EBAY_SIGNING_KEY_ID": "",
+        "EBAY_SIGNING_JWE": "",
+        "EBAY_SIGNING_PRIVATE_KEY": "",
         "R2_ACCOUNT_ID": "",
         "R2_BUCKET": "",
         "R2_ACCESS_KEY_ID": "",

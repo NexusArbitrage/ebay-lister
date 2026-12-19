@@ -10,12 +10,23 @@ The whole module is shaped by one rule: **spending calls is the exception, readi
 * ``summary`` / ``list_payouts`` / ``payout_detail`` / ``export_csv`` — 0 calls. They read the
   mirror through :mod:`app.services.finance_breakdown`, whose sums are integer pence.
 
+**Fee lines** are parsed from real ``apiz.ebay.com`` payloads, in this order: the per-line
+``orderLineItems[].marketplaceFees[]`` (where eBay UK actually sends selling fees), then a
+top-level ``marketplaceFees[]``, then a legacy top-level ``fees[]``. When a payload carries no
+fee lines at all, :func:`_derived_fee_rows` derives them so the math still reconciles: a
+``NON_SALE_CHARGE`` debit with a top-level ``feeType`` *is* its fee (``AD_FEE`` → Promoted
+Listings), and any other transaction with ``totalFeeAmount`` gets one ``TOTAL_FEES`` line.
+``order_id`` falls back to ``references[].referenceId`` where ``referenceType == "ORDER_ID"``
+(Promoted Listings charges link back to their order that way).
+
 ``run_sync(force=False)`` short-circuits when a completed sync finished less than
 :data:`MIN_SYNC_INTERVAL_SECONDS` ago (a double-clicked button must not spend calls twice);
 ``force=True`` always re-fetches.
 
 ``payout_detail(refresh=True, ...)`` is the one read that can spend a call: exactly 1
-(``getPayout``) to refresh a payout's bank metadata; its transactions stay as last synced.
+(``getPayout``) to refresh a payout's bank metadata, after which the payout's stored raw
+transaction payloads are **re-parsed locally** (0 extra calls) so rows pick up the current
+fee/order parsing in place. Transaction *data* still only changes on a sync.
 """
 
 from __future__ import annotations
@@ -285,6 +296,24 @@ def _first_line_item_id(payload: Mapping[str, Any]) -> str | None:
     return _text(payload.get("lineItemId")) or _text(payload.get("orderLineItemId"))
 
 
+def _reference_id(payload: Mapping[str, Any], reference_type: str) -> str | None:
+    """The first ``references[].referenceId`` whose ``referenceType`` matches (eBay's link)."""
+    wanted = reference_type.strip().upper()
+    references = payload.get("references")
+    if not isinstance(references, list):
+        return None
+    for reference in references:
+        if not isinstance(reference, Mapping):
+            continue
+        kind = (_text(reference.get("referenceType")) or "").upper()
+        if kind != wanted:
+            continue
+        reference_id = _text(reference.get("referenceId"), 64)
+        if reference_id:
+            return reference_id
+    return None
+
+
 def _transaction_values(
     payload: Mapping[str, Any],
     marketplace_id: str,
@@ -296,6 +325,9 @@ def _transaction_values(
         return None
     amount = payload.get("amount")
     booking = _text(payload.get("bookingEntry"))
+    # Promoted Listings NON_SALE_CHARGE rows carry no top-level orderId: the order is a
+    # ``references[]`` entry with ``referenceType: "ORDER_ID"``.
+    order_id = _text(payload.get("orderId"), 64) or _reference_id(payload, "ORDER_ID")
     return {
         "transaction_id": transaction_id,
         "payout_id": _text(payload.get("payoutId"), 64),
@@ -309,7 +341,7 @@ def _transaction_values(
         "total_fee_amount_cents": parse_amount_cents(payload.get("totalFeeAmount")),
         "total_fee_basis_amount_cents": parse_amount_cents(payload.get("totalFeeBasisAmount")),
         "ebay_collected_tax_cents": parse_amount_cents(payload.get("ebayCollectedTax")),
-        "order_id": _text(payload.get("orderId"), 64),
+        "order_id": order_id,
         "order_line_item_id": _first_line_item_id(payload),
         "sales_record_reference": _text(payload.get("salesRecordReference"), 64),
         "transaction_memo": _text(payload.get("transactionMemo"), 255),
@@ -318,12 +350,12 @@ def _transaction_values(
     }
 
 
-def _fee_values(
-    payload: Mapping[str, Any],
+def _fee_rows_from_list(
+    fees_raw: Any,
     parent_line_item_id: str | None,
     default_currency: str,
 ) -> list[dict[str, Any]]:
-    fees_raw = payload.get("fees")
+    """Parse one eBay fee list (``marketplaceFees`` / legacy ``fees``) into fee-row dicts."""
     if not isinstance(fees_raw, list):
         return []
     rows: list[dict[str, Any]] = []
@@ -343,6 +375,86 @@ def _fee_values(
             }
         )
     return rows
+
+
+def _order_line_item_fees(
+    payload: Mapping[str, Any], default_currency: str
+) -> list[dict[str, Any]]:
+    """Fee lines from ``orderLineItems[].marketplaceFees[]`` — where eBay UK really puts them."""
+    items = payload.get("orderLineItems")
+    if not isinstance(items, list):
+        return []
+    rows: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        parent = _text(item.get("lineItemId")) or _text(item.get("orderLineItemId"))
+        rows.extend(_fee_rows_from_list(item.get("marketplaceFees"), parent, default_currency))
+    return rows
+
+
+def _derived_fee_rows(payload: Mapping[str, Any], default_currency: str) -> list[dict[str, Any]]:
+    """Fee rows for payloads that carry no fee list, so the money still reconciles.
+
+    * A ``NON_SALE_CHARGE`` **debit** with a top-level ``feeType`` (Promoted Listings
+      ``AD_FEE``, insertion, subscription, …) *is* its fee: the movement amount becomes one
+      fee line. ``CREDIT`` rows are deliberately left alone — a future credit non-sale charge
+      must not be counted in both ``other_charges`` and ``total_fees``.
+    * Any other transaction with a positive ``totalFeeAmount`` gets one ``TOTAL_FEES`` line
+      (bucketed as a selling fee), which is exactly the amount eBay already deducted.
+    """
+    transaction_type = (_text(payload.get("transactionType")) or "").upper()
+    booking = (_text(payload.get("bookingEntry")) or "").upper()
+    fee_type = (_text(payload.get("feeType")) or "").upper()
+    amount = payload.get("amount")
+    line_item_id = _first_line_item_id(payload)
+    if transaction_type == "NON_SALE_CHARGE" and booking == "DEBIT" and fee_type:
+        cents = abs(parse_amount_cents(amount) or 0)
+        if cents == 0:
+            return []
+        return [
+            {
+                "fee_type": fee_type[:48],
+                "amount_cents": cents,
+                "currency": amount_currency(amount, default_currency),
+                "booking_entry": booking,
+                "line_item_id": line_item_id,
+                "fee_memo": _text(payload.get("transactionMemo"), 255),
+            }
+        ]
+    total_fee_cents = parse_amount_cents(payload.get("totalFeeAmount"))
+    if total_fee_cents is None or total_fee_cents == 0:
+        return []
+    return [
+        {
+            "fee_type": finance_breakdown.AGGREGATE_FEE_TYPE,
+            "amount_cents": abs(total_fee_cents),
+            "currency": amount_currency(amount, default_currency),
+            "booking_entry": booking or None,
+            "line_item_id": line_item_id,
+            "fee_memo": _text(payload.get("transactionMemo"), 255),
+        }
+    ]
+
+
+def _fee_values(
+    payload: Mapping[str, Any],
+    parent_line_item_id: str | None,
+    default_currency: str,
+) -> list[dict[str, Any]]:
+    """Every fee line of one transaction, from the first source the payload actually has."""
+    rows = _order_line_item_fees(payload, default_currency)
+    if rows:
+        return rows
+    rows = _fee_rows_from_list(
+        payload.get("marketplaceFees"), parent_line_item_id, default_currency
+    )
+    if rows:
+        return rows
+    rows = _fee_rows_from_list(payload.get("fees"), parent_line_item_id, default_currency)
+    if rows:
+        return rows
+    return _derived_fee_rows(payload, default_currency)
 
 
 # --------------------------------------------------------------------------- #
@@ -508,6 +620,32 @@ def _upsert_transactions(
         fees_written += len(fee_rows)
     db.flush()
     return len(parsed), fees_written
+
+
+def _reparse_payout_transactions(
+    db: Session,
+    payout_id: str,
+    marketplace_id: str,
+    default_currency: str,
+    now: datetime,
+) -> int:
+    """Re-parse a payout's stored raw payloads in place — **0 eBay calls**.
+
+    Used by ``payout_detail(refresh=True)`` so a parsing fix (``orderLineItems[].marketplaceFees``,
+    ``references`` order links, derived fee rows) lands on already-synced rows without a sync.
+    The raw eBay payload is kept verbatim on every transaction, so :func:`_upsert_transactions`
+    can rewrite the parsed columns and fee lines from it. Returns the rows touched.
+    """
+    rows = db.scalars(
+        select(EbayFinanceTransaction)
+        .options(selectinload(EbayFinanceTransaction.fees))
+        .where(EbayFinanceTransaction.payout_id == payout_id)
+    )
+    payloads = [dict(row.raw) for row in rows if isinstance(row.raw, Mapping) and row.raw]
+    if not payloads:
+        return 0
+    upserted, _fees = _upsert_transactions(db, payloads, marketplace_id, default_currency, now)
+    return upserted
 
 
 def _reconcile(db: Session, payouts: Mapping[str, EbayPayout]) -> tuple[int, int]:
@@ -1042,7 +1180,12 @@ def payout_detail(
     client: EbayClient | None = None,
     settings: Settings | None = None,
 ) -> PayoutDetail:
-    """One payout's breakdown. 0 calls normally; ``refresh=True`` spends exactly 1."""
+    """One payout's breakdown. 0 calls normally; ``refresh=True`` spends exactly 1.
+
+    ``refresh=True`` spends that single call on ``getPayout`` (bank metadata) and then
+    re-parses the payout's already-stored raw transaction payloads locally, so existing
+    ``ebay_finance_transactions`` rows pick up the current fee/``references`` parsing in place.
+    """
     token = str(payout_id or "").strip()
     payout = db.scalars(select(EbayPayout).where(EbayPayout.payout_id == token)).first()
     if payout is None:
@@ -1060,16 +1203,25 @@ def payout_detail(
             )
         finances.scope_guard(client)
         payload = finances.get_payout(client, token)
+        now = utcnow()
         values = _payout_values(
             payload,
             payout.marketplace_id,
-            utcnow(),
+            now,
             payout.currency or (settings or get_settings()).ebay_default_currency or "GBP",
         )
         if values is not None:
             for key, value in values.items():
                 setattr(payout, key, value)
             db.flush()
+            # 0 extra calls: rewrite the parsed columns + fee lines from the stored raw payloads.
+            _reparse_payout_transactions(
+                db,
+                payout.payout_id,
+                payout.marketplace_id,
+                payout.currency or "GBP",
+                now,
+            )
             refreshed = True
 
     transactions = tuple(
@@ -1106,8 +1258,18 @@ def _iso(moment: datetime | None) -> str:
     return moment.isoformat(sep=" ") if moment is not None else ""
 
 
+def _cents_text(cents: int) -> str:
+    """``12498`` → ``"124.98"`` — the plain decimal an accountant's spreadsheet expects."""
+    return f"{Decimal(cents) / Decimal(100):.2f}"
+
+
 def export_csv(db: Session, payout_id: str) -> str:
-    """One payout's transactions as CSV for an accountant — 0 eBay calls."""
+    """One payout's transactions as CSV for an accountant — 0 eBay calls.
+
+    After the five-column-per-movement block, a blank line and a ``RECONCILIATION`` trailer
+    spell out the proof: ``gross_sales + refunds − ebay_fees (selling + promoted listings +
+    other) − shipping_labels − other_charges == transactions_total == payout_amount``.
+    """
     detail = payout_detail(db, payout_id)
     breakdown = detail.view.breakdown
     buffer = io.StringIO()
@@ -1151,16 +1313,33 @@ def export_csv(db: Session, payout_id: str) -> str:
                 _iso(tx.transaction_date),
                 tx.transaction_type,
                 tx.booking_entry or "",
-                f"{Decimal(int(tx.amount_cents or 0)) / Decimal(100):.2f}",
+                _cents_text(int(tx.amount_cents or 0)),
                 int(tx.amount_cents or 0),
                 tx.order_id or "",
                 tx.order_line_item_id or "",
-                f"{Decimal(fee_total) / Decimal(100):.2f}",
+                _cents_text(fee_total),
                 fee_total,
                 fee_text,
                 "yes" if breakdown.reconciled else "no",
             ]
         )
+    writer.writerow([])
+    reconciliation: list[tuple[str, int]] = [
+        ("gross_sales", breakdown.gross_sales_cents),
+        ("refunds", breakdown.refunds_cents),
+        ("selling_fees", breakdown.selling_fees_cents),
+        ("promoted_listings_fees", breakdown.ad_fees_cents),
+        ("other_fees", breakdown.other_fees_cents),
+        ("ebay_fees", -breakdown.total_fees_cents),
+        ("shipping_labels", breakdown.shipping_labels_cents),
+        ("other_charges", breakdown.other_charges_cents),
+        ("transactions_total", breakdown.transaction_total_cents),
+        ("payout_amount", breakdown.payout_amount_cents),
+        ("difference", breakdown.difference_cents),
+    ]
+    for label, cents in reconciliation:
+        writer.writerow(["RECONCILIATION", label, _cents_text(cents), cents])
+    writer.writerow(["RECONCILIATION", "reconciled", "yes" if breakdown.reconciled else "no"])
     return buffer.getvalue()
 
 

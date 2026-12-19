@@ -11,16 +11,24 @@ trusting the code under test to report its own honesty.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs
 
 import httpx
 from app.core.config import Settings
+from app.services.ebay import signing
 from app.services.ebay.client import EbayClient
 from app.services.storage.fake import LocalFakeStorage
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
 #: The token the fake hands out; asserted on the ``Authorization`` header.
 ACCESS_TOKEN = "fake-access-token"
@@ -224,6 +232,10 @@ def _pence(value: str) -> int:
     return int(whole) * 100 + int((fraction + "00")[:2])
 
 
+def _money_text(cents: int) -> str:
+    return f"{cents // 100}.{cents % 100:02d}"
+
+
 def sale_transaction(
     transaction_id: str = "TX-SALE-1",
     *,
@@ -236,7 +248,12 @@ def sale_transaction(
     date: str = "2026-12-09T10:15:00.000Z",
     ebay_collected_tax: str | None = None,
 ) -> dict[str, Any]:
-    """One ``SALE`` transaction: positive ``amount.value`` + ``bookingEntry: CREDIT``."""
+    """One ``SALE`` transaction shaped like ``apiz.ebay.com`` really sends it.
+
+    ``amount.value`` is the **net** credit after the selling fees (``amount + totalFeeAmount``
+    == ``totalFeeBasisAmount``), and the fee lines live on
+    ``orderLineItems[].marketplaceFees[]`` — there is no top-level ``fees[]`` on real payloads.
+    """
     row: dict[str, Any] = {
         "transactionId": transaction_id,
         "transactionType": "SALE",
@@ -246,12 +263,6 @@ def sale_transaction(
         "bookingEntry": "CREDIT",
         "currency": currency,
         "orderId": order_id,
-        "orderLineItems": [
-            {
-                "lineItemId": line_item_id,
-                "feeBasisAmount": {"value": amount, "currency": currency},
-            }
-        ],
         "salesRecordReference": f"SR-{order_id}",
     }
     if payout_id:
@@ -264,14 +275,16 @@ def sale_transaction(
             fee_line("FINAL_VALUE_FEE_FIXED_PER_ORDER", "0.30", currency=currency),
         ]
     )
+    line_item: dict[str, Any] = {"lineItemId": line_item_id}
+    total = sum(_pence(str(fee["amount"]["value"])) for fee in fee_rows)
+    gross = _pence(amount) + total
+    line_item["feeBasisAmount"] = {"value": _money_text(gross), "currency": currency}
     if fee_rows:
-        total = sum(_pence(str(fee["amount"]["value"])) for fee in fee_rows)
-        row["fees"] = fee_rows
-        row["totalFeeAmount"] = {
-            "value": f"{total // 100}.{total % 100:02d}",
-            "currency": currency,
-        }
-        row["totalFeeBasisAmount"] = {"value": amount, "currency": currency}
+        line_item["marketplaceFees"] = fee_rows
+    row["orderLineItems"] = [line_item]
+    if fee_rows:
+        row["totalFeeAmount"] = {"value": _money_text(total), "currency": currency}
+        row["totalFeeBasisAmount"] = {"value": _money_text(gross), "currency": currency}
     if ebay_collected_tax is not None:
         row["ebayCollectedTax"] = {"value": ebay_collected_tax, "currency": currency}
     return row
@@ -287,8 +300,14 @@ def debit_transaction(
     currency: str = "GBP",
     date: str = "2026-12-09T10:20:00.000Z",
     memo: str | None = None,
+    fee_type: str | None = None,
+    references: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """A ``DEBIT`` movement with a **positive** ``amount.value`` (how eBay UK reports it)."""
+    """A ``DEBIT`` movement with a **positive** ``amount.value`` (how eBay UK reports it).
+
+    ``fee_type`` is eBay's top-level ``feeType`` on a ``NON_SALE_CHARGE`` (``AD_FEE`` for
+    Promoted Listings); ``references`` is its order link (``referenceType: "ORDER_ID"``).
+    """
     row: dict[str, Any] = {
         "transactionId": transaction_id,
         "transactionType": transaction_type,
@@ -304,6 +323,10 @@ def debit_transaction(
         row["orderId"] = order_id
     if memo:
         row["transactionMemo"] = memo
+    if fee_type:
+        row["feeType"] = fee_type
+    if references:
+        row["references"] = references
     return row
 
 
@@ -357,6 +380,79 @@ def uk_payout_transactions() -> list[dict[str, Any]]:
             amount="1.50",
             date="2026-12-09T14:00:00.000Z",
             memo="Store subscription",
+        ),
+    ]
+
+
+#: The payout behind :func:`uk_production_payout_transactions` (anonymized from production).
+PRODUCTION_PAYOUT_ID = "7901262943"
+
+
+def uk_production_payout_transactions() -> list[dict[str, Any]]:
+    """The five real movements of production payout ``7901262943`` — they sum to ``97.55``.
+
+    ``49.73 + 58.72 − 1.32 − 4.20 − 5.38 = 97.55``: two ``SALE`` credits whose ``amount`` is
+    the **net** after selling fees (basis ``54.99`` / ``69.99``, ``totalFeeAmount`` ``5.26`` /
+    ``11.27``, per-fee lines on ``orderLineItems[].marketplaceFees[]``), two Promoted Listings
+    ``AD_FEE`` ``NON_SALE_CHARGE`` debits linked to their order via ``references[]`` (no
+    top-level ``orderId``) and one eBay shipping label. Buyer-paid gross is ``124.98``.
+    """
+    order_a = "13-15578-21823"
+    order_b = "19-15565-10956"
+    return [
+        sale_transaction(
+            "TX-PROD-SALE-1",
+            order_id=order_a,
+            line_item_id="LI-PROD-1",
+            amount="49.73",
+            fees=[
+                fee_line("FINAL_VALUE_FEE_FIXED_PER_ORDER", "0.48"),
+                fee_line("FINAL_VALUE_FEE", "4.55"),
+                fee_line("REGULATORY_OPERATING_FEE", "0.23"),
+            ],
+            payout_id=PRODUCTION_PAYOUT_ID,
+            date="2026-12-11T09:12:00.000Z",
+        ),
+        sale_transaction(
+            "TX-PROD-SALE-2",
+            order_id=order_b,
+            line_item_id="LI-PROD-2",
+            amount="58.72",
+            fees=[
+                fee_line("FINAL_VALUE_FEE_FIXED_PER_ORDER", "0.48"),
+                fee_line("FINAL_VALUE_FEE", "10.50"),
+                fee_line("REGULATORY_OPERATING_FEE", "0.29"),
+            ],
+            payout_id=PRODUCTION_PAYOUT_ID,
+            date="2026-12-11T10:48:00.000Z",
+        ),
+        debit_transaction(
+            "NON_SALE_CHARGE",
+            "TX-PROD-AD-1",
+            amount="1.32",
+            payout_id=PRODUCTION_PAYOUT_ID,
+            date="2026-12-11T11:20:00.000Z",
+            memo="Promoted Listings - General fee",
+            fee_type="AD_FEE",
+            references=[{"referenceId": order_a, "referenceType": "ORDER_ID"}],
+        ),
+        debit_transaction(
+            "NON_SALE_CHARGE",
+            "TX-PROD-AD-2",
+            amount="4.20",
+            payout_id=PRODUCTION_PAYOUT_ID,
+            date="2026-12-11T11:25:00.000Z",
+            memo="Promoted Listings - General fee",
+            fee_type="AD_FEE",
+            references=[{"referenceId": order_b, "referenceType": "ORDER_ID"}],
+        ),
+        debit_transaction(
+            "SHIPPING_LABEL",
+            "TX-PROD-LABEL-1",
+            amount="5.38",
+            payout_id=PRODUCTION_PAYOUT_ID,
+            order_id=order_a,
+            date="2026-12-11T13:05:00.000Z",
         ),
     ]
 
@@ -686,6 +782,8 @@ class FakeEbay:
     funds_summary: dict[str, Any] = field(default_factory=lambda: dict(UK_FUNDS_SUMMARY))
     #: When set, every Sell Finances path answers with this status code (403 = no scope).
     finances_failure_status: int | None = None
+    #: ``errors[]`` returned with ``finances_failure_status`` (default: the 1100 scope error).
+    finances_failure_errors: list[dict[str, Any]] | None = None
     #: When set, only ``seller_funds_summary`` answers with this status code.
     funds_summary_failure_status: int | None = None
     #: When True, ``seller_funds_summary`` answers 204 with no body.
@@ -869,7 +967,12 @@ class FakeEbay:
                     },
                 )
             self.finances_requests.append(
-                {"path": path, "host": host, "params": dict(request.url.params)}
+                {
+                    "path": path,
+                    "host": host,
+                    "params": dict(request.url.params),
+                    "headers": dict(request.headers),
+                }
             )
             return self._finances(request, path)
         if host not in API_HOSTS:
@@ -1163,10 +1266,10 @@ class FakeEbay:
         collections: a wrong verb, missing header or missing filter is a 400, not a silent 200.
         """
         if self.finances_failure_status is not None:
-            return httpx.Response(
-                self.finances_failure_status,
-                json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
-            )
+            errors = self.finances_failure_errors or [
+                {"errorId": 1100, "message": "Insufficient permissions."}
+            ]
+            return httpx.Response(self.finances_failure_status, json={"errors": errors})
         if request.method != "GET" or request.content:
             return self._bad_request()
         marketplace = str(request.headers.get("x-ebay-c-marketplace-id") or "").strip().upper()
@@ -1571,6 +1674,74 @@ def comp_row(
     }
 
 
+#: The opaque JWE a test signing key carries (eBay's is a long encrypted blob; any string works).
+SIGNING_JWE = "fake-signing-jwe"
+
+
+@dataclass(frozen=True)
+class SigningKey:
+    """A fresh Ed25519 key pair in the shapes ``.env`` stores (test-only, never an eBay key)."""
+
+    private_key: Ed25519PrivateKey
+    jwe: str = SIGNING_JWE
+
+    @property
+    def private_key_b64(self) -> str:
+        """``EBAY_SIGNING_PRIVATE_KEY``: base64 PKCS#8 DER, exactly as eBay returns it."""
+        der = self.private_key.private_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        return base64.b64encode(der).decode("ascii")
+
+    @property
+    def public_key(self) -> Ed25519PublicKey:
+        return self.private_key.public_key()
+
+    def settings(self, **overrides: Any) -> Settings:
+        """``make_settings`` with this key wired into the three signing fields."""
+        values: dict[str, Any] = {
+            "ebay_signing_key_id": "KEY-TEST-1",
+            "ebay_signing_jwe": self.jwe,
+            "ebay_signing_private_key": self.private_key_b64,
+        }
+        values.update(overrides)
+        return make_settings(**values)
+
+
+def make_signing_key() -> SigningKey:
+    """A fresh Ed25519 key pair — the signing counterpart of :func:`make_settings`."""
+    return SigningKey(private_key=Ed25519PrivateKey.generate())
+
+
+def signature_created(headers: Mapping[str, str]) -> int:
+    """The ``created`` timestamp inside a ``Signature-Input`` header (``-1`` when absent)."""
+    lookup = {str(key).lower(): str(value) for key, value in headers.items()}
+    match = re.search(r"created=(\d+)", lookup.get("signature-input", ""))
+    return int(match.group(1)) if match else -1
+
+
+def verify_signature(
+    key: SigningKey,
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    body: bytes | None = None,
+) -> None:
+    """Assert the RFC 9421 headers carry a valid Ed25519 signature for ``key``.
+
+    Raises (``InvalidSignature``) when the signature does not verify, so a test that calls this
+    is proving the base eBay would rebuild — not trusting the signer to report its own honesty.
+    """
+    lookup = {str(header).lower(): str(value) for header, value in headers.items()}
+    encoded = lookup.get("signature", "").removeprefix("sig1=").strip(":")
+    base = signing.build_signature_base(
+        method, url, created=signature_created(lookup), jwe=key.jwe, body=body
+    )
+    key.public_key.verify(base64.b64decode(encoded), base.encode("ascii"))
+
+
 def make_client(fake: FakeEbay, settings: Settings) -> EbayClient:
     """An ``EbayClient`` wired to the fake transport (still the real client code)."""
     http_client = httpx.Client(transport=httpx.MockTransport(fake.handler))
@@ -1601,6 +1772,10 @@ def make_settings(**overrides: Any) -> Settings:
         "ebay_max_retries": 1,
         "ebay_retry_backoff_seconds": 0.0,
         "ebay_max_images_per_listing": 12,
+        # Blank unless a test opts in with ``make_signing_key()``: unsigned is the default.
+        "ebay_signing_key_id": "",
+        "ebay_signing_jwe": "",
+        "ebay_signing_private_key": "",
         "r2_key_prefix": "ebay/",
     }
     values.update(overrides)
@@ -1656,6 +1831,7 @@ __all__ = [
     "PUBLISH_PATH",
     "RETURN_POLICIES",
     "RETURN_PATH",
+    "SIGNING_JWE",
     "SUGGESTIONS_SUFFIX",
     "TOKEN_PATH",
     "TRANSACTIONS_PATH",
@@ -1668,13 +1844,17 @@ __all__ = [
     "comp_row",
     "debit_transaction",
     "fee_line",
+    "SigningKey",
     "make_client",
     "make_settings",
+    "make_signing_key",
     "make_storage",
     "payout_row",
     "sale_transaction",
     "seller_hub_item",
     "seller_hub_offer",
+    "signature_created",
     "uk_payout_transactions",
+    "verify_signature",
 ]
 

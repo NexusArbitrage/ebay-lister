@@ -15,6 +15,9 @@ import type { FinancesSyncEstimate, FinancesSyncRequest } from "../../api/types"
 
 const ESTIMATE_DEBOUNCE_MS = 200;
 
+//: The API's 409 for a missing/invalid RFC 9421 signature names "digital signature".
+const SIGNATURE_ERROR_PATTERN = /digital signature/i;
+
 //: Windows the picker offers; 90 days is the default and matches the backend.
 const WINDOW_OPTIONS: { days: number; label: string }[] = [
   { days: 30, label: "Last 30 days" },
@@ -76,7 +79,8 @@ export function SyncFinancesDialog({
   }, [days]);
 
   const scopeMissing = estimate?.finances_scope === false;
-  const canConfirm = !busy && estimate !== null && !scopeMissing;
+  const signatureMissing = error !== null && SIGNATURE_ERROR_PATTERN.test(error);
+  const canConfirm = !busy && estimate !== null && !scopeMissing && !signatureMissing;
 
   return (
     <div
@@ -175,7 +179,21 @@ export function SyncFinancesDialog({
           </p>
         ) : null}
 
-        {error ? (
+        {error && signatureMissing ? (
+          <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            <p className="font-semibold">
+              eBay refused the request: the UK/EU digital signature is missing or invalid.
+            </p>
+            <p className="mt-1">
+              Sell Finances calls must be signed (RFC 9421). Run{" "}
+              <span className="font-mono">scripts/ebay_signing_key_bootstrap.py</span> once, add{" "}
+              <span className="font-mono">EBAY_SIGNING_JWE</span> and{" "}
+              <span className="font-mono">EBAY_SIGNING_PRIVATE_KEY</span> to{" "}
+              <span className="font-mono">backend/.env</span>, then restart the API.
+            </p>
+            <p className="mt-1 text-[11px] text-amber-700">{error}</p>
+          </div>
+        ) : error ? (
           <p className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
             {error}
           </p>

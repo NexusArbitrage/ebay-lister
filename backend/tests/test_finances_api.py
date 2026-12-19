@@ -22,8 +22,10 @@ from ebay_factory import (
     FakeEbay,
     make_client,
     make_settings,
+    make_signing_key,
     payout_row,
     uk_payout_transactions,
+    verify_signature,
 )
 
 FINANCES = "/api/v1/finances"
@@ -127,7 +129,7 @@ def test_a_sync_imports_the_payout_and_every_read_after_is_free(
     assert summary.status_code == 200, summary.text
     body = summary.json()
     assert body["payouts_count"] == 1
-    assert body["gross_sales_cents"] == 4349
+    assert body["gross_sales_cents"] == 5016  # buyer-paid: eBay's SALE amounts are net of fees
     assert body["refunds_cents"] == -1000
     assert body["shipping_labels_cents"] == -270
     assert body["selling_fees_cents"] == 617
@@ -213,9 +215,9 @@ def test_the_vat_card_changes_the_summary_and_is_editable_from_settings(
 
     body = client.get(f"{FINANCES}/summary", params={"days": 365}).json()
     assert body["vat_scheme"] == "STANDARD"
-    assert body["seller_output_vat_cents"] == 558
+    assert body["seller_output_vat_cents"] == 669  # (5016 - 1000) x 20/120
     assert body["fee_input_vat_cents"] == 111
-    assert body["realized_net_profit_cents"] == 2929 - 558 - 1100 == 1271
+    assert body["realized_net_profit_cents"] == 2929 - 669 - 1100 == 1160
     assert ebay.finances_count() == 3  # the VAT card is local only
 
 
@@ -294,8 +296,12 @@ def test_export_csv_is_an_attachment_with_signed_pence(client, ebay: FakeEbay) -
         == 'attachment; filename="ebay-payout-PAYOUT-UK-1.csv"'
     )
     lines = response.text.strip().splitlines()
-    assert len(lines) == 6
+    # header + five movements + blank separator + 11 proof rows + the reconciled flag
+    assert len(lines) == 19
     assert ",-10.00,-1000," in next(line for line in lines if "TX-REFUND-1" in line)
+    assert "RECONCILIATION,gross_sales,50.16,5016" in lines
+    assert "RECONCILIATION,ebay_fees,-6.67,-667" in lines
+    assert lines[-1] == "RECONCILIATION,reconciled,yes"
     assert ebay.finances_count() == 3
 
 
@@ -308,3 +314,66 @@ def test_auth_status_reports_the_finances_scope_without_a_call(
     assert body["finances_reauth_required"] is False
     assert ebay.finances_count() == 0
     assert ebay.count("/identity/v1/oauth2/token") == 0
+
+
+def test_auth_status_reports_whether_the_signing_key_is_configured(
+    client, ebay: FakeEbay
+) -> None:
+    body = client.get(f"{EBAY}/auth/status").json()
+
+    assert body["finances_signing_key_configured"] is False
+    assert ebay.count("/identity/v1/oauth2/token") == 0
+
+
+def test_a_signed_finances_sync_sends_verifiable_signature_headers(client) -> None:
+    key = make_signing_key()
+    settings = key.settings(ebay_marketplace_id="EBAY_GB")
+    fake = FakeEbay(payouts=[payout_row()], transactions=uk_payout_transactions())
+    ebay_client = make_client(fake, settings)
+    overrides = client.app.dependency_overrides
+    overrides[settings_dependency] = lambda: settings
+    overrides[ebay_client_dependency] = lambda: ebay_client
+    try:
+        response = client.post(f"{FINANCES}/sync", json={})
+        status_body = client.get(f"{EBAY}/auth/status").json()
+    finally:
+        overrides.pop(settings_dependency, None)
+        overrides.pop(ebay_client_dependency, None)
+
+    assert response.status_code == 200, response.text
+    assert status_body["finances_signing_key_configured"] is True
+    assert fake.finances_count() == 3
+    for entry in fake.finances_requests:
+        headers = entry["headers"]
+        assert headers["x-ebay-signature-key"] == key.jwe
+        assert headers["x-ebay-enforce-signature"] == "true"
+        verify_signature(key, "GET", f"https://{entry['host']}{entry['path']}", headers)
+
+
+def test_an_unsigned_sync_is_still_accepted_by_the_fake(client, ebay: FakeEbay) -> None:
+    """No signing key configured: requests go out unsigned (the US/sandbox path)."""
+    _sync(client)
+
+    assert ebay.finances_count() == 3
+    assert all("signature" not in entry["headers"] for entry in ebay.finances_requests)
+
+
+def test_a_signature_refusal_is_a_409_digital_signature_error(client) -> None:
+    fake = FakeEbay(
+        finances_failure_status=403,
+        finances_failure_errors=[
+            {"errorId": 215001, "message": "Missing x-ebay-signature-key header."}
+        ],
+    )
+    settings = make_settings(ebay_marketplace_id="EBAY_GB")
+    overrides = client.app.dependency_overrides
+    overrides[settings_dependency] = lambda: settings
+    overrides[ebay_client_dependency] = lambda: make_client(fake, settings)
+    try:
+        response = client.post(f"{FINANCES}/sync", json={})
+    finally:
+        overrides.pop(settings_dependency, None)
+        overrides.pop(ebay_client_dependency, None)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "EBAY_DIGITAL_SIGNATURE_REQUIRED"

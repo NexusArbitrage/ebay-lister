@@ -227,6 +227,13 @@ class Settings(BaseSettings):
     #: auto-marks it ``ENDED``. This is the fallback for the editable
     #: ``app_settings['ebay.sync_policy'].missing_grace_minutes`` value.
     ebay_sync_missing_grace_minutes: int = 60
+    #: RFC 9421 digital-signature key for the UK/EU Sell Finances API (``apiz`` host). All
+    #: three values are printed by ``scripts/ebay_signing_key_bootstrap.py``; ``jwe`` and
+    #: ``private_key`` are what signs a request, ``key_id`` is informational (the JWE
+    #: itself carries the ``kid`` eBay verifies against).
+    ebay_signing_key_id: str = ""
+    ebay_signing_jwe: str = ""
+    ebay_signing_private_key: str = ""
 
     # --- Cloudflare R2 ---------------------------------------------------
     r2_account_id: str = ""
@@ -292,6 +299,17 @@ class Settings(BaseSettings):
     def ebay_oauth_token_url(self) -> str:
         """Refresh-token exchange endpoint (identical path in both environments)."""
         return f"{self.ebay_api_base_url}/identity/v1/oauth2/token"
+
+    @property
+    def ebay_key_management_api_base_url(self) -> str:
+        """Root URL of the Key Management API — the same ``apiz`` host as Sell Finances."""
+        host = "apiz.ebay.com" if self.ebay_env == "production" else "apiz.sandbox.ebay.com"
+        return f"https://{host}"
+
+    @property
+    def ebay_signing_configured(self) -> bool:
+        """``True`` when both halves of the RFC 9421 signing key (JWE + private key) are set."""
+        return bool(self.ebay_signing_jwe.strip() and self.ebay_signing_private_key.strip())
 
     @property
     def ebay_content_language(self) -> str:

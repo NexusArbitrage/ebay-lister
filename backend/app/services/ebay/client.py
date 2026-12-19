@@ -203,9 +203,14 @@ class EbayClient:
         *,
         params: dict[str, Any] | None = None,
         base: str | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> httpx.Response:
-        """``GET`` with the standard headers (read-only cache syncs)."""
-        return self.request("GET", path, params=params, base=base)
+        """``GET`` with the standard headers (read-only cache syncs).
+
+        ``extra_headers`` is how a caller layers per-request headers on top — the Sell Finances
+        API uses it for the RFC 9421 signature (see :mod:`app.services.ebay.signing`).
+        """
+        return self.request("GET", path, params=params, base=base, extra_headers=extra_headers)
 
     def post(self, path: str, body: Any | None = None) -> httpx.Response:
         """``POST`` a JSON body (bulk endpoints, aspect lookups)."""
@@ -221,9 +226,12 @@ class EbayClient:
         *,
         params: dict[str, Any] | None = None,
         base: str | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """``GET`` and decode JSON (``{}`` for an empty body / a ``204``)."""
-        return decode_json(self.get(path, params=params, base=base))
+        return decode_json(
+            self.get(path, params=params, base=base, extra_headers=extra_headers)
+        )
 
     def post_json(self, path: str, body: Any | None = None) -> dict[str, Any]:
         """``POST`` and decode JSON (``{}`` for an empty body)."""

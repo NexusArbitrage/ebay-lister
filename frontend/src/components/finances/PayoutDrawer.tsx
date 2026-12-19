@@ -3,7 +3,8 @@
  *
  * Opening it costs **0 eBay calls** — the breakdown, the reconciliation proof and every
  * transaction (with fee lines) are already in SQLite. The only button that spends a call is
- * "Refresh payout" (exactly 1, `getPayout`) and it says so before and after.
+ * "Refresh payout" (exactly 1, `getPayout`) and it says so before and after; the stored raw
+ * transaction payloads are then re-parsed locally, which costs nothing.
  */
 
 import { useCallback, useEffect, useState } from "react";
@@ -105,7 +106,7 @@ export function PayoutDrawer({ payoutId, onClose, onRefreshed }: PayoutDrawerPro
       setDetail(next);
       setMessage({
         tone: "ok",
-        text: `Payout refreshed from eBay in ${next.ebay_calls} call — bank metadata updated.`,
+        text: `Payout refreshed from eBay in ${next.ebay_calls} call — bank metadata updated, stored transaction rows re-parsed locally.`,
       });
       onRefreshed?.();
     } catch (error) {
@@ -211,11 +212,20 @@ export function PayoutDrawer({ payoutId, onClose, onRefreshed }: PayoutDrawerPro
 
             <div className="grid gap-3 md:grid-cols-2">
               <Section title="Movements">
-                <Line label="Gross sales" value={formatMoney(b.gross_sales_cents, currency)} />
+                <Line
+                  label="Gross sales"
+                  value={formatMoney(b.gross_sales_cents, currency)}
+                  hint="buyer-paid, before eBay fees"
+                />
                 <Line
                   label="Refunds"
                   value={formatMoney(b.refunds_cents, currency)}
                   tone="text-rose-700"
+                />
+                <Line
+                  label="eBay fees"
+                  value={formatMoney(-b.total_fees_cents, currency)}
+                  hint="selling fees + Promoted Listings (see Fees)"
                 />
                 <Line
                   label="Shipping labels (eBay)"
@@ -317,33 +327,46 @@ export function PayoutDrawer({ payoutId, onClose, onRefreshed }: PayoutDrawerPro
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {detail.transactions.map((tx) => (
-                        <tr key={tx.transaction_id}>
-                          <td className="py-1 pr-2 font-medium text-slate-700">
-                            {tx.transaction_type}
-                          </td>
-                          <td className="py-1 pr-2 font-mono text-slate-500">
-                            {tx.order_id ?? "—"}
-                          </td>
-                          <td
-                            className={`whitespace-nowrap py-1 pr-2 text-right tabular-nums ${
-                              tx.amount_cents < 0 ? "text-rose-700" : "text-slate-800"
-                            }`}
-                          >
-                            {formatMoney(tx.amount_cents, tx.currency)}
-                          </td>
-                          <td className="py-1 text-slate-500">
-                            {tx.fees.length === 0
-                              ? "—"
-                              : tx.fees
-                                  .map(
-                                    (fee) =>
-                                      `${fee.fee_type} ${formatMoney(fee.amount_cents, fee.currency)}`,
-                                  )
-                                  .join(" · ")}
-                          </td>
-                        </tr>
-                      ))}
+                      {detail.transactions.map((tx) => {
+                        const feeTotal = tx.fees.reduce(
+                          (sum, fee) => sum + fee.amount_cents,
+                          0,
+                        );
+                        return (
+                          <tr key={tx.transaction_id}>
+                            <td className="py-1 pr-2 font-medium text-slate-700">
+                              {tx.transaction_type}
+                            </td>
+                            <td className="py-1 pr-2 font-mono text-slate-500">
+                              {tx.order_id ?? "—"}
+                            </td>
+                            <td
+                              className={`whitespace-nowrap py-1 pr-2 text-right tabular-nums ${
+                                tx.amount_cents < 0 ? "text-rose-700" : "text-slate-800"
+                              }`}
+                            >
+                              {formatMoney(tx.amount_cents, tx.currency)}
+                            </td>
+                            <td
+                              className="py-1 text-slate-500"
+                              title={
+                                tx.fees.length === 0
+                                  ? undefined
+                                  : tx.fees
+                                      .map(
+                                        (fee) =>
+                                          `${fee.fee_type} ${formatMoney(fee.amount_cents, fee.currency)}`,
+                                      )
+                                      .join(" · ")
+                              }
+                            >
+                              {tx.fees.length === 0
+                                ? "—"
+                                : formatMoney(feeTotal, tx.currency)}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

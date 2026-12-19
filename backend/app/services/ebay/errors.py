@@ -84,6 +84,25 @@ class FinancesScopeMissingError(EbayError):
     )
 
 
+class EbayDigitalSignatureError(EbayError):
+    """eBay refused an ``apiz`` request because its RFC 9421 digital signature was missing.
+
+    A 409 like the scope errors: nothing is broken on eBay's side — Sell Finances calls from a
+    UK/EU account must carry an Ed25519 signature, which needs the one-time key bootstrap and
+    ``EBAY_SIGNING_JWE`` + ``EBAY_SIGNING_PRIVATE_KEY`` in ``backend/.env``. Distinct from
+    :class:`FinancesScopeMissingError` so a missing signature is never misreported as a
+    missing ``sell.finances`` scope (the 403 bodies look alike from the outside).
+    """
+
+    code = "EBAY_DIGITAL_SIGNATURE_REQUIRED"
+    status_code = 409
+    message = (
+        "eBay refused the request because its UK/EU digital signature (RFC 9421) is missing "
+        "or invalid. Run scripts/ebay_signing_key_bootstrap.py once, add EBAY_SIGNING_JWE "
+        "and EBAY_SIGNING_PRIVATE_KEY to backend/.env, then restart the API."
+    )
+
+
 class FinancesMarketplaceUnsupportedError(EbayError):
     """``EBAY_MARKETPLACE_ID`` is not a marketplace the Sell Finances API serves."""
 
@@ -126,6 +145,7 @@ class EbayApiError(EbayError):
 __all__ = [
     "EbayApiError",
     "EbayAuthError",
+    "EbayDigitalSignatureError",
     "EbayError",
     "EbayNotConfiguredError",
     "FinancesMarketplaceUnsupportedError",

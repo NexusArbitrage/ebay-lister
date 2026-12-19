@@ -93,6 +93,7 @@ def auth_status(
         marketing_reauth_required=client.auth.has_marketing_scope is False,
         finances_scope=client.auth.has_finances_scope,
         finances_reauth_required=client.auth.has_finances_scope is False,
+        finances_signing_key_configured=settings.ebay_signing_configured,
     )
 
 
