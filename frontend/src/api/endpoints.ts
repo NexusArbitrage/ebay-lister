@@ -111,6 +111,13 @@ import type {
   StatusHistoryEntry,
   StorageTestResponse,
   WatcherStatus,
+  XeroAccountsResponse,
+  XeroAuthorizeResponse,
+  XeroKind,
+  XeroPreviewResponse,
+  XeroPushResponse,
+  XeroStatusResponse,
+  XeroUnlinkResponse,
 } from "./types";
 
 interface PageQuery {
@@ -996,3 +1003,59 @@ export const backupApi = {
 };
 
 
+
+/**
+ * Xero (P2-9) — direct, manual-only, dormant by default.
+ *
+ * `status`, `authorize`, `unlink` and the payout `preview`/`stage` routes cost **0 Xero
+ * calls**. `accounts` is the explicit verify/load button (2 calls: Accounts + TaxRates) and
+ * `push` is the only write path — it reports `xero_calls` and is refused with a typed 409
+ * while `XERO_PUSH_ENABLED=false`, nothing is connected, the mapping is unverified, the
+ * payout does not reconcile or Xero already has a document for the payout.
+ */
+export const xeroApi = {
+  /** `GET /xero/status` — configuration, connection and the LMB40-LMB49 mapping (0 calls). */
+  status: (signal?: AbortSignal): Promise<XeroStatusResponse> =>
+    request<XeroStatusResponse>("/xero/status", { signal }),
+
+  /** `GET /xero/authorize` — the Xero login URL for the Connect button (0 calls). */
+  authorize: (): Promise<XeroAuthorizeResponse> =>
+    request<XeroAuthorizeResponse>("/xero/authorize"),
+
+  /** `DELETE /xero/connection` — forget the linked organisation (local only, 0 calls). */
+  unlink: (): Promise<XeroUnlinkResponse> =>
+    request<XeroUnlinkResponse>("/xero/connection", { method: "DELETE" }),
+
+  /** `GET /xero/accounts` — load the COA + tax rates and check every LMB slot (2 calls). */
+  accounts: (): Promise<XeroAccountsResponse> =>
+    request<XeroAccountsResponse>("/xero/accounts", { timeoutMs: 30_000 }),
+
+  /** `POST /finances/payouts/{id}/xero/preview` — the exact documents a push would send (0). */
+  preview: (payoutId: string, kind: XeroKind = "payout"): Promise<XeroPreviewResponse> =>
+    request<XeroPreviewResponse>(
+      `/finances/payouts/${encodeURIComponent(payoutId)}/xero/preview`,
+      { method: "POST", body: { kind } },
+    ),
+
+  /** `POST /finances/payouts/{id}/xero/stage` — save the payload(s) locally (0 calls). */
+  stage: (payoutId: string, kind: XeroKind = "payout"): Promise<XeroPushResponse> =>
+    request<XeroPushResponse>(`/finances/payouts/${encodeURIComponent(payoutId)}/xero/stage`, {
+      method: "POST",
+      body: { kind },
+    }),
+
+  /** `POST /finances/payouts/{id}/xero/push` — the only write path (spends what it needs). */
+  push: (payoutId: string, kind: XeroKind = "payout"): Promise<XeroPushResponse> =>
+    request<XeroPushResponse>(`/finances/payouts/${encodeURIComponent(payoutId)}/xero/push`, {
+      method: "POST",
+      body: { kind },
+      timeoutMs: 120_000,
+    }),
+
+  /** `POST /finances/payouts/{id}/xero/attach-csv` — retry just the CSV attachment (1 call). */
+  attachCsv: (payoutId: string): Promise<XeroPushResponse> =>
+    request<XeroPushResponse>(
+      `/finances/payouts/${encodeURIComponent(payoutId)}/xero/attach-csv`,
+      { method: "POST", timeoutMs: 60_000 },
+    ),
+};

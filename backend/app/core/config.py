@@ -262,6 +262,32 @@ class Settings(BaseSettings):
     #: object is never deleted, so a long outage can never leave the bucket empty.
     r2_backup_retention_days: int = 30
 
+    # --- Xero (P2-9) — manual-only, dormant by default --------------------- #
+    #: Xero app credentials (a "Web app" from developer.xero.com). Blank = dormant: no
+    #: client is built for real traffic and every push is refused with a typed error.
+    xero_client_id: str = ""
+    xero_client_secret: str = ""
+    #: Must match the redirect URI registered on the Xero app byte for byte.
+    xero_redirect_uri: str = "http://127.0.0.1:8000/api/v1/xero/callback"
+    #: Granular scopes (Xero Web/PKCE apps created from March 2026). Deliberately **no**
+    #: ``accounting.journals.read``: nothing in this app ever calls ``GET /Journals``.
+    xero_scopes: str = (
+        "offline_access accounting.invoices accounting.manualjournals "
+        "accounting.attachments accounting.contacts accounting.settings.read"
+    )
+    xero_authorize_url: str = "https://login.xero.com/identity/connect/authorize"
+    xero_token_url: str = "https://identity.xero.com/connect/token"
+    xero_connections_url: str = "https://api.xero.com/connections"
+    xero_api_base_url: str = "https://api.xero.com/api.xro/2.0"
+    #: Master gate for anything that writes to Xero. ``false`` (the default) keeps the whole
+    #: integration read-only: previews and staging are local, ``POST .../xero/push`` is a 409.
+    xero_push_enabled: bool = False
+    #: Document status the pushed invoice/bill/manual journal is created with:
+    #: ``AUTHORISED`` (default: straight into the ledger) or ``DRAFT`` (review in Xero first).
+    xero_push_status: str = "AUTHORISED"
+    #: Seconds per HTTP phase for Xero calls.
+    xero_request_timeout_seconds: int = 30
+
     @field_validator("app_log_level")
     @classmethod
     def _normalise_log_level(cls, value: str) -> str:
@@ -438,6 +464,27 @@ class Settings(BaseSettings):
         """``R2_BACKUP_KEY_PREFIX`` with a guaranteed trailing slash."""
         prefix = self.r2_backup_key_prefix.strip().strip("/")
         return f"{prefix}/" if prefix else ""
+
+    @property
+    def xero_configured(self) -> bool:
+        """``True`` when the Xero app credentials are present (client id + secret)."""
+        return bool(self.xero_client_id.strip() and self.xero_client_secret.strip())
+
+    @property
+    def xero_scope_list(self) -> list[str]:
+        """``XERO_SCOPES`` split into the list the authorize/token endpoints expect."""
+        return [scope for scope in self.xero_scopes.replace(",", " ").split() if scope]
+
+    @property
+    def xero_push_ready(self) -> bool:
+        """``True`` when credentials are set *and* the master push gate is open."""
+        return self.xero_configured and bool(self.xero_push_enabled)
+
+    @field_validator("xero_push_status")
+    @classmethod
+    def _normalise_xero_push_status(cls, value: str) -> str:
+        normalised = value.strip().upper()
+        return normalised if normalised in ("AUTHORISED", "DRAFT") else "AUTHORISED"
 
 
 @lru_cache(maxsize=1)

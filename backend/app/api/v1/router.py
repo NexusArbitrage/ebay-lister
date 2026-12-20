@@ -20,6 +20,7 @@ from app.api.v1 import (
     settings,
     skus,
     webhooks,
+    xero,
 )
 
 api_router = APIRouter()
@@ -39,5 +40,6 @@ api_router.include_router(pricing.router)
 api_router.include_router(marketing.router)
 api_router.include_router(finances.router)
 api_router.include_router(backups.router)
+api_router.include_router(xero.router)
 
 __all__ = ["api_router"]

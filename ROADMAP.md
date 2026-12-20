@@ -1,6 +1,6 @@
 # Pre-Live Roadmap — What Ships Before Real Inventory
 
-> **Status:** P1–P9 and P2-11 are implemented. The *Completed Baseline* plus those priorities
+> **Status:** P1–P9, P2-9 and P2-11 are implemented. The *Completed Baseline* plus those priorities
 > describe what the code does today, and this file records what remains before live inventory.
 > **Companion docs:** `PLAN.md` is the Phase 1 build plan (source of truth for what was built),
 > `README.md` documents the shipped behaviour, endpoint by endpoint.
@@ -128,8 +128,8 @@ are additive. Each priority is independently shippable and independently testabl
       `/ebay/auth/status`, the `/finances` page (KPI strip, estimate-first sync dialog, payouts
       table, breakdown drawer, CSV link) and the Settings → *Accounting & UK VAT* card, and
       `tests/test_ebay_finances.py` / `test_finances_service.py` / `test_finances_api.py`.
-      **Deferred by design:** the Xero export itself (a separate `xero_*` table in `0015`);
-      splitting buyer-paid postage out of gross sales (the orders feed is not persisted); and
+      **Deferred by design:** splitting buyer-paid postage out of gross sales (the orders feed is
+      not persisted); and
       real eBay payloads are validated against the fixture shape only until the first live sync.
 
 - [x] **P2-11 — Automated daily SQLite backups to a private R2 bucket:** snapshot the live
@@ -153,6 +153,27 @@ are additive. Each priority is independently shippable and independently testabl
       `tests/test_backup_service.py` / `test_backup_api.py` / `test_backup_worker.py` /
       `test_restore_script.py`. Manual **Back up now** still works when the automatic schedule
       is paused (`R2_BACKUP_ENABLED=false`); retention defaults to 30 days.
+
+- [x] **P2-9 — Direct Xero integration (replaces LinkMyBooks):** a dormant-by-default,
+      manual-only Xero link — preview and stage a payout's document locally (0 Xero calls),
+      then push it on one click (`ACCREC` invoice for a positive payout, `ACCPAY` bill for a
+      negative one) with the reconciled CSV attached, a LinkMyBooks-style LMB40-LMB49 account
+      mapping, duplicate protection against our own documents and LinkMyBooks' invoices, and an
+      opt-in dormant COGS manual journal. — shipped as migration `0016_xero_integration`
+      (`xero_connections`, `xero_documents` unique on `(payout_id, doc_type, part)`,
+      `app_settings['accounting.xero_mapping']` seeded with LMB40-LMB49), `app/services/xero/`
+      (`payload.py` pure builder with itemized fee lines, split-month `LMB46` rollover pair and
+      deterministic UUIDv5 `Idempotency-Key`; `auth.py` granular-scope OAuth with a process-wide
+      `threading.Lock` around the rotating refresh token; `client.py` with `Xero-tenant-id`,
+      `GET /Invoices?SearchTerm=`, `POST /Invoices`, sanitised attachments, `POST /ManualJournals`,
+      `GET /Accounts` + `GET /TaxRates` and **no** `GET /Journals`), `app/services/xero_service.py`
+      (0-call preview/stage, gated push with local + remote duplicate checks and VOIDED/DELETED
+      suppression, fallback `FAILED` state so an attachment retry never re-posts an invoice,
+      partial split-month retry, opt-in COGS journal), `GET /api/v1/xero/*` +
+      `POST /api/v1/finances/payouts/{id}/xero/{preview,stage,push,attach-csv}`, the drawer Xero
+      panel, the Settings → *Xero* card (Connect/Unlink, COA verify button, mapping editor) and
+      `tests/xero_factory.py` + `test_xero_{client,payload,service,api}.py`. Dormant by default:
+      `XERO_PUSH_ENABLED=false`, blank credentials and an unverified mapping refuse every push.
 
 ## Production Cutover Checklist
 

@@ -12,10 +12,14 @@ The whole module is shaped by one rule: **spending calls is the exception, readi
 
 **Fee lines** are parsed from real ``apiz.ebay.com`` payloads, in this order: the per-line
 ``orderLineItems[].marketplaceFees[]`` (where eBay UK actually sends selling fees), then a
-top-level ``marketplaceFees[]``, then a legacy top-level ``fees[]``. When a payload carries no
-fee lines at all, :func:`_derived_fee_rows` derives them so the math still reconciles: a
-``NON_SALE_CHARGE`` debit with a top-level ``feeType`` *is* its fee (``AD_FEE`` → Promoted
-Listings), and any other transaction with ``totalFeeAmount`` gets one ``TOTAL_FEES`` line.
+top-level ``marketplaceFees[]``, then a legacy top-level ``fees[]``. Fee rows keep eBay's
+positive magnitude in ``amount_cents``; ``booking_entry`` carries the direction. A
+``REFUND``'s fee lines are fee **credits** (``booking_entry = "CREDIT"``). When a payload
+carries no fee lines at all, :func:`_derived_fee_rows` derives them so the math still
+reconciles: a ``NON_SALE_CHARGE`` with a top-level ``feeType`` *is* its fee in either
+direction (``AD_FEE`` → Promoted Listings; a ``CREDIT`` is an ad-fee refund recorded with
+``booking_entry = "CREDIT"``), and any other transaction with ``totalFeeAmount`` gets one
+``TOTAL_FEES`` line (a charge, or a credit when the parent is a ``REFUND``).
 ``order_id`` falls back to ``references[].referenceId`` where ``referenceType == "ORDER_ID"``
 (Promoted Listings charges link back to their order that way).
 
@@ -396,19 +400,22 @@ def _order_line_item_fees(
 def _derived_fee_rows(payload: Mapping[str, Any], default_currency: str) -> list[dict[str, Any]]:
     """Fee rows for payloads that carry no fee list, so the money still reconciles.
 
-    * A ``NON_SALE_CHARGE`` **debit** with a top-level ``feeType`` (Promoted Listings
-      ``AD_FEE``, insertion, subscription, …) *is* its fee: the movement amount becomes one
-      fee line. ``CREDIT`` rows are deliberately left alone — a future credit non-sale charge
-      must not be counted in both ``other_charges`` and ``total_fees``.
-    * Any other transaction with a positive ``totalFeeAmount`` gets one ``TOTAL_FEES`` line
-      (bucketed as a selling fee), which is exactly the amount eBay already deducted.
+    * A ``NON_SALE_CHARGE`` with a top-level ``feeType`` (Promoted Listings ``AD_FEE``,
+      insertion, subscription, …) *is* its fee in **either** direction: the movement amount
+      becomes one fee line and the payload's ``bookingEntry`` is kept, so a ``CREDIT`` is an
+      ad-fee refund (signed negative in the breakdown, 0 in ``other_charges``) rather than a
+      standalone other charge.
+    * Any other transaction with a ``totalFeeAmount`` gets one ``TOTAL_FEES`` line (bucketed
+      as a selling fee). Its direction is left for the parent: a ``REFUND``'s aggregate is a
+      fee credit (:func:`_fee_values` marks it ``CREDIT``), while a ``SALE``'s is a charge —
+      the parent's ``CREDIT`` booking entry must never leak into the fee's sign.
     """
     transaction_type = (_text(payload.get("transactionType")) or "").upper()
     booking = (_text(payload.get("bookingEntry")) or "").upper()
     fee_type = (_text(payload.get("feeType")) or "").upper()
     amount = payload.get("amount")
     line_item_id = _first_line_item_id(payload)
-    if transaction_type == "NON_SALE_CHARGE" and booking == "DEBIT" and fee_type:
+    if transaction_type == "NON_SALE_CHARGE" and fee_type and booking in {"DEBIT", "CREDIT"}:
         cents = abs(parse_amount_cents(amount) or 0)
         if cents == 0:
             return []
@@ -430,7 +437,7 @@ def _derived_fee_rows(payload: Mapping[str, Any], default_currency: str) -> list
             "fee_type": finance_breakdown.AGGREGATE_FEE_TYPE,
             "amount_cents": abs(total_fee_cents),
             "currency": amount_currency(amount, default_currency),
-            "booking_entry": booking or None,
+            "booking_entry": None,
             "line_item_id": line_item_id,
             "fee_memo": _text(payload.get("transactionMemo"), 255),
         }
@@ -442,19 +449,27 @@ def _fee_values(
     parent_line_item_id: str | None,
     default_currency: str,
 ) -> list[dict[str, Any]]:
-    """Every fee line of one transaction, from the first source the payload actually has."""
+    """Every fee line of one transaction, from the first source the payload actually has.
+
+    A ``REFUND``'s fee lines are fee **credits**: eBay sends the positive magnitudes in
+    ``marketplaceFees[]`` (or an aggregate ``totalFeeAmount``) while the refund movement is a
+    debit, so any line without a ``bookingEntry`` is marked ``CREDIT`` here. Both the sync path
+    and the local re-parse call this helper, so stored ``raw`` payloads pick up the same rule.
+    """
     rows = _order_line_item_fees(payload, default_currency)
-    if rows:
-        return rows
-    rows = _fee_rows_from_list(
-        payload.get("marketplaceFees"), parent_line_item_id, default_currency
-    )
-    if rows:
-        return rows
-    rows = _fee_rows_from_list(payload.get("fees"), parent_line_item_id, default_currency)
-    if rows:
-        return rows
-    return _derived_fee_rows(payload, default_currency)
+    if not rows:
+        rows = _fee_rows_from_list(
+            payload.get("marketplaceFees"), parent_line_item_id, default_currency
+        )
+    if not rows:
+        rows = _fee_rows_from_list(payload.get("fees"), parent_line_item_id, default_currency)
+    if not rows:
+        rows = _derived_fee_rows(payload, default_currency)
+    if (_text(payload.get("transactionType")) or "").upper() == "REFUND":
+        for row in rows:
+            if not row.get("booking_entry"):
+                row["booking_entry"] = "CREDIT"
+    return rows
 
 
 # --------------------------------------------------------------------------- #
@@ -1269,6 +1284,8 @@ def export_csv(db: Session, payout_id: str) -> str:
     After the five-column-per-movement block, a blank line and a ``RECONCILIATION`` trailer
     spell out the proof: ``gross_sales + refunds − ebay_fees (selling + promoted listings +
     other) − shipping_labels − other_charges == transactions_total == payout_amount``.
+    ``fee_total`` and every entry of ``fees`` are **signed**: a fee credit (a ``REFUND``'s
+    fees, an ad-fee refund) is negative, matching the breakdown and the UI tooltip.
     """
     detail = payout_detail(db, payout_id)
     breakdown = detail.view.breakdown
@@ -1302,8 +1319,13 @@ def export_csv(db: Session, payout_id: str) -> str:
         ),
     )
     for tx in ordered:
-        fee_total = sum(int(fee.amount_cents or 0) for fee in tx.fees)
-        fee_text = ";".join(f"{fee.fee_type}={int(fee.amount_cents or 0)}" for fee in tx.fees)
+        # Signed per fee line: charges positive, fee credits negative (same rule as the UI).
+        signed_fees = [
+            (fee.fee_type, finance_breakdown.signed_fee_cents(fee, tx.transaction_type))
+            for fee in tx.fees
+        ]
+        fee_total = sum(cents for _fee_type, cents in signed_fees)
+        fee_text = ";".join(f"{fee_type}={cents}" for fee_type, cents in signed_fees)
         writer.writerow(
             [
                 breakdown.payout_id,

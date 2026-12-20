@@ -105,6 +105,7 @@ def config(settings: SettingsDep) -> AppConfigResponse:
             ebay_configured=settings.ebay_configured,
             r2_configured=settings.r2_configured,
             watcher_enabled=settings.watcher_enabled and WATCHER_IMPLEMENTED,
+            xero_configured=settings.xero_configured,
         ),
         paths=ConfigPaths(
             inbox=str(paths.inbox),

@@ -45,6 +45,8 @@ class ConfigFeatures(BaseModel):
     ebay_configured: bool
     r2_configured: bool
     watcher_enabled: bool
+    #: Xero app credentials present (the link stays dormant until connected **and** pushed).
+    xero_configured: bool = False
 
 
 class ConfigPaths(BaseModel):

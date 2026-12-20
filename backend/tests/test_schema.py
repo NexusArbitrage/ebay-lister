@@ -1,4 +1,4 @@
-"""Schema-level guarantees: 26 tables, WAL, foreign keys and the seeded defaults."""
+"""Schema-level guarantees: 28 tables, WAL, foreign keys and the seeded defaults."""
 
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ EXPECTED_TABLES = {
     "sku_batches",
     "sku_sequences",
     "skus",
+    "xero_connections",
+    "xero_documents",
 }
 
 EXPECTED_SETTING_KEYS = {
@@ -47,14 +49,15 @@ EXPECTED_SETTING_KEYS = {
     "ebay.promoted_listings",
     "ebay.sync_policy",
     "accounting.uk_vat",
+    "accounting.xero_mapping",
     "pricing.margin_defaults",
     "labels.defaults",
     "ingest.photos",
 }
 
 
-def test_model_registry_declares_twenty_six_tables() -> None:
-    assert len(MODEL_TABLES) == 26
+def test_model_registry_declares_twenty_eight_tables() -> None:
+    assert len(MODEL_TABLES) == 28
     assert set(MODEL_TABLES) == EXPECTED_TABLES
 
 
@@ -244,6 +247,38 @@ def test_seeded_uk_vat_is_readable(engine) -> None:
     assert row.value["vat_rate_pct"] == 20.0
     assert row.value["flat_rate_pct"] == 10.0
     assert row.value["ebay_fees_include_vat"] is True
+
+
+def test_seeded_xero_mapping_is_readable(engine) -> None:
+    """The 0016 seed must be exactly the document ``xero_service`` normalises (0 calls)."""
+    from app.db.base import get_session_factory
+    from app.models.settings import AppSetting
+    from app.services.xero import payload as xero_payload
+    from sqlalchemy import select
+
+    with get_session_factory()() as session:
+        row = session.execute(
+            select(AppSetting).where(AppSetting.key == "accounting.xero_mapping")
+        ).scalar_one()
+
+    assert isinstance(row.value, dict)
+    assert row.value == xero_payload.default_xero_mapping()
+    assert xero_payload.normalise_xero_mapping(row.value) == xero_payload.default_xero_mapping()
+    accounts = row.value["accounts"]
+    assert accounts["sales"] == {"code": "LMB40", "name": "eBay Sales", "tax_type": "OUTPUT2"}
+    assert accounts["fees"] == {"code": "LMB44", "name": "eBay Fees", "tax_type": "INPUT2"}
+    assert accounts["clearing"]["code"] == "LMB45"
+    assert accounts["rollover"] == {
+        "code": "LMB46",
+        "name": "eBay Split Month Rollovers",
+        "tax_type": "NONE",
+    }
+    assert accounts["loans"]["code"] == "LMB48"
+    assert accounts["purchases"]["code"] == "LMB49"
+    assert row.value["export_tax_type"] == "ZERORATEDOUTPUT"
+    assert row.value["verified"] is False
+    assert row.value["cogs_expense_account"] == ""
+    assert row.value["inventory_asset_account"] == ""
 
 
 def test_ad_rate_pct_is_guarded_to_zero_hundred(engine) -> None:
@@ -710,3 +745,83 @@ def test_backup_runs_migration_round_trips(tmp_path) -> None:
     tables, backup_columns = describe()
     assert "backup_runs" in tables
     assert columns <= backup_columns
+
+
+def test_xero_integration_migration_round_trips(tmp_path) -> None:
+    """``0016`` must upgrade, downgrade cleanly and upgrade again on a fresh database."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "xero.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    new_tables = {"xero_connections", "xero_documents"}
+    document_columns = {
+        "payout_id",
+        "doc_type",
+        "part",
+        "status",
+        "xero_document_id",
+        "xero_number",
+        "reference",
+        "amount_cents",
+        "document_date",
+        "payload",
+        "payload_hash",
+        "idempotency_key",
+        "attempt_count",
+        "error",
+        "pushed_at",
+        "attachment_name",
+        "attachment_uploaded_at",
+    }
+
+    def describe() -> tuple[set[str], set[str], set[str]]:
+        from sqlalchemy import create_engine
+
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                tables = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                columns: set[str] = set()
+                if "xero_documents" in tables:
+                    columns = {
+                        row[1]
+                        for row in connection.exec_driver_sql(
+                            "PRAGMA table_info(xero_documents)"
+                        )
+                    }
+                setting_keys = {
+                    row[0]
+                    for row in connection.exec_driver_sql("SELECT key FROM app_settings")
+                }
+        finally:
+            local.dispose()
+        return tables, columns, setting_keys
+
+    command.upgrade(config, "head")
+    tables, columns, setting_keys = describe()
+    assert new_tables <= tables
+    assert document_columns <= columns
+    assert "accounting.xero_mapping" in setting_keys
+
+    command.downgrade(config, "0015")
+    tables, columns, setting_keys = describe()
+    assert not (new_tables & tables)
+    assert "accounting.xero_mapping" not in setting_keys
+    assert "products" in tables
+
+    command.upgrade(config, "head")
+    tables, columns, setting_keys = describe()
+    assert new_tables <= tables
+    assert document_columns <= columns
+    assert "accounting.xero_mapping" in setting_keys

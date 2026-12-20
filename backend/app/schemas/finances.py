@@ -12,6 +12,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.common import UtcDatetime
+from app.schemas.xero import XeroPayoutStateRead
 
 SyncStatus = Literal["RUNNING", "COMPLETED", "COMPLETED_WITH_ERRORS", "FAILED"]
 VatScheme = Literal["NONE", "STANDARD", "FLAT_RATE", "MARGIN"]
@@ -158,7 +159,12 @@ class PayoutListResponse(BaseModel):
 
 
 class FeeRead(BaseModel):
-    """One fee line (positive magnitude, as eBay reports it)."""
+    """One fee line: positive magnitude as eBay reports it, with ``booking_entry`` for direction.
+
+    ``booking_entry == "CREDIT"`` marks a fee credit (a ``REFUND``'s fees, an ad-fee refund);
+    ``None`` on a ``REFUND`` parent is treated as a credit by the UI. The breakdown buckets
+    and the CSV are signed; the stored/API magnitude stays positive.
+    """
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -199,6 +205,8 @@ class PayoutDetailResponse(BaseModel):
     transactions: list[TransactionRead] = Field(default_factory=list)
     ebay_calls: int = 0
     refreshed: bool = False
+    #: The Xero state for this payout: flags plus any staged/pushed documents (0 Xero calls).
+    xero: XeroPayoutStateRead | None = None
 
 
 class SummaryResponse(BaseModel):

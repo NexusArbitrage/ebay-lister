@@ -12,9 +12,11 @@ Four tables, one purpose: make ``GET /finances/*`` a **0-call local read** once 
   nullable and indexed because eBay can list a transaction before it lands in a payout.
 * :class:`EbayTransactionFee` — the fee breakdown of a transaction (``FINAL_VALUE_FEE``,
   ``AD_FEE``, ``SHIPPING_LABEL``, …), stored as positive magnitudes exactly as eBay reports
-  them. A line comes from one of three places: eBay's ``orderLineItems[].marketplaceFees[]``
-  (or a top-level ``marketplaceFees[]``), the top-level ``feeType`` of a ``NON_SALE_CHARGE``
-  debit (whose amount *is* the fee), or a ``TOTAL_FEES`` aggregate synthesised from
+  them, with ``booking_entry`` telling a charge (``DEBIT``) from a fee **credit**
+  (``CREDIT``: a ``REFUND``'s ``marketplaceFees[]`` or a fee-typed ``NON_SALE_CHARGE``
+  credit). A line comes from eBay's ``orderLineItems[].marketplaceFees[]`` (or a top-level
+  ``marketplaceFees[]``), the top-level ``feeType`` of a ``NON_SALE_CHARGE`` in either
+  direction (whose amount *is* the fee), or a ``TOTAL_FEES`` aggregate synthesised from
   ``totalFeeAmount`` when the payload carried no per-fee lines. Replaced wholesale on every
   sync — and re-parsed from the stored ``raw`` payload on a payout refresh — so a re-run can
   never leave stale lines.
@@ -133,7 +135,11 @@ class EbayFinanceTransaction(Base):
 
 
 class EbayTransactionFee(Base):
-    """One fee line of a transaction — a positive magnitude, exactly as eBay reports it."""
+    """One fee line of a transaction — a positive magnitude plus a ``booking_entry``.
+
+    ``booking_entry`` is ``"CREDIT"`` for a fee credit (a refund's returned fees, an ad-fee
+    refund) and ``DEBIT``/``None`` for a charge; the breakdown and CSV turn that into a sign.
+    """
 
     __tablename__ = "ebay_transaction_fees"
 
@@ -143,12 +149,14 @@ class EbayTransactionFee(Base):
     )
     #: ``FINAL_VALUE_FEE`` / ``FINAL_VALUE_FEE_FIXED_PER_ORDER`` / ``AD_FEE`` / ... — free text.
     fee_type: Mapped[str] = mapped_column(sa.String(48), nullable=False)
+    #: **Positive magnitude** as eBay reports it; read :attr:`booking_entry` for the direction.
     amount_cents: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
     currency: Mapped[str] = mapped_column(
         sa.String(8), nullable=False, default="GBP", server_default="GBP"
     )
+    #: ``CREDIT`` marks a fee credit (refund / ad-fee refund); ``DEBIT`` or ``None`` is a charge.
     booking_entry: Mapped[str | None] = mapped_column(sa.String(16))
     #: The order line item the fee belongs to, when eBay (or the importer) tells us.
     line_item_id: Mapped[str | None] = mapped_column(sa.String(64))

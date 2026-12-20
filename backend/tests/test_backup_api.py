@@ -104,7 +104,7 @@ def test_run_backs_up_and_the_status_card_shows_it(client, backup_api) -> None:
     assert run["trigger"] == "MANUAL"
     assert run["bucket"] == DEFAULT_BACKUP_BUCKET
     assert run["error"] is None
-    assert run["table_count"] == 26
+    assert run["table_count"] == 28
     assert len(run["sha256"]) == 64
     assert run["object_key"].startswith("db/ebay-lister-")
     assert run["object_key"].endswith(".sqlite3.gz")

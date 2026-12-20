@@ -28,6 +28,7 @@ from app.models.product import Product, ProductStatusHistory
 from app.models.publish import PublishItem, PublishRun
 from app.models.settings import AppSetting
 from app.models.sku import Sku, SkuBatch, SkuSequence
+from app.models.xero import XeroConnection, XeroDocument
 
 __all__ = [
     "AiGeneration",
@@ -54,4 +55,6 @@ __all__ = [
     "Sku",
     "SkuBatch",
     "SkuSequence",
+    "XeroConnection",
+    "XeroDocument",
 ]

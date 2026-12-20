@@ -11,8 +11,14 @@ import { useCallback, useEffect, useState } from "react";
 import type { ReactNode } from "react";
 
 import { ApiError } from "../../api/client";
-import { financesApi } from "../../api/endpoints";
-import type { FinancesPayoutDetail } from "../../api/types";
+import { financesApi, xeroApi } from "../../api/endpoints";
+import type {
+  FinancesFee,
+  FinancesPayoutDetail,
+  XeroDocumentRead,
+  XeroKind,
+  XeroPreviewResponse,
+} from "../../api/types";
 import { formatMoney } from "../review/reviewOptions";
 
 interface PayoutDrawerProps {
@@ -25,6 +31,19 @@ interface PayoutDrawerProps {
 function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return error.message;
   return error instanceof Error ? error.message : "Request failed";
+}
+
+/**
+ * One fee line as signed cents: a fee credit is negative, a charge positive.
+ *
+ * Mirrors the backend rule (`finance_breakdown.signed_fee_cents`): `booking_entry === "CREDIT"`
+ * is a credit, and a fee row with no booking entry on a `REFUND` is treated as one too.
+ */
+function signedFeeCents(fee: FinancesFee, transactionType: string): number {
+  const credit =
+    fee.booking_entry === "CREDIT" ||
+    (fee.booking_entry === null && transactionType === "REFUND");
+  return credit ? -Math.abs(fee.amount_cents) : Math.abs(fee.amount_cents);
 }
 
 function Line({
@@ -62,11 +81,73 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
+/** One Xero document (planned or stored): status, ids, lines and any error. */
+function XeroDocumentCard({ doc, currency }: { doc: XeroDocumentRead; currency: string }) {
+  const tone =
+    doc.status === "PUSHED"
+      ? "bg-emerald-100 text-emerald-700"
+      : doc.status === "FAILED"
+        ? "bg-rose-100 text-rose-700"
+        : doc.status === "STAGED"
+          ? "bg-amber-100 text-amber-800"
+          : "bg-slate-100 text-slate-600";
+  const kindLabel =
+    doc.doc_type === "MANUAL_JOURNAL"
+      ? "Manual journal"
+      : doc.doc_type === "ACCPAY"
+        ? "Bill (ACCPAY)"
+        : "Invoice (ACCREC)";
+  return (
+    <div className="rounded border border-slate-200 p-2">
+      <div className="flex flex-wrap items-center gap-2 text-[11px]">
+        <span className={`rounded-full px-2 py-0.5 font-semibold ${tone}`}>{doc.status}</span>
+        <span className="font-semibold text-slate-700">
+          {kindLabel}
+          {doc.part !== "single" ? ` · ${doc.part}` : ""}
+        </span>
+        <span className="text-slate-500">{doc.date ?? "—"}</span>
+        <span className="font-mono text-slate-500">{doc.reference ?? "—"}</span>
+        <span className="ml-auto font-semibold tabular-nums text-slate-800">
+          {formatMoney(doc.total_cents, currency)}
+        </span>
+      </div>
+      <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-500">
+        {doc.xero_status ? <span>Xero status {doc.xero_status}</span> : null}
+        {doc.xero_number ? <span>#{doc.xero_number}</span> : null}
+        {doc.xero_document_id ? <span className="font-mono">{doc.xero_document_id}</span> : null}
+        {doc.attachment_name ? <span>CSV: {doc.attachment_name}</span> : null}
+        {doc.attempt_count > 0 ? <span>{doc.attempt_count} attempt(s)</span> : null}
+      </div>
+      {doc.lines.length > 0 ? (
+        <table className="mt-1 min-w-full text-[11px]">
+          <tbody className="divide-y divide-slate-100">
+            {doc.lines.map((line, index) => (
+              <tr key={`${line.account_code}-${index}`}>
+                <td className="py-0.5 pr-2 text-slate-600">{line.description}</td>
+                <td className="py-0.5 pr-2 font-mono text-slate-500">{line.account_code}</td>
+                <td className="py-0.5 pr-2 text-slate-400">{line.tax_type}</td>
+                <td className="whitespace-nowrap py-0.5 text-right tabular-nums text-slate-700">
+                  {formatMoney(line.amount_cents, currency)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
+      {doc.error ? (
+        <p className="mt-1 rounded bg-rose-50 px-2 py-1 text-[11px] text-rose-700">{doc.error}</p>
+      ) : null}
+    </div>
+  );
+}
+
 export function PayoutDrawer({ payoutId, onClose, onRefreshed }: PayoutDrawerProps) {
   const [detail, setDetail] = useState<FinancesPayoutDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [xeroPreview, setXeroPreview] = useState<XeroPreviewResponse | null>(null);
+  const [xeroBusy, setXeroBusy] = useState<string | null>(null);
 
   const load = useCallback(async (id: string, refresh: boolean) => {
     const next = await financesApi.payout(id, { refresh });
@@ -75,6 +156,8 @@ export function PayoutDrawer({ payoutId, onClose, onRefreshed }: PayoutDrawerPro
 
   useEffect(() => {
     setMessage(null);
+    setXeroPreview(null);
+    setXeroBusy(null);
     if (payoutId === null) {
       setDetail(null);
       return;
@@ -116,10 +199,85 @@ export function PayoutDrawer({ payoutId, onClose, onRefreshed }: PayoutDrawerPro
     }
   };
 
+  const reloadDetail = useCallback(async () => {
+    if (!payoutId) return;
+    const next = await financesApi.payout(payoutId);
+    setDetail(next);
+  }, [payoutId]);
+
+  const runXero = async (busyKey: string, task: () => Promise<string>) => {
+    setXeroBusy(busyKey);
+    setMessage(null);
+    try {
+      const text = await task();
+      await reloadDetail();
+      setMessage({ tone: "ok", text });
+    } catch (error) {
+      setMessage({ tone: "error", text: errorMessage(error) });
+      try {
+        await reloadDetail();
+      } catch {
+        // the failure message is already shown
+      }
+    } finally {
+      setXeroBusy(null);
+    }
+  };
+
+  const previewXero = async (kind: XeroKind) => {
+    if (!payoutId) return;
+    setXeroBusy(`preview-${kind}`);
+    setMessage(null);
+    try {
+      const preview = await xeroApi.preview(payoutId, kind);
+      setXeroPreview(preview);
+      setMessage(
+        preview.blocked.length > 0
+          ? { tone: "error", text: `Preview blocked: ${preview.blocked.join(", ")}` }
+          : {
+              tone: "ok",
+              text: `Preview ready — ${preview.documents.length} document(s), 0 Xero calls.`,
+            },
+      );
+    } catch (error) {
+      setMessage({ tone: "error", text: errorMessage(error) });
+    } finally {
+      setXeroBusy(null);
+    }
+  };
+
+  const stageXero = (kind: XeroKind) =>
+    runXero(`stage-${kind}`, async () => {
+      const result = await xeroApi.stage(payoutId as string, kind);
+      return `Staged ${result.documents.length} document(s) locally — 0 Xero calls.`;
+    });
+
+  const pushXero = (kind: XeroKind) =>
+    runXero(`push-${kind}`, async () => {
+      const result = await xeroApi.push(payoutId as string, kind);
+      // The stored documents below are now authoritative; drop the stale preview.
+      setXeroPreview(null);
+      return `Pushed ${result.pushed} document(s) to Xero in ${result.xero_calls} call(s).`;
+    });
+
+  const attachCsv = () =>
+    runXero("attach", async () => {
+      const result = await xeroApi.attachCsv(payoutId as string);
+      return `CSV attachment uploaded in ${result.xero_calls} call(s).`;
+    });
+
   if (payoutId === null) return null;
 
   const b = detail?.breakdown;
   const currency = b?.currency ?? detail?.payout.currency ?? "GBP";
+  const xero = detail?.xero ?? null;
+  const needsAttachment =
+    xero?.documents.some(
+      (doc) =>
+        doc.doc_type !== "MANUAL_JOURNAL" &&
+        doc.xero_document_id !== null &&
+        doc.attachment_uploaded_at === null,
+    ) ?? false;
 
   return (
     <div
@@ -329,7 +487,7 @@ export function PayoutDrawer({ payoutId, onClose, onRefreshed }: PayoutDrawerPro
                     <tbody className="divide-y divide-slate-100">
                       {detail.transactions.map((tx) => {
                         const feeTotal = tx.fees.reduce(
-                          (sum, fee) => sum + fee.amount_cents,
+                          (sum, fee) => sum + signedFeeCents(fee, tx.transaction_type),
                           0,
                         );
                         return (
@@ -355,7 +513,7 @@ export function PayoutDrawer({ payoutId, onClose, onRefreshed }: PayoutDrawerPro
                                   : tx.fees
                                       .map(
                                         (fee) =>
-                                          `${fee.fee_type} ${formatMoney(fee.amount_cents, fee.currency)}`,
+                                          `${fee.fee_type} ${formatMoney(signedFeeCents(fee, tx.transaction_type), fee.currency)}`,
                                       )
                                       .join(" · ")
                               }
@@ -372,6 +530,171 @@ export function PayoutDrawer({ payoutId, onClose, onRefreshed }: PayoutDrawerPro
                 </div>
               </Section>
             </div>
+
+            <Section title="Xero (manual only — preview and stage cost 0 Xero calls)">
+              {!xero ? (
+                <p className="text-xs text-slate-500">Loading the Xero state…</p>
+              ) : !xero.configured ? (
+                <p className="text-xs text-slate-500">
+                  Xero is not configured. Add <span className="font-mono">XERO_CLIENT_ID</span>{" "}
+                  and <span className="font-mono">XERO_CLIENT_SECRET</span> to{" "}
+                  <span className="font-mono">backend/.env</span>, restart the API, then connect on
+                  the Settings page.
+                </p>
+              ) : (
+                <div className="grid gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span
+                      className={`rounded-full px-2 py-0.5 font-semibold ${
+                        xero.connected
+                          ? "bg-emerald-100 text-emerald-700"
+                          : "bg-amber-100 text-amber-800"
+                      }`}
+                    >
+                      {xero.connected
+                        ? `Connected: ${xero.tenant_name ?? "Xero organisation"}`
+                        : "Not connected"}
+                    </span>
+                    <span className={xero.mapping_verified ? "text-emerald-700" : "text-amber-700"}>
+                      {xero.mapping_verified
+                        ? "Mapping verified"
+                        : "Mapping not verified (Settings → Xero)"}
+                    </span>
+                    <span className={xero.push_enabled ? "text-slate-600" : "text-amber-700"}>
+                      {xero.push_enabled
+                        ? `Push gate open · status ${xero.push_status}`
+                        : "XERO_PUSH_ENABLED=false — push is refused"}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => void previewXero("payout")}
+                      disabled={xeroBusy !== null}
+                      className="rounded border border-slate-300 bg-white px-2 py-1 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      {xeroBusy === "preview-payout" ? "Previewing…" : "Preview invoice (0 calls)"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void stageXero("payout")}
+                      disabled={xeroBusy !== null}
+                      className="rounded border border-slate-300 bg-white px-2 py-1 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      {xeroBusy === "stage-payout" ? "Staging…" : "Stage invoice (0 calls)"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void pushXero("payout")}
+                      disabled={!xero.push_ready || xeroBusy !== null}
+                      className="rounded border border-brand-300 bg-brand-50 px-2 py-1 font-semibold text-brand-800 hover:bg-brand-100 disabled:opacity-50"
+                      title={
+                        xero.push_ready
+                          ? "POST /Invoices + the reconciled CSV attachment"
+                          : "Needs XERO_PUSH_ENABLED=true, a connected tenant and a verified mapping"
+                      }
+                    >
+                      {xeroBusy === "push-payout" ? "Pushing…" : "Push invoice to Xero"}
+                    </button>
+                    {needsAttachment ? (
+                      <button
+                        type="button"
+                        onClick={() => void attachCsv()}
+                        disabled={!xero.push_ready || xeroBusy !== null}
+                        className="rounded border border-amber-300 bg-amber-50 px-2 py-1 font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                      >
+                        {xeroBusy === "attach" ? "Uploading…" : "Retry CSV attachment (1 call)"}
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {xero.cogs_configured ? (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="text-slate-500">COGS (opt-in journal):</span>
+                      <button
+                        type="button"
+                        onClick={() => void previewXero("cogs")}
+                        disabled={xeroBusy !== null}
+                        className="rounded border border-slate-300 bg-white px-2 py-1 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        {xeroBusy === "preview-cogs" ? "Previewing…" : "Preview COGS (0)"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void stageXero("cogs")}
+                        disabled={xeroBusy !== null}
+                        className="rounded border border-slate-300 bg-white px-2 py-1 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        {xeroBusy === "stage-cogs" ? "Staging…" : "Stage COGS (0)"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void pushXero("cogs")}
+                        disabled={!xero.push_ready || xeroBusy !== null}
+                        className="rounded border border-brand-300 bg-brand-50 px-2 py-1 font-semibold text-brand-800 hover:bg-brand-100 disabled:opacity-50"
+                      >
+                        {xeroBusy === "push-cogs" ? "Pushing…" : "Push COGS journal"}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-400">
+                      COGS journals stay dormant until cogs_expense_account and
+                      inventory_asset_account are set in Settings → Xero (LMB48/LMB49 are never
+                      used for COGS). Nothing is ever pushed automatically.
+                    </p>
+                  )}
+
+                  {xero.documents.length > 0 ? (
+                    <div className="grid gap-2">
+                      <h5 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                        Stored Xero documents
+                      </h5>
+                      {xero.documents.map((doc) => (
+                        <XeroDocumentCard
+                          key={`${doc.doc_type}-${doc.part}`}
+                          doc={doc}
+                          currency={currency}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-400">
+                      No Xero document is staged or pushed for this payout yet.
+                    </p>
+                  )}
+
+                  {xeroPreview ? (
+                    <div className="grid gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2">
+                      <h5 className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                        Preview · {xeroPreview.kind === "cogs" ? "COGS journal" : "payout invoice"}{" "}
+                        (0 Xero calls)
+                      </h5>
+                      {xeroPreview.blocked.length > 0 ? (
+                        <p className="rounded bg-rose-50 px-2 py-1 text-[11px] text-rose-700">
+                          Blocked: {xeroPreview.blocked.join(", ")}
+                        </p>
+                      ) : null}
+                      {xeroPreview.warnings.map((warning) => (
+                        <p
+                          key={warning}
+                          className="rounded bg-amber-50 px-2 py-1 text-[11px] text-amber-800"
+                        >
+                          {warning}
+                        </p>
+                      ))}
+                      {xeroPreview.documents.map((doc) => (
+                        <XeroDocumentCard
+                          key={`preview-${doc.doc_type}-${doc.part}`}
+                          doc={doc}
+                          currency={xeroPreview.currency}
+                        />
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              )}
+            </Section>
           </div>
         ) : null}
       </div>

@@ -25,6 +25,7 @@ import {
   marketingApi,
   pricingApi,
   settingsApi,
+  xeroApi,
 } from "../api/endpoints";
 import type {
   AppConfigResponse,
@@ -38,6 +39,10 @@ import type {
   StorageTestResponse,
   SyncPolicy,
   VatSettings,
+  XeroAccountsResponse,
+  XeroMapping,
+  XeroMappingAccount,
+  XeroStatusResponse,
 } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { MoneyInput } from "../components/review/MoneyInput";
@@ -77,6 +82,10 @@ type Action =
   | "vat"
   | "ensure-campaign"
   | "verify-campaign"
+  | "xero-connect"
+  | "xero-unlink"
+  | "xero-mapping"
+  | "xero-accounts"
   | null;
 
 function message(error: unknown): string {
@@ -437,6 +446,66 @@ function labelFromName(name: string): string {
     .join(" ");
 }
 
+/** The LMB40-LMB49 mapping slots, in the order the card renders them. */
+const XERO_SLOT_LABELS: { slot: string; label: string }[] = [
+  { slot: "sales", label: "eBay Sales (Revenue) — LMB40" },
+  { slot: "refunds", label: "eBay Refunds (Revenue) — LMB41" },
+  { slot: "shipping", label: "eBay Shipping (Revenue) — LMB42" },
+  { slot: "shipping_refunds", label: "eBay Shipping Refunds (Revenue) — LMB43" },
+  { slot: "fees", label: "eBay Fees (Expense) — LMB44, fees AND shipping labels" },
+  { slot: "clearing", label: "eBay Dispute Reserved Balances (Liability) — LMB45" },
+  { slot: "rollover", label: "eBay Split Month Rollovers (Asset) — LMB46, rollover only" },
+  { slot: "sales_tax", label: "eBay Sales Tax (Liability) — LMB47" },
+  { slot: "loans", label: "eBay Loans (Liability) — LMB48, never COGS" },
+  { slot: "purchases", label: "eBay Purchases (Liability) — LMB49, never COGS" },
+];
+const XERO_TAX_TYPES = ["OUTPUT2", "ZERORATEDOUTPUT", "INPUT2", "NONE"];
+
+/** Normalise the stored `accounting.xero_mapping` document the same way the backend does. */
+function xeroMappingFrom(value: unknown): XeroMapping {
+  const stored =
+    value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const rawAccounts =
+    stored.accounts && typeof stored.accounts === "object"
+      ? (stored.accounts as Record<string, unknown>)
+      : {};
+  const accounts: Record<string, XeroMappingAccount> = {};
+  for (const { slot } of XERO_SLOT_LABELS) {
+    const raw =
+      rawAccounts[slot] && typeof rawAccounts[slot] === "object"
+        ? (rawAccounts[slot] as Record<string, unknown>)
+        : {};
+    accounts[slot] = {
+      code: String(raw.code ?? ""),
+      name: String(raw.name ?? slot),
+      tax_type: String(raw.tax_type ?? "NONE"),
+    };
+  }
+  const orders = Array.isArray(stored.zero_rated_orders)
+    ? stored.zero_rated_orders.map((order) => String(order).trim()).filter(Boolean)
+    : [];
+  return {
+    accounts,
+    export_tax_type: String(stored.export_tax_type ?? "ZERORATEDOUTPUT"),
+    zero_rated_orders: orders,
+    verified: Boolean(stored.verified ?? false),
+    cogs_expense_account: String(stored.cogs_expense_account ?? ""),
+    inventory_asset_account: String(stored.inventory_asset_account ?? ""),
+  };
+}
+
+/** The JSON document `PUT /settings/accounting.xero_mapping` stores. */
+function xeroMappingDocument(draft: XeroMapping): Record<string, unknown> {
+  return {
+    accounts: draft.accounts,
+    export_tax_type: draft.export_tax_type,
+    zero_rated_orders: draft.zero_rated_orders,
+    verified: draft.verified,
+    cogs_expense_account: draft.cogs_expense_account.trim(),
+    inventory_asset_account: draft.inventory_asset_account.trim(),
+  };
+}
+
 export function SettingsPage() {
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [reloadToken, setReloadToken] = useState(0);
@@ -463,6 +532,12 @@ export function SettingsPage() {
   const [syncPolicyDraft, setSyncPolicyDraft] = useState<SyncPolicy | null>(null);
   // The UK VAT assumptions (`accounting.uk_vat`), used by the Finances profit maths.
   const [vatDraft, setVatDraft] = useState<VatSettings | null>(null);
+  // The Xero link (`GET /xero/status`, 0 calls): connection flags, scopes and the mapping.
+  const [xeroStatus, setXeroStatus] = useState<XeroStatusResponse | null>(null);
+  const [xeroMappingDraft, setXeroMappingDraft] = useState<XeroMapping | null>(null);
+  const [xeroZeroRatedText, setXeroZeroRatedText] = useState("");
+  // The manual verify/load answer (`GET /xero/accounts`, 2 Xero calls) — only after a click.
+  const [xeroAccounts, setXeroAccounts] = useState<XeroAccountsResponse | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -470,7 +545,7 @@ export function SettingsPage() {
 
     const load = async () => {
       try {
-        const [config, stats, auth, policies, rules, settings, margin, promoted, backups] =
+        const [config, stats, auth, policies, rules, settings, margin, promoted, backups, xero] =
           await Promise.all([
             api.config(),
             api.stats(),
@@ -481,6 +556,7 @@ export function SettingsPage() {
             pricingApi.defaults(controller.signal),
             marketingApi.campaign(controller.signal),
             backupApi.status(controller.signal),
+            xeroApi.status(controller.signal).catch(() => null),
           ]);
         if (!active) return;
         const defaultsEntry = settings.items.find((item) => item.key === "listing.defaults");
@@ -503,6 +579,10 @@ export function SettingsPage() {
         setMarginDraft(margin);
         setPromotedDraft(promoted);
         setBackupStatus(backups);
+        setXeroStatus(xero);
+        const mapping = xero ? xeroMappingFrom(xero.mapping) : null;
+        setXeroMappingDraft(mapping);
+        setXeroZeroRatedText(mapping ? mapping.zero_rated_orders.join("\n") : "");
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") return;
         if (active) setState({ status: "error", message: message(error) });
@@ -631,6 +711,63 @@ export function SettingsPage() {
       const stored = vatSettingsFrom(saved.value);
       setVatDraft(stored);
       return `VAT settings saved — scheme ${stored.vat_scheme} (0 eBay calls). The Finances breakdown uses them immediately.`;
+    });
+
+  const updateXeroMapping = (patch: Partial<XeroMapping>) =>
+    setXeroMappingDraft((current) => (current ? { ...current, ...patch } : current));
+
+  const updateXeroAccount = (slot: string, patch: Partial<XeroMappingAccount>) =>
+    setXeroMappingDraft((current) =>
+      current
+        ? {
+            ...current,
+            accounts: {
+              ...current.accounts,
+              [slot]: { ...current.accounts[slot], ...patch },
+            },
+          }
+        : current,
+    );
+
+  const connectXero = () =>
+    runAction("xero-connect", async () => {
+      const { authorize_url } = await xeroApi.authorize();
+      window.location.assign(authorize_url);
+      return "Redirecting to Xero to choose the organisation…";
+    });
+
+  const unlinkXero = () =>
+    runAction("xero-unlink", async () => {
+      const result = await xeroApi.unlink();
+      return result.removed > 0
+        ? "Xero organisation unlinked (local only — no Xero call was made)."
+        : "No Xero organisation was connected.";
+    });
+
+  const loadXeroAccounts = () =>
+    runAction("xero-accounts", async () => {
+      const result = await xeroApi.accounts();
+      setXeroAccounts(result);
+      const missing =
+        result.missing.length > 0
+          ? ` Missing or inactive codes: ${result.missing.join(", ")}.`
+          : " Every mapped code exists and is active.";
+      return `Loaded ${result.accounts.length} account(s) and ${result.tax_rates.length} tax rate(s) in ${result.xero_calls} Xero calls.${missing}`;
+    });
+
+  const saveXeroMapping = () =>
+    runAction("xero-mapping", async () => {
+      if (!xeroMappingDraft) return "The Xero mapping has not loaded yet.";
+      const saved = await settingsApi.update(
+        "accounting.xero_mapping",
+        xeroMappingDocument(xeroMappingDraft),
+      );
+      const stored = xeroMappingFrom(saved.value);
+      setXeroMappingDraft(stored);
+      setXeroZeroRatedText(stored.zero_rated_orders.join("\n"));
+      return stored.verified
+        ? "Xero mapping saved and marked verified. Pushes still need XERO_PUSH_ENABLED=true and a connected organisation."
+        : "Xero mapping saved — not verified yet, so pushes stay blocked.";
     });
 
   const saveSyncPolicy = () =>
@@ -1525,6 +1662,226 @@ export function SettingsPage() {
             )}
           </Card>
 
+          <Card
+            title="Xero (direct, manual only)"
+            description="Replaces LinkMyBooks: preview and stage a payout's invoice/bill locally (0 Xero calls), then push it on one click with the reconciled CSV attached. Nothing is ever sent automatically, and every push is refused while XERO_PUSH_ENABLED=false. LMB40-LMB49 is the chart-of-accounts mapping; pushes stay blocked until it is marked Verified."
+            actions={
+              <Button
+                label={action === "xero-mapping" ? "Saving…" : "Save Xero mapping"}
+                busy={action === "xero-mapping"}
+                tone="primary"
+                disabled={!xeroMappingDraft}
+                onClick={() => void saveXeroMapping()}
+              />
+            }
+          >
+            {!xeroStatus ? (
+              <p className="text-xs text-slate-500">Loading the Xero state… (0 Xero calls)</p>
+            ) : (
+              <div className="grid gap-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Flag label="Xero configured" on={xeroStatus.configured} />
+                  <Flag label="Connected" on={xeroStatus.connected} />
+                  <Flag label="Mapping verified" on={xeroStatus.mapping_verified} />
+                  <Flag label="Push gate (XERO_PUSH_ENABLED)" on={xeroStatus.push_enabled} />
+                </div>
+                <Row
+                  label="Organisation"
+                  value={
+                    xeroStatus.connected
+                      ? xeroStatus.tenant_name ?? xeroStatus.tenant_id ?? "connected"
+                      : "not connected"
+                  }
+                />
+                <Row label="Push status" value={xeroStatus.push_status} />
+                <Row label="Token expires" value={formatTime(xeroStatus.token_expires_at)} />
+                <Row label="Scopes" value={xeroStatus.scopes.join(" ")} />
+                {xeroStatus.last_error ? (
+                  <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                    {xeroStatus.last_error}
+                  </p>
+                ) : null}
+                {!xeroStatus.configured ? (
+                  <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                    Xero is dormant: add <span className="font-mono">XERO_CLIENT_ID</span> and{" "}
+                    <span className="font-mono">XERO_CLIENT_SECRET</span> (plus{" "}
+                    <span className="font-mono">XERO_REDIRECT_URI</span> matching the Xero app) to{" "}
+                    <span className="font-mono">backend/.env</span> and restart the API. Nothing is
+                    called until you connect.
+                  </p>
+                ) : null}
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    label={action === "xero-connect" ? "Redirecting…" : "Connect Xero"}
+                    busy={action === "xero-connect"}
+                    disabled={!xeroStatus.configured}
+                    onClick={() => void connectXero()}
+                  />
+                  <Button
+                    label="Load chart of accounts (2 calls)"
+                    busy={action === "xero-accounts"}
+                    disabled={!xeroStatus.connected}
+                    onClick={() => void loadXeroAccounts()}
+                  />
+                  <Button
+                    label={action === "xero-unlink" ? "Unlinking…" : "Unlink"}
+                    busy={action === "xero-unlink"}
+                    disabled={!xeroStatus.connected}
+                    onClick={() => void unlinkXero()}
+                  />
+                </div>
+                {xeroAccounts ? (
+                  <div className="grid gap-1">
+                    <p className="text-[11px] text-slate-500">
+                      {xeroAccounts.accounts.length} account(s) and {xeroAccounts.tax_rates.length}{" "}
+                      tax rate(s) loaded in {xeroAccounts.xero_calls} calls.{" "}
+                      {xeroAccounts.missing.length > 0
+                        ? `Missing or inactive codes: ${xeroAccounts.missing.join(", ")}.`
+                        : "Every mapped code exists and is active."}
+                    </p>
+                    {xeroAccounts.slots.map((check) => (
+                      <p
+                        key={check.slot}
+                        className={`text-[11px] ${
+                          check.found ? "text-emerald-700" : "text-rose-700"
+                        }`}
+                      >
+                        {check.code} · {check.account_name ?? check.expected_name} —{" "}
+                        {check.found
+                          ? "found"
+                          : `missing${check.account_status ? ` (${check.account_status})` : ""}`}
+                      </p>
+                    ))}
+                  </div>
+                ) : null}
+                {xeroMappingDraft ? (
+                  <div className="grid gap-1.5">
+                    {XERO_SLOT_LABELS.map(({ slot, label }) => {
+                      const account = xeroMappingDraft.accounts[slot];
+                      return (
+                        <div
+                          key={slot}
+                          className="flex flex-wrap items-center gap-2 border-b border-slate-100 py-1.5 last:border-b-0"
+                        >
+                          <span className="min-w-[16rem] flex-1 text-xs text-slate-600">{label}</span>
+                          <input
+                            type="text"
+                            value={account.code}
+                            onChange={(event) =>
+                              updateXeroAccount(slot, { code: event.target.value })
+                            }
+                            aria-label={`${slot} account code`}
+                            className="w-20 rounded border border-slate-300 px-2 py-1 font-mono text-xs"
+                          />
+                          <select
+                            value={
+                              XERO_TAX_TYPES.includes(account.tax_type)
+                                ? account.tax_type
+                                : "OUTPUT2"
+                            }
+                            onChange={(event) =>
+                              updateXeroAccount(slot, { tax_type: event.target.value })
+                            }
+                            aria-label={`${slot} tax type`}
+                            className="rounded border border-slate-300 px-2 py-1 text-xs"
+                          >
+                            {XERO_TAX_TYPES.map((taxType) => (
+                              <option key={taxType} value={taxType}>
+                                {taxType}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      );
+                    })}
+                    <div className="flex flex-wrap items-center gap-2 py-1.5">
+                      <span className="min-w-[16rem] flex-1 text-xs text-slate-600">
+                        Export (GSP/eIS) tax type — the zero-rated line override on LMB40/LMB41
+                      </span>
+                      <select
+                        value={xeroMappingDraft.export_tax_type}
+                        onChange={(event) =>
+                          updateXeroMapping({ export_tax_type: event.target.value })
+                        }
+                        className="rounded border border-slate-300 px-2 py-1 text-xs"
+                      >
+                        {XERO_TAX_TYPES.map((taxType) => (
+                          <option key={taxType} value={taxType}>
+                            {taxType}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <label className="flex flex-col gap-1 py-1.5">
+                      <span className="text-xs text-slate-600">
+                        Zero-rated order ids (export orders — one per line or comma separated)
+                      </span>
+                      <textarea
+                        value={xeroZeroRatedText}
+                        onChange={(event) => {
+                          setXeroZeroRatedText(event.target.value);
+                          updateXeroMapping({
+                            zero_rated_orders: event.target.value
+                              .split(/[\s,]+/)
+                              .map((value) => value.trim())
+                              .filter(Boolean),
+                          });
+                        }}
+                        rows={2}
+                        className="rounded border border-slate-300 px-2 py-1 font-mono text-xs"
+                      />
+                    </label>
+                    <div className="grid gap-1.5 md:grid-cols-2">
+                      <label className="flex flex-col gap-1 py-1.5">
+                        <span className="text-xs text-slate-600">
+                          COGS expense account (opt-in journal, Dr) — never LMB48/LMB49
+                        </span>
+                        <input
+                          type="text"
+                          value={xeroMappingDraft.cogs_expense_account}
+                          onChange={(event) =>
+                            updateXeroMapping({ cogs_expense_account: event.target.value })
+                          }
+                          className="rounded border border-slate-300 px-2 py-1 font-mono text-xs"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1 py-1.5">
+                        <span className="text-xs text-slate-600">
+                          Inventory asset account (opt-in journal, Cr)
+                        </span>
+                        <input
+                          type="text"
+                          value={xeroMappingDraft.inventory_asset_account}
+                          onChange={(event) =>
+                            updateXeroMapping({ inventory_asset_account: event.target.value })
+                          }
+                          className="rounded border border-slate-300 px-2 py-1 font-mono text-xs"
+                        />
+                      </label>
+                    </div>
+                    <label className="flex items-center justify-between gap-3 py-1.5">
+                      <span className="text-xs text-slate-600">
+                        Mapping verified
+                        <span className="mt-0.5 block text-[11px] text-slate-400">
+                          Tick once the codes above match your Xero chart of accounts. Pushes stay
+                          blocked until this is on.
+                        </span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={xeroMappingDraft.verified}
+                        onChange={(event) =>
+                          updateXeroMapping({ verified: event.target.checked })
+                        }
+                        className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-200"
+                      />
+                    </label>
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </Card>
+
           <div className="grid gap-4 md:grid-cols-2">
             <Card title="Environment">
               <Row label="App env" value={state.config.app_env} />
@@ -1543,6 +1900,7 @@ export function SettingsPage() {
                 <Flag label="eBay" on={state.config.features.ebay_configured} />
                 <Flag label="Cloudflare R2" on={state.config.features.r2_configured} />
                 <Flag label="Inbox watcher" on={state.config.features.watcher_enabled} />
+                <Flag label="Xero" on={state.config.features.xero_configured} />
               </div>
               <Row label="Products" value={state.stats.total_products} />
               <Row label="SKUs" value={state.stats.total_skus} />

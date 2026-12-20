@@ -122,7 +122,7 @@ def test_run_backup_uploads_a_verifiable_archive_and_records_success(db_session,
     assert store.metadata(key)["sha256"] == result.sha256
     assert store.metadata(key)["tables"] == str(result.table_count)
     assert store.metadata(key)["trigger"] == "MANUAL"
-    assert result.table_count == 26
+    assert result.table_count == 28
     assert result.size_bytes > 0
     assert result.compressed_bytes == len(store.read_bytes(key))
     assert result.sha256 == hashlib.sha256(store.read_bytes(key)).hexdigest()
@@ -148,7 +148,7 @@ def test_run_backup_uploads_a_verifiable_archive_and_records_success(db_session,
     assert run.sha256 == result.sha256
     assert run.size_bytes == result.size_bytes
     assert run.compressed_bytes == result.compressed_bytes
-    assert run.table_count == 26
+    assert run.table_count == 28
     assert run.duration_ms is not None and run.duration_ms >= 0
     assert run.error is None
     assert run.finished_at is not None

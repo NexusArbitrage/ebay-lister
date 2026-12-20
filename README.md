@@ -899,20 +899,24 @@ spending a call to read it. Migration `0014_ebay_finances` adds four local mirro
 UK VAT seed:
 
 * **`ebay_payouts`** — one row per payout (`payout_id` unique) with the bank-matching metadata
-  the Xero export will need: `bank_reference`, `instrument_type`, `instrument_last4`,
-  `transaction_count`, status, date, amount and the raw payload. `0015` (the Xero task) will add
-  a separate `xero_*` table referencing this row rather than columns on the payout.
+  the Xero export needs: `bank_reference`, `instrument_type`, `instrument_last4`,
+  `transaction_count`, status, date, amount and the raw payload. The Xero link shipped as
+  **P2-9** in migration `0016_xero_integration` (`xero_connections`, `xero_documents` — keyed by
+  `payout_id`, never columns on the payout), documented in its own section below.
 * **`ebay_finance_transactions`** — every money movement. eBay reports a **positive**
   `amount.value` plus `bookingEntry` (`CREDIT`/`DEBIT`), so the store writes canonical **signed**
   pence (`CREDIT` → `+abs`, `DEBIT` → `-abs`) and `SUM(amount_cents) == payout.amount_cents` is
   the reconciliation. `payout_id` is nullable + indexed (eBay lists transactions before their
   payout exists) and `order_id` is indexed for COGS matching.
 * **`ebay_transaction_fees`** — the fee lines (`FINAL_VALUE_FEE`, `FINAL_VALUE_FEE_FIXED_PER_ORDER`,
-  `AD_FEE`, `SHIPPING_LABEL`, …) as positive magnitudes with a nullable `line_item_id`. A line
-  comes from `orderLineItems[].marketplaceFees[]` (where eBay UK really sends selling fees),
-  then a top-level `marketplaceFees[]`, then a legacy top-level `fees[]`; a payload with none
-  of those yields a derived line instead (`NON_SALE_CHARGE` debit with a top-level `feeType` →
-  that fee, e.g. `AD_FEE`; otherwise a positive `totalFeeAmount` → one `TOTAL_FEES` line).
+  `AD_FEE`, `SHIPPING_LABEL`, …) as positive magnitudes with a nullable `line_item_id` and a
+  `booking_entry` that distinguishes a charge (`DEBIT`/`None`) from a fee **credit** (`CREDIT`:
+  a `REFUND`'s `marketplaceFees[]` or a fee-typed `NON_SALE_CHARGE` credit). A line comes from
+  `orderLineItems[].marketplaceFees[]` (where eBay UK really sends selling fees), then a
+  top-level `marketplaceFees[]`, then a legacy top-level `fees[]`; a payload with none of those
+  yields a derived line instead (`NON_SALE_CHARGE` with a top-level `feeType` in *either*
+  direction → that fee, e.g. `AD_FEE`; otherwise a `totalFeeAmount` → one `TOTAL_FEES` line,
+  marked `CREDIT` when the parent is a `REFUND` but never inheriting a `SALE`'s `CREDIT`).
   Replaced wholesale on every sync — and re-parsed from the stored `raw` payload on a payout
   refresh — so a re-run never leaves stale lines.
 * **`ebay_finance_sync_runs`** — one audit row per sync (window, counts, reconciliation,
@@ -943,14 +947,15 @@ route — summary, payouts list, detail, CSV — is a local read (**0 calls**); 
 | Bucket | Source |
 |---|---|
 | Gross sales | `SALE` transactions at **buyer-paid** value: eBay's `amount` is net of the sale's fees, so the fee lines are added back (`amount + Σ fees`, which equals `totalFeeBasisAmount` on UK domestic sales) |
-| Refunds / Shipping labels / Other charges | `REFUND`, `SHIPPING_LABEL`, everything else (`DISPUTE`, non-fee `NON_SALE_CHARGE`, unknown types) — also at `amount + Σ its fees` |
-| Selling fees / Ad fees / Other fees | fee lines: `FINAL_VALUE_FEE*`, regulatory operating/payment/international fees and the `TOTAL_FEES` aggregate; `AD_FEE` plus any `PROMOTED_*`; every other or unknown `feeType` lands in **Other fees**, never an error. A `NON_SALE_CHARGE` debit whose amount *is* its fee contributes 0 to Other charges — never double-counted (a `CREDIT` non-sale charge is never treated as a fee) |
+| Refunds / Shipping labels / Other charges | `REFUND`, `SHIPPING_LABEL`, everything else (`DISPUTE`, non-fee `NON_SALE_CHARGE`, `CREDIT`, `TRANSFER`, unknown types) — also at `amount + Σ signed fees`. Dispute holds/releases and transfer top-ups stay here, never in a fee bucket |
+| Selling fees / Ad fees / Other fees | **signed** fee lines: charges positive, credits negative (`booking_entry == "CREDIT"`, or `None` on a `REFUND` parent). `FINAL_VALUE_FEE*`, regulatory operating/payment/international fees and the `TOTAL_FEES` aggregate; `AD_FEE` plus any `PROMOTED_*`; every other or unknown `feeType` lands in **Other fees**, never an error. A fee-typed `NON_SALE_CHARGE` in *either* direction contributes 0 to Other charges — a fee-typed `CREDIT` reduces its fee bucket instead of double-counting; a non-fee `CREDIT` stays in Other charges |
 | eBay-collected tax | `ebayCollectedTax` — informational, kept apart from the seller's output VAT |
 
 Reconciliation is `gross_sales + refunds − total_fees + shipping_labels + other_charges ==
 transaction_total == payout.amount_cents` (flagged, with the penny difference, when it does not
 hold). `GET /finances/payouts/{id}/export.csv` repeats the proof as a `RECONCILIATION,…` trailer
-under the movement rows. COGS comes from
+under the movement rows; `fee_total` and every `fees` entry (`FINAL_VALUE_FEE=-580`) are signed
+to match the breakdown and the UI tooltip, so a refund row reads `-6.58`. COGS comes from
 `order_id → dispatch_units → product.cost_cents × quantity`; an order that is absent or has no
 cost makes `profit_cogs_complete=false` and `realized_net_profit_cents=null` — never £0.00.
 
@@ -958,7 +963,9 @@ cost makes `profit_cogs_complete=false` and `realized_net_profit_cents=null` —
 VAT-inclusive (`gross × rate / (100 + rate)`), `FLAT_RATE` uses `gross × flat_rate_pct`, `MARGIN`
 computes VAT on `net sales − matched COGS`. `seller_output_vat_cents` is summed per payout
 (`Decimal`, `ROUND_HALF_UP`); `fee_input_vat_cents` reports the VAT inside eBay's fees for
-information. Realized net profit = `net_payout_after_shipping − seller_output_vat − matched_cogs`
+information. Both preserve sign: a refund-only payout (`net sales < 0`) or net fee credits
+(`total_fees < 0`) yields negative VAT (a reversal), never clamped to 0, so per-payout VAT is
+additive across a period. Realized net profit = `net_payout_after_shipping − seller_output_vat − matched_cogs`
 — the banked payout already has eBay's shipping labels deducted, so shopping labels are never
 subtracted twice.
 
@@ -981,12 +988,24 @@ fees `5.52`, total fees `22.05`, labels `-5.38`, other charges `0` → transacti
 payout `97.55`; under `STANDARD` output VAT is `124.98 × 20/120 = 20.83` and the VAT inside
 fees `22.05 × 20/120 = 3.68`.
 
+**Production return fixture (`uk_return_payout_transactions`, payout `7876379503`, return
+`5335088752`).** Seven movements sum to `60.29`: a refund `-63.42` whose `marketplaceFees[]`
+(`0.48 + 5.80 + 0.30 = 6.58`) are returned as **fee credits** (movement `-70.00`), a dispute hold
+`-70.00` and its release `+70.00`, a Promoted Listings `NON_SALE_CHARGE`/`CREDIT` ad-fee refund
+`+0.72` (`feeType: AD_FEE`, order `17-15290-78187` via `references`), a `TRANSFER` top-up
+`+14.54`, plus the two production sales (`49.73` + `5.26` fees, `58.72` + `11.27` fees). The
+breakdown is gross `124.98`, refunds `-70.00`, selling fees `9.95` (`16.53 − 6.58`), ad fees
+`-0.72`, total fees `9.23`, other charges `14.54` (`−70.00 + 70.00 + 14.54`) → transactions
+`60.29` = payout `60.29` → **reconciled**; under `STANDARD`, output VAT is
+`(124.98 − 70.00) × 20/120 = 9.16` and fee input VAT `9.23 × 20/120 = 1.54`.
+
 ### Smoke checklist
 
 | Check | Expected |
 |---|---|
 | `POST /finances/sync/estimate` | 0 eBay requests; `estimated_calls=3`, `finances_scope` from the last exchange |
 | `POST /finances/sync` on the UK fixture | `ebay_calls=3`, `payouts_upserted=1`, `transactions_upserted=5`, `fees_recorded=5`, `reconciled_payouts=1`, `funds_summary_fetched=true` |
+| `POST /finances/sync` on the return fixture | `transactions_upserted=7`, `fees_recorded=10`; refund fees carry `booking_entry=CREDIT`, ad credit derives `AD_FEE` with `CREDIT`; `total_fees_cents=923`, `reconciled_payouts=1` |
 | `POST /finances/sync` again immediately | `skipped=true`, `ebay_calls=0`; with `force=true` → `ebay_calls=3`, still one payout and five fee rows |
 | `GET /finances/summary` / `/payouts` / `/payouts/{id}` / `export.csv` | 0 eBay requests, identical totals |
 | `GET /finances/payouts/{id}?refresh=true` | `ebay_calls=1`, payout request on `apiz.*` (bank metadata); the payout's stored raw transaction payloads are then re-parsed locally (0 extra calls) |
@@ -995,6 +1014,94 @@ fees `22.05 × 20/120 = 3.68`.
 | Payout whose transactions do not sum to its amount | `reconciled=false`, `difference_cents` shown; summary warns |
 | Sale order with no `cost_cents` (or no dispatch unit) | `realized_net_profit_cents=null`, order listed in `missing_cogs_orders` |
 | Transaction in another currency | counted in `foreign_currency_transactions`, flagged `currency_mismatch`, never added to the GBP totals |
+
+## Xero — direct, manual-only (ROADMAP P2-9)
+
+Replaces LinkMyBooks with a **direct, dormant-by-default** Xero link: a payout is previewed and
+staged locally (0 Xero calls), then pushed on one click — an `ACCREC` invoice for a positive
+payout, an `ACCPAY` bill for a negative one — with the reconciled CSV attached. Migration
+`0016_xero_integration` adds two tables and the LMB40-LMB49 mapping seed:
+
+* **`xero_connections`** — the one linked organisation: `tenant_id` (sent as `Xero-tenant-id`),
+  name/type, the rotating OAuth `access_token`/`refresh_token`, token expiry and the granted
+  granular scopes (`offline_access accounting.invoices accounting.manualjournals
+  accounting.attachments accounting.contacts accounting.settings.read` — no
+  `accounting.journals.read`, and nothing ever calls `GET /Journals`). Refreshes are serialised
+  by a process-wide `threading.Lock` (`_REFRESH_LOCK`) so concurrent requests cannot spend a
+  rotating refresh token twice.
+* **`xero_documents`** — one row per planned/pushed document, unique on
+  `(payout_id, doc_type, part)`. `doc_type` is `ACCREC`, `ACCPAY` or `MANUAL_JOURNAL`; `part`
+  is `single`, or `rollover_prev` + `payout` for the split-month pair. It keeps the exact
+  `payload`, its SHA-256, the deterministic `Idempotency-Key` (UUIDv5), Xero's document
+  id/number, the CSV attachment state and the last error.
+* **`app_settings['accounting.xero_mapping']`** — the LMB40-LMB49 chart of accounts with tax
+  types (editable on `/settings`, `PUT /settings/accounting.xero_mapping`), plus the export
+  tax type, `zero_rated_orders`, the `verified` flag and the two opt-in COGS accounts.
+
+**The mapping** (from a real LinkMyBooks chart of accounts):
+
+| slot | code | tax type | used for |
+| --- | --- | --- | --- |
+| sales | LMB40 eBay Sales | OUTPUT2 | buyer-paid gross (`SALE`) — `ZERORATEDOUTPUT` line override for export orders |
+| refunds | LMB41 eBay Refunds | OUTPUT2 | gross `REFUND` rows (negative) — same export override |
+| shipping / shipping_refunds | LMB42 / LMB43 | OUTPUT2 | reserved (eBay's payload has no buyer-paid shipping field) |
+| fees | LMB44 eBay Fees | INPUT2 | every itemized fee line **and** balance-deducted shipping labels |
+| clearing | LMB45 eBay Dispute Reserved Balances | NONE | dispute holds, hold releases and `TRANSFER` top-ups |
+| rollover | LMB46 eBay Split Month Rollovers | NONE | the split-month balancing line only |
+| sales_tax | LMB47 eBay Sales Tax | NONE | reserved (eBay-collected tax is informational) |
+| loans / purchases | LMB48 / LMB49 | NONE | never used; never COGS |
+
+**The documents.** `LineAmountTypes: "Inclusive"`, `Date = DueDate = payout_date`,
+`Status = XERO_PUSH_STATUS` (`AUTHORISED` by default, `DRAFT` optional), identifier
+`(£97.55) eBay-7901262943` (`(-£14.00) eBay-{id}` for an `ACCPAY` bill). On an `ACCREC`
+invoice `InvoiceNumber` is omitted so Xero auto-numbers `INV-xxxx`; an `ACCPAY` bill sends the
+identifier as **both** `Reference` and `InvoiceNumber`, because `Reference` only applies to
+`ACCREC` and Xero's bill Reference field *is* `InvoiceNumber`. Fee lines are itemized (Final
+Value Fee, Final Value Fee Fixed Per Order, Regulatory Operating Fee, Advertisement Fee,
+Shipping labels, Other Fees) and `signed_fee_cents` nets fee credits down their own line, so
+the lines sum to the bank deposit: payout `7901262943` is
+`124.98 − 0.52 − 0.96 − 5.52 − 5.38 − 15.05 == 97.55`; the return fixture `7876379503` is
+`124.98 − 70.00 − 9.95 + 0.72 + 14.54 == 60.29`.
+
+**Split-month rollovers** (LinkMyBooks-style, Europe/London calendar months, every
+transaction type): a payout paid on 2 Dec whose dispute hold is dated 30 Nov produces
+`rollover_prev` dated 30 Nov (`(£0.00) eBay-{id}-M1`: the real November lines + the balancing
+LMB46 line so the total is £0.00) and `payout` dated 2 Dec (the December lines + the opposite
+LMB46 line so LMB46 nets to zero and the total is the bank deposit). A span of three or more
+months is flagged and blocked for manual review.
+
+**Push gates and duplicate protection.** `POST /finances/payouts/{id}/xero/push` is refused
+with a typed 409/422 while `XERO_PUSH_ENABLED=false` (`XERO_PUSH_DISABLED`), no organisation is
+connected (`XERO_NOT_CONNECTED`), the mapping is unverified (`XERO_MAPPING_NOT_VERIFIED`), the
+payout does not reconcile (`XERO_PAYOUT_NOT_RECONCILED`), the plan is blocked, a local
+document is already `PUSHED` (`XERO_DOCUMENT_ALREADY_PUSHED`) or Xero already has a live
+invoice/bill whose reference or number carries `eBay-{payout_id}` — ours or LinkMyBooks'
+`LMB-eBay-{id}-1` (`XERO_REMOTE_DUPLICATE`; `VOIDED`/`DELETED` documents are ignored). The
+remote check is a single `GET /Invoices?SearchTerm={payout_id}` call: `GET /Invoices` has no
+`Type` query parameter, so invoices and bills come back together, are narrowed locally by
+`Type`, and an `ACCPAY` bill is matched on `InvoiceNumber`. One invoice push costs 4 calls
+(search, contact lookup/create, `POST /Invoices`, attachment), sends
+the deterministic `Idempotency-Key` header, sanitises the attachment name (`< > : " / \ | ? * \0 +`
+removed) and reports `xero_calls`. An attachment failure leaves the row `FAILED` with the invoice
+id kept, so `POST .../xero/attach-csv` (or a retry push) uploads only the CSV; a split-month
+retry only sends the part that is not yet pushed.
+
+**Endpoints** (under `/api/v1`): `GET /xero/status` (0 calls), `GET /xero/authorize` (0),
+`GET /xero/callback` (OAuth redirect; single-use `state`), `DELETE /xero/connection` (local
+only), `GET /xero/accounts` (2 calls: Accounts + TaxRates — the explicit "Load chart of
+accounts" button that checks every LMB slot), `POST /finances/payouts/{id}/xero/preview` and
+`.../stage` (0 calls), `.../xero/push` and `.../xero/attach-csv`. The payout detail embeds a
+`xero` block (flags + stored documents) for the drawer panel; Settings → *Xero* holds
+Connect/Unlink, the COA check and the mapping editor. `GET /config` reports
+`features.xero_configured`.
+
+**Dormant COGS path.** `cogs_expense_account` and `inventory_asset_account` are blank by
+default; once set, `{"kind": "cogs"}` previews/stages/pushes a `POST /ManualJournals` body
+(`Dr cogs_expense` / `Cr inventory_asset`, `LineAmountTypes: "NoTax"`, status `POSTED` or
+`DRAFT`) for the payout's matched COGS, blocked until every SALE order has a cost. Nothing
+schedules it — no worker, no auto-push and no `GET /Journals`. Tests live in
+`tests/test_xero_client.py`, `test_xero_payload.py`, `test_xero_service.py` and
+`test_xero_api.py` (all offline against `tests/xero_factory.py`).
 
 ## Database backups (ROADMAP P2-11)
 

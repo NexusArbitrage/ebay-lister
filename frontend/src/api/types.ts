@@ -37,6 +37,8 @@ export interface ConfigFeatures {
   ebay_configured: boolean;
   r2_configured: boolean;
   watcher_enabled: boolean;
+  /** Xero app credentials present (the link stays dormant until connected and pushed). */
+  xero_configured: boolean;
 }
 
 export interface ConfigPaths {
@@ -1948,6 +1950,8 @@ export interface FinancesPayoutDetail {
   transactions: FinancesTransaction[];
   ebay_calls: number;
   refreshed: boolean;
+  /** The Xero state for this payout: flags + staged/pushed documents (0 Xero calls). */
+  xero: XeroPayoutState | null;
 }
 
 export interface FinancesSummary {
@@ -1981,4 +1985,158 @@ export interface FinancesSummary {
   funds: FinancesFundsSummary;
   last_synced_at: string | null;
   warnings: string[];
+}
+
+
+/* ------------------------------------------------------------------------- *
+ * Xero (P2-9) — direct, manual-only, dormant by default
+ *
+ * `GET /xero/status`, `authorize`, `DELETE /xero/connection` and the payout
+ * `preview`/`stage` routes cost **0 Xero calls**. `GET /xero/accounts` costs 2 (the manual
+ * verify/load button) and `push` spends what it needs and reports `xero_calls`. Documents
+ * are `ACCREC` invoices (positive payouts), `ACCPAY` bills (negative) or `MANUAL_JOURNAL`
+ * (the opt-in COGS journal); the split-month pair uses `rollover_prev` + `payout`.
+ * ------------------------------------------------------------------------- */
+
+export type XeroKind = "payout" | "cogs";
+export type XeroDocType = "ACCREC" | "ACCPAY" | "MANUAL_JOURNAL";
+export type XeroDocStatus = "PLANNED" | "STAGED" | "PUSHED" | "FAILED";
+
+/** One mapped account: the Xero code, its name and the line tax type to send. */
+export interface XeroMappingAccount {
+  code: string;
+  name: string;
+  tax_type: string;
+}
+
+/** `accounting.xero_mapping` — the seeded LMB40-LMB49 document plus the opt-in fields. */
+export interface XeroMapping {
+  accounts: Record<string, XeroMappingAccount>;
+  export_tax_type: string;
+  zero_rated_orders: string[];
+  verified: boolean;
+  cogs_expense_account: string;
+  inventory_asset_account: string;
+}
+
+export interface XeroStatusResponse {
+  configured: boolean;
+  push_enabled: boolean;
+  push_ready: boolean;
+  push_status: string;
+  connected: boolean;
+  tenant_id: string | null;
+  tenant_name: string | null;
+  connected_at: string | null;
+  token_expires_at: string | null;
+  last_refreshed_at: string | null;
+  last_error: string | null;
+  scopes: string[];
+  mapping_verified: boolean;
+  mapping: XeroMapping;
+}
+
+export interface XeroAuthorizeResponse {
+  authorize_url: string;
+  state: string;
+}
+
+export interface XeroUnlinkResponse {
+  removed: number;
+}
+
+export interface XeroLineRead {
+  description: string;
+  account_code: string;
+  tax_type: string;
+  amount_cents: number;
+}
+
+export interface XeroDocumentRead {
+  doc_type: XeroDocType;
+  part: string;
+  status: XeroDocStatus;
+  date: string | null;
+  reference: string | null;
+  total_cents: number;
+  currency: string;
+  payload: Record<string, unknown>;
+  lines: XeroLineRead[];
+  /** What the payload tells Xero: `AUTHORISED` / `DRAFT` (invoices) or `POSTED` (journals). */
+  xero_status: string;
+  xero_document_id: string | null;
+  xero_number: string | null;
+  idempotency_key: string | null;
+  error: string | null;
+  attempt_count: number;
+  pushed_at: string | null;
+  attachment_name: string | null;
+  attachment_uploaded_at: string | null;
+  stored: boolean;
+}
+
+export interface XeroPreviewResponse {
+  payout_id: string;
+  kind: XeroKind;
+  documents: XeroDocumentRead[];
+  warnings: string[];
+  blocked: string[];
+  payout_amount_cents: number;
+  currency: string;
+  reconciled: boolean;
+}
+
+export interface XeroPushResponse {
+  payout_id: string;
+  kind: XeroKind;
+  documents: XeroDocumentRead[];
+  warnings: string[];
+  xero_calls: number;
+  pushed: number;
+}
+
+export interface XeroPayoutState {
+  configured: boolean;
+  push_enabled: boolean;
+  push_ready: boolean;
+  push_status: string;
+  connected: boolean;
+  tenant_name: string | null;
+  mapping_verified: boolean;
+  cogs_configured: boolean;
+  documents: XeroDocumentRead[];
+}
+
+export interface XeroSlotCheck {
+  slot: string;
+  code: string;
+  expected_name: string;
+  tax_type: string;
+  found: boolean;
+  account_name: string | null;
+  account_type: string | null;
+  account_status: string | null;
+}
+
+export interface XeroAccount {
+  code: string;
+  name: string;
+  type: string;
+  status: string;
+  tax_type: string;
+}
+
+export interface XeroTaxRate {
+  name: string;
+  tax_type: string;
+  status: string;
+  components: { name: string; rate: number | null }[];
+}
+
+export interface XeroAccountsResponse {
+  accounts: XeroAccount[];
+  tax_rates: XeroTaxRate[];
+  slots: XeroSlotCheck[];
+  missing: string[];
+  xero_calls: number;
 }

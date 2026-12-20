@@ -15,20 +15,28 @@ The buckets, all in the payout's own currency (signed pence unless noted):
 * ``shipping_labels`` — ``SHIPPING_LABEL`` transactions (negative — eBay labels);
 * ``other_charges`` — disputes, non-fee ``NON_SALE_CHARGE`` rows, credits/debits/transfers
   and unknown types;
-* ``selling_fees`` — positive magnitudes: final value, fixed-per-order, regulatory
-  operating, international, payment processing and similar fee lines (plus the
-  ``TOTAL_FEES`` aggregate used when a payload carried only ``totalFeeAmount``);
+* ``selling_fees`` — **signed** pence: final value, fixed-per-order, regulatory operating,
+  international, payment processing and similar fee lines (plus the ``TOTAL_FEES`` aggregate
+  used when a payload carried only ``totalFeeAmount``). A fee credit — a ``REFUND``'s
+  ``marketplaceFees[]`` or a fee-typed credit — is negative and reduces the bucket;
 * ``ad_fees`` — ``AD_FEE`` and any ``PROMOTED_*`` fee type: Promoted Listings spend, whether
-  it arrives as a fee line or as a ``NON_SALE_CHARGE`` whose amount *is* the fee;
+  it arrives as a fee line or as a ``NON_SALE_CHARGE`` whose amount *is* the fee (a
+  ``NON_SALE_CHARGE``/``CREDIT`` ad-fee refund is negative and nets the bucket down);
 * ``other_fees`` — every fee type not named above (insertion, subscription, dispute and
-  unknown future types land here, never in an error);
+  unknown future types land here, never in an error), signed the same way;
 * ``ebay_collected_tax`` — tax eBay collected and remitted (informational; kept apart from
   the seller's own output VAT).
 
+Fee rows store eBay's positive magnitude plus a ``bookingEntry``; :func:`signed_fee_cents`
+decides the sign: ``CREDIT`` is a fee credit, and a fee line with no ``bookingEntry`` on a
+``REFUND`` is treated as a credit too (so rows imported before credit parsing still sign
+correctly). Everything else is a charge.
+
 Two identities make the report checkable rather than asserted. eBay reports every movement
-net of the fees attached to it, so each transaction contributes ``amount + Σ fee lines`` to
-its movement bucket and ``Σ fee lines`` to the fee buckets (a ``NON_SALE_CHARGE`` whose amount
-is itself a fee therefore contributes 0 to ``other_charges``, never double-counting):
+net of the fees attached to it, so each transaction contributes ``amount + Σ signed fee
+lines`` to its movement bucket and ``Σ signed fee lines`` to the fee buckets (a
+``NON_SALE_CHARGE`` whose amount *is* its fee therefore contributes 0 to ``other_charges`` in
+either direction, never double-counting):
 
 * ``gross_sales + refunds - total_fees + shipping_labels + other_charges == transaction_total``
   where ``transaction_total`` is ``Σ signed amounts`` — the movements are partitioned by type,
@@ -41,7 +49,10 @@ buyer-paid gross as VAT-inclusive (UK retail prices are) and returns
 ``gross × rate / (100 + rate)``;
 ``FLAT_RATE`` returns ``gross × flat_rate_pct``; ``MARGIN`` (second-hand goods) returns
 ``margin × rate / (100 + rate)`` with ``margin = net sales − matched COGS``. VAT rounding is
-``Decimal`` + ``ROUND_HALF_UP``, the discipline ``app.services.pricing`` already uses.
+``Decimal`` + ``ROUND_HALF_UP``, the discipline ``app.services.pricing`` already uses, and the
+sign is preserved: a refund-only payout (``net sales < 0``) or net fee credits
+(``total_fees < 0``) produce **negative** VAT (a reversal), never clamped to 0, so per-payout
+VAT stays additive across the period.
 
 **Realized net profit** = ``net_payout_after_shipping_cents − seller_output_vat_cents −
 matched_cogs_cents``. ``net_payout_after_shipping_cents`` is the banked payout: eBay's shipping
@@ -107,6 +118,7 @@ class FeeLine(Protocol):
     fee_type: str
     amount_cents: int
     currency: str
+    booking_entry: str | None
 
 
 class TransactionRow(Protocol):
@@ -152,7 +164,7 @@ class PayoutBreakdown:
     other_charges_cents: int
     transaction_total_cents: int
 
-    # --- fee lines (positive magnitudes) -------------------------------- #
+    # --- fee lines (signed pence: charges positive, credits negative) ---- #
     selling_fees_cents: int
     ad_fees_cents: int
     other_fees_cents: int
@@ -222,8 +234,12 @@ def seller_output_vat_cents(
     flat_rate_pct: float,
     matched_cogs_cents: int,
 ) -> int:
-    """Output VAT owed on the period's net sales under ``scheme`` (0 for ``NONE``)."""
-    if scheme == "NONE" or net_sales_cents <= 0:
+    """Output VAT owed on the period's net sales under ``scheme`` (0 for ``NONE``).
+
+    The sign is preserved: a negative ``net_sales_cents`` (a refund-only payout) returns a
+    negative VAT reversal rather than 0, so payout-level VAT sums stay additive.
+    """
+    if scheme == "NONE":
         return 0
     rate = Decimal(str(vat_rate_pct))
     sales = Decimal(net_sales_cents)
@@ -233,20 +249,40 @@ def seller_output_vat_cents(
     if scheme == "FLAT_RATE":
         return _round_half_up(sales * Decimal(str(flat_rate_pct)) / Decimal(100))
     if scheme == "MARGIN":
-        margin = max(net_sales_cents - int(matched_cogs_cents), 0)
-        return _round_half_up(Decimal(margin) * rate / (Decimal(100) + rate))
+        margin = Decimal(net_sales_cents - int(matched_cogs_cents))
+        return _round_half_up(margin * rate / (Decimal(100) + rate))
     return 0
 
 
 def fee_input_vat_cents(
     total_fees_cents: int, *, vat_rate_pct: float, fees_include_vat: bool
 ) -> int:
-    """VAT included in eBay's fees (informational: reclaimable on the standard scheme)."""
-    if not fees_include_vat or total_fees_cents <= 0:
+    """VAT included in eBay's fees (informational: reclaimable on the standard scheme).
+
+    Negative ``total_fees_cents`` (net fee credits) returns negative input VAT, so fee credits
+    reverse the reclaim instead of being clamped to 0.
+    """
+    if not fees_include_vat:
         return 0
     rate = Decimal(str(vat_rate_pct))
     fees = Decimal(total_fees_cents)
     return _round_half_up(fees * rate / (Decimal(100) + rate))
+
+
+def signed_fee_cents(fee: FeeLine, transaction_type: str | None) -> int:
+    """One fee row as signed pence: credits negative, charges positive.
+
+    ``booking_entry == "CREDIT"`` marks a fee credit (a ``REFUND``'s ``marketplaceFees[]``, an
+    ad-fee refund, a fee-typed ``NON_SALE_CHARGE``/``CREDIT``). A fee row stored with no
+    ``booking_entry`` on a ``REFUND`` parent is treated as a credit as well — the safety net
+    for rows imported before credit parsing. Everything else is a charge.
+    """
+    booking = getattr(fee, "booking_entry", None)
+    credit = booking == "CREDIT" or (
+        booking is None and (transaction_type or "").strip().upper() == "REFUND"
+    )
+    amount = abs(int(fee.amount_cents or 0))
+    return -amount if credit else amount
 
 
 def _fee_bucket(fee_type: str) -> str:
@@ -287,15 +323,17 @@ def build_breakdown(
             foreign += 1
             continue
         amount = int(tx.amount_cents or 0)
-        # eBay's amount is already net of the fees attached to this transaction: the fee lines
-        # are bucketed as fees and added back here so each movement is counted at its pre-fee
-        # value. A NON_SALE_CHARGE whose amount *is* the fee nets to 0 in the movement buckets.
+        kind = (tx.transaction_type or "").strip().upper()
+        # eBay's amount is already net of the fees attached to this transaction: the signed fee
+        # lines are bucketed as fees and added back here so each movement is counted at its
+        # pre-fee value. A NON_SALE_CHARGE whose amount *is* the fee nets to 0 in the movement
+        # buckets in either direction (charge or credit).
         row_fee_total = 0
         for fee in tx.fees or ():
             fee_currency = (fee.currency or payout_currency).strip().upper()
             if fee_currency != payout_currency:
                 continue
-            cents = int(fee.amount_cents or 0)
+            cents = signed_fee_cents(fee, kind)
             row_fee_total += cents
             total_fees += cents
             bucket = _fee_bucket(fee.fee_type)
@@ -307,7 +345,6 @@ def build_breakdown(
                 other_fees += cents
         movement = amount + row_fee_total
         movements += amount
-        kind = (tx.transaction_type or "").strip().upper()
         if kind in SALE_TYPES:
             gross += movement
             if amount > 0:
@@ -433,5 +470,6 @@ __all__ = [
     "build_breakdown",
     "fee_input_vat_cents",
     "seller_output_vat_cents",
+    "signed_fee_cents",
     "vat_scheme",
 ]

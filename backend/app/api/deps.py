@@ -13,6 +13,8 @@ from app.services.ebay.client import EbayClient
 from app.services.ebay.factory import get_ebay_client
 from app.services.storage import ObjectStorage, get_object_storage
 from app.services.storage.r2_backup import BackupStore, get_backup_store
+from app.services.xero.client import XeroClient
+from app.services.xero.factory import get_xero_client
 
 #: Request-scoped SQLAlchemy session.
 DbSession = Annotated[Session, Depends(get_db)]
@@ -56,14 +58,28 @@ def backup_store_dependency(settings: SettingsDep) -> BackupStore | None:
 
 BackupStoreDep = Annotated[BackupStore | None, Depends(backup_store_dependency)]
 
+
+def xero_client_dependency(settings: SettingsDep) -> XeroClient:
+    """The shared Xero client (manual-only: built even when dormant, never called then).
+
+    Tests override this dependency with a client built on ``httpx.MockTransport`` so the whole
+    suite runs offline while still exercising the real request/error code.
+    """
+    return get_xero_client(settings)
+
+
+XeroClientDep = Annotated[XeroClient, Depends(xero_client_dependency)]
+
 __all__ = [
     "BackupStoreDep",
     "DbSession",
     "EbayClientDep",
     "SettingsDep",
     "StorageDep",
+    "XeroClientDep",
     "backup_store_dependency",
     "ebay_client_dependency",
     "object_storage_dependency",
     "settings_dependency",
+    "xero_client_dependency",
 ]

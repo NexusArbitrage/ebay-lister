@@ -330,6 +330,23 @@ def debit_transaction(
     return row
 
 
+def credit_transaction(
+    transaction_type: str,
+    transaction_id: str,
+    *,
+    amount: str,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """A ``CREDIT`` movement — same shape as :func:`debit_transaction`, opposite booking entry.
+
+    Used for the fetchable production credit shapes: the return hold release (``CREDIT``), the
+    Promoted Listings fee refund (``NON_SALE_CHARGE`` + ``AD_FEE``) and the ``TRANSFER`` top-up.
+    """
+    row = debit_transaction(transaction_type, transaction_id, amount=amount, **kwargs)
+    row["bookingEntry"] = "CREDIT"
+    return row
+
+
 def uk_payout_transactions() -> list[dict[str, Any]]:
     """The five movements behind :func:`payout_row` — they sum to ``29.29`` exactly.
 
@@ -453,6 +470,156 @@ def uk_production_payout_transactions() -> list[dict[str, Any]]:
             payout_id=PRODUCTION_PAYOUT_ID,
             order_id=order_a,
             date="2026-12-11T13:05:00.000Z",
+        ),
+    ]
+
+
+#: The payout id for the return fixture built from production return ``5335088752``.
+RETURN_PAYOUT_ID = "7876379503"
+
+
+def refund_transaction(
+    transaction_id: str = "RRP-6799528097-CCM_CHARGE",
+    *,
+    amount: str = "63.42",
+    fee_basis: str = "70.00",
+    fees: list[dict[str, Any]] | None = None,
+    order_id: str | None = "16-15444-64513",
+    line_item_id: str = "10086536516916",
+    payout_id: str | None = RETURN_PAYOUT_ID,
+    currency: str = "GBP",
+    date: str = "2026-12-02T14:10:31.850Z",
+    return_id: str | None = "5335088752",
+) -> dict[str, Any]:
+    """One production ``REFUND``: net debit ``amount`` plus the fees eBay returned as credits.
+
+    The ``orderLineItems[].marketplaceFees[]`` carry the **positive** magnitudes eBay sends
+    (``0.48 + 5.80 + 0.30 = 6.58``), which the parser must record with
+    ``booking_entry = "CREDIT"`` — the refund's movement is ``amount + 6.58 = 70.00``.
+    """
+    fee_rows = (
+        list(fees)
+        if fees is not None
+        else [
+            fee_line("FINAL_VALUE_FEE_FIXED_PER_ORDER", "0.48", currency=currency),
+            fee_line("FINAL_VALUE_FEE", "5.80", currency=currency),
+            fee_line("REGULATORY_OPERATING_FEE", "0.30", currency=currency),
+        ]
+    )
+    total = sum(_pence(str(fee["amount"]["value"])) for fee in fee_rows)
+    row: dict[str, Any] = {
+        "transactionId": transaction_id,
+        "transactionType": "REFUND",
+        "transactionStatus": "FUNDS_AVAILABLE",
+        "transactionDate": date,
+        "amount": {"value": amount, "currency": currency},
+        "bookingEntry": "DEBIT",
+        "currency": currency,
+        "totalFeeBasisAmount": {"value": fee_basis, "currency": currency},
+        "orderLineItems": [
+            {
+                "lineItemId": line_item_id,
+                "feeBasisAmount": {"value": fee_basis, "currency": currency},
+                "marketplaceFees": fee_rows,
+            }
+        ],
+    }
+    if fee_rows:
+        row["totalFeeAmount"] = {"value": _money_text(total), "currency": currency}
+    if order_id:
+        row["orderId"] = order_id
+    if payout_id:
+        row["payoutId"] = payout_id
+    if return_id:
+        row["references"] = [{"referenceId": return_id, "referenceType": "RETURN_ID"}]
+    return row
+
+
+def uk_return_payout_transactions(
+    payout_id: str = RETURN_PAYOUT_ID,
+) -> list[dict[str, Any]]:
+    """Production return ``5335088752`` movements plus two production sales.
+
+    The exact shapes verified on ``apiz.ebay.com``: the refund ``-63.42`` + ``6.58`` fee
+    credits (movement ``-70.00``), the dispute hold ``-70.00``, its release ``+70.00``, the
+    Promoted Listings fee refund ``+0.72`` (``NON_SALE_CHARGE``/``CREDIT``/``AD_FEE``) and the
+    ``TRANSFER_FROM`` top-up ``+14.54``. The two net sale credits from payout ``7901262943``
+    (``49.73`` + ``5.26`` fees, ``58.72`` + ``11.27`` fees) give buyer-paid gross ``124.98``.
+
+    Signed amounts sum to ``60.29``; refunds are ``-70.00``, selling fees ``16.53 - 6.58 =
+    9.95``, ad fees ``-0.72`` and other charges ``0 - 70.00 + 70.00 + 14.54 = 14.54``.
+    """
+    order_a = "13-15578-21823"
+    order_b = "19-15565-10956"
+    sales = [
+        sale_transaction(
+            "TX-RET-SALE-1",
+            order_id=order_a,
+            line_item_id="LI-RET-1",
+            amount="49.73",
+            fees=[
+                fee_line("FINAL_VALUE_FEE_FIXED_PER_ORDER", "0.48"),
+                fee_line("FINAL_VALUE_FEE", "4.55"),
+                fee_line("REGULATORY_OPERATING_FEE", "0.23"),
+            ],
+            payout_id=payout_id,
+            date="2026-12-01T09:12:00.000Z",
+        ),
+        sale_transaction(
+            "TX-RET-SALE-2",
+            order_id=order_b,
+            line_item_id="LI-RET-2",
+            amount="58.72",
+            fees=[
+                fee_line("FINAL_VALUE_FEE_FIXED_PER_ORDER", "0.48"),
+                fee_line("FINAL_VALUE_FEE", "10.50"),
+                fee_line("REGULATORY_OPERATING_FEE", "0.29"),
+            ],
+            payout_id=payout_id,
+            date="2026-12-01T10:48:00.000Z",
+        ),
+    ]
+    return [
+        *sales,
+        debit_transaction(
+            "DISPUTE",
+            "DISPUTE_HOLD-6797981302",
+            amount="70.00",
+            order_id="16-15444-64513",
+            payout_id=payout_id,
+            date="2026-11-30T09:00:27.396Z",
+            references=[{"referenceId": "5335088752", "referenceType": "RETURN_ID"}],
+        ),
+        credit_transaction(
+            "CREDIT",
+            "DISPUTE_HOLD_REVERSE-6797981302-6693147398",
+            amount="70.00",
+            order_id="16-15444-64513",
+            payout_id=payout_id,
+            date="2026-12-02T14:12:25.163Z",
+            references=[{"referenceId": "5335088752", "referenceType": "RETURN_ID"}],
+        ),
+        refund_transaction(payout_id=payout_id),
+        credit_transaction(
+            "NON_SALE_CHARGE",
+            "FEE-10596668033_42",
+            amount="0.72",
+            payout_id=payout_id,
+            date="2026-10-19T16:07:35.033Z",
+            memo="Promoted Listings - General fee",
+            fee_type="AD_FEE",
+            references=[
+                {"referenceId": "358767842174", "referenceType": "ITEM_ID"},
+                {"referenceId": "17-15290-78187", "referenceType": "ORDER_ID"},
+            ],
+        ),
+        credit_transaction(
+            "TRANSFER",
+            "REFUND_CHARGE-6765572418",
+            amount="14.54",
+            payout_id=payout_id,
+            date="2026-09-30T12:20:31.790Z",
+            memo="TRANSFER_FROM",
         ),
     ]
 
@@ -1829,6 +1996,7 @@ __all__ = [
     "PAYMENT_PATH",
     "PAYOUTS_PATH",
     "PUBLISH_PATH",
+    "RETURN_PAYOUT_ID",
     "RETURN_POLICIES",
     "RETURN_PATH",
     "SIGNING_JWE",
@@ -1842,8 +2010,10 @@ __all__ = [
     "WITHDRAW_SUFFIX",
     "campaign_row",
     "comp_row",
+    "credit_transaction",
     "debit_transaction",
     "fee_line",
+    "refund_transaction",
     "SigningKey",
     "make_client",
     "make_settings",
@@ -1855,6 +2025,7 @@ __all__ = [
     "seller_hub_offer",
     "signature_created",
     "uk_payout_transactions",
+    "uk_return_payout_transactions",
     "verify_signature",
 ]
 

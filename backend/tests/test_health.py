@@ -38,6 +38,7 @@ def test_config_exposes_non_secret_defaults(client) -> None:
         "ebay_configured": False,
         "r2_configured": False,
         "watcher_enabled": False,
+        "xero_configured": False,
     }
     # No credential material may ever leak through /config.
     serialised = response.text

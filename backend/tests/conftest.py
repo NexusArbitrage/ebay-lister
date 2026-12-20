@@ -53,6 +53,13 @@ os.environ.update(
         "R2_BACKUP_KEY_PREFIX": "db/",
         "R2_BACKUP_INTERVAL_HOURS": "24",
         "R2_BACKUP_RETENTION_DAYS": "30",
+        # Xero (P2-9): dormant by default — blank credentials, push gate closed. A developer's
+        # real Xero app in ``backend/.env`` must never reach the suite.
+        "XERO_CLIENT_ID": "",
+        "XERO_CLIENT_SECRET": "",
+        "XERO_PUSH_ENABLED": "false",
+        "XERO_PUSH_STATUS": "AUTHORISED",
+        "XERO_REDIRECT_URI": "http://127.0.0.1:8000/api/v1/xero/callback",
         # --- Hermetic configuration -------------------------------------
         # A developer's real ``backend/.env`` (sandbox credentials, another marketplace, an R2
         # bucket, a different vision model) must never reach the suite: pydantic-settings gives
@@ -172,6 +179,8 @@ def db_session(migrated_db_path: Path) -> Iterator[Session]:
 #: Tables Steps 2+ write to. Cleared child-first so foreign keys stay satisfied.
 _MUTABLE_TABLES = (
     "backup_runs",
+    "xero_documents",
+    "xero_connections",
     "photos",
     "ai_generations",
     "publish_items",
@@ -242,6 +251,7 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
     from app.services.ebay import marketing, postage
     from app.services.ebay.mapper import DEFAULT_POLICIES_KEY
     from app.services.vision import DEFAULT_SEO_RULES
+    from app.services.xero import payload as xero_payload
 
     with session_scope() as db:
         settings_service.set_value(
@@ -295,6 +305,14 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
             finances_service.VAT_SETTINGS_KEY,
             finances_service.default_vat_settings(),
             description=finances_service.VAT_SETTINGS_DESCRIPTION,
+        )
+        # The Xero LMB40-LMB49 mapping (migration 0016) is one global row too: a test that
+        # verifies it, points a slot elsewhere or enables COGS must not change the next test.
+        settings_service.set_value(
+            db,
+            xero_payload.XERO_MAPPING_KEY,
+            xero_payload.default_xero_mapping(),
+            description=xero_payload.XERO_MAPPING_DESCRIPTION,
         )
         prompt_service.seed_default_template(db)
 

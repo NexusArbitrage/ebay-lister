@@ -37,7 +37,8 @@ from app.schemas.finances import (
     SyncResponse,
     TransactionRead,
 )
-from app.services import finances_service
+from app.schemas.xero import XeroDocumentRead, XeroLineRead, XeroPayoutStateRead
+from app.services import finances_service, xero_service
 
 router = APIRouter(tags=["finances"])
 
@@ -62,6 +63,43 @@ def _estimate(estimate: finances_service.SyncEstimate) -> SyncEstimateRead:
         status=estimate.status,
         funds_summary_fetched_at=estimate.funds_summary_fetched_at,
         finances_scope=estimate.finances_scope,
+    )
+
+
+def _xero_state(view: xero_service.PayoutXeroState) -> XeroPayoutStateRead:
+    return XeroPayoutStateRead(
+        configured=view.configured,
+        push_enabled=view.push_enabled,
+        push_ready=view.push_ready,
+        push_status=view.push_status,
+        connected=view.connected,
+        tenant_name=view.tenant_name,
+        mapping_verified=view.mapping_verified,
+        cogs_configured=view.cogs_configured,
+        documents=[
+            XeroDocumentRead(
+                doc_type=doc.doc_type,  # type: ignore[arg-type]
+                part=doc.part,
+                status=doc.status,  # type: ignore[arg-type]
+                date=doc.date,
+                reference=doc.reference,
+                total_cents=doc.total_cents,
+                currency=doc.currency,
+                payload=dict(doc.payload),
+                lines=[XeroLineRead(**line) for line in doc.lines],
+                xero_status=doc.xero_status,
+                xero_document_id=doc.xero_document_id,
+                xero_number=doc.xero_number,
+                idempotency_key=doc.idempotency_key,
+                error=doc.error,
+                attempt_count=doc.attempt_count,
+                pushed_at=doc.pushed_at,
+                attachment_name=doc.attachment_name,
+                attachment_uploaded_at=doc.attachment_uploaded_at,
+                stored=doc.stored,
+            )
+            for doc in view.documents
+        ],
     )
 
 
@@ -226,6 +264,9 @@ def payout_detail(
         transactions=[TransactionRead.model_validate(tx) for tx in detail.transactions],
         ebay_calls=detail.ebay_calls,
         refreshed=detail.refreshed,
+        xero=_xero_state(
+            xero_service.payout_xero_state(db, detail.view.payout.payout_id, settings)
+        ),
     )
 
 

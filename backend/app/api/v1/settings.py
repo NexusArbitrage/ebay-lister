@@ -45,6 +45,10 @@ EDITABLE_SETTINGS = frozenset(
         # UK VAT status for the Finances breakdown (P9): scheme, standard rate, flat rate and
         # whether eBay fees are VAT-inclusive. Seeded by migration 0014 as NONE.
         "accounting.uk_vat",
+        # The Xero chart-of-accounts mapping (LMB40-LMB49 + tax types, the export tax type,
+        # zero-rated order overrides, the Verified flag and the two opt-in COGS accounts).
+        # Seeded by migration 0016; pushes stay blocked until Verified is ticked.
+        "accounting.xero_mapping",
     }
 )
 

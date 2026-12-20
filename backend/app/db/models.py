@@ -30,6 +30,7 @@ from app.models.product import Product, ProductStatusHistory
 from app.models.publish import PublishItem, PublishRun
 from app.models.settings import AppSetting
 from app.models.sku import Sku, SkuBatch, SkuSequence
+from app.models.xero import XeroConnection, XeroDocument
 
 #: Every mapped table name, in a stable order (handy for tests and health output).
 MODEL_TABLES: tuple[str, ...] = (
@@ -59,6 +60,8 @@ MODEL_TABLES: tuple[str, ...] = (
     EbayTransactionFee.__tablename__,
     EbayFinanceSyncRun.__tablename__,
     BackupRun.__tablename__,
+    XeroConnection.__tablename__,
+    XeroDocument.__tablename__,
 )
 
 __all__ = [
@@ -90,4 +93,6 @@ __all__ = [
     "Sku",
     "SkuBatch",
     "SkuSequence",
+    "XeroConnection",
+    "XeroDocument",
 ]
