@@ -275,6 +275,13 @@ data/
 | PUT | `/api/v1/settings/{key}` | edit a whitelisted key (`listing.defaults`, `listing.seo_rules`, `ebay.default_policies`, `ebay.marketplace`, `ebay.postage_presets`, `pricing.margin_defaults`, `ebay.promoted_listings`, `ebay.sync_policy`); anything else is `422 SETTING_NOT_EDITABLE` |
 | POST | `/api/v1/settings/storage/test` | `put` → `head` → `delete` on `_healthcheck/ping.txt`; reports `{ok, backend, url, error, latency_ms}` |
 
+**Database backups (ROADMAP P2-11)**
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/v1/backups/status` | configuration, schedule, `due_now`/`next_due_at`, `latest`/`last_success` and the last 10 `backup_runs` rows; **0 network calls** |
+| POST | `/api/v1/backups/run` | snapshot → integrity check → gzip → upload to the private backup bucket → prune; returns `{run, pruned}`; `409 BACKUP_IN_PROGRESS` while another backup runs, `422 BACKUP_NOT_CONFIGURED` when `R2_BACKUP_*` is blank, `502` when the upload fails. Works even when `R2_BACKUP_ENABLED=false` |
+
 All errors share one envelope:
 
 ```json
@@ -989,6 +996,85 @@ fees `22.05 × 20/120 = 3.68`.
 | Sale order with no `cost_cents` (or no dispatch unit) | `realized_net_profit_cents=null`, order listed in `missing_cogs_orders` |
 | Transaction in another currency | counted in `foreign_currency_transactions`, flagged `currency_mismatch`, never added to the GBP totals |
 
+## Database backups (ROADMAP P2-11)
+
+A gzipped copy of the live SQLite database lands in a **private** Cloudflare R2 bucket once a
+day, and `scripts/restore_db_from_r2.py` brings it back. Nothing here talks to eBay: a backup
+spends **0 metered calls**, and the whole feature is off (with one log line) until
+`R2_BACKUP_BUCKET` is set.
+
+**Configuration** (root `.env`, same account/keys as the image host — the bucket is separate
+because `R2_BUCKET` is public for listing images and a database snapshot must never be):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `R2_BACKUP_ENABLED` | `true` | `false` pauses the **automatic daily timer** only; **Back up now** / `POST /backups/run` still work |
+| `R2_BACKUP_BUCKET` | *(blank)* | private bucket for the archives; blank = backups unconfigured |
+| `R2_BACKUP_KEY_PREFIX` | `db/` | key prefix inside the bucket |
+| `R2_BACKUP_INTERVAL_HOURS` | `24` | hours between automatic backups (`0` disables the timer) |
+| `R2_BACKUP_RETENTION_DAYS` | `30` | archives older than this are pruned after each successful upload; the newest archive is never deleted |
+
+`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` are reused from the image-host
+block; `R2_PUBLIC_BASE_URL` is **not** required because nothing links to a backup over HTTP.
+
+**What one backup does** (`app/services/backup_service.py`):
+
+1. **Online snapshot** — `sqlite3.Connection.backup()` copies the database through SQLite's own
+   pager, so it is consistent in WAL mode while the app keeps writing (never `shutil.copy`).
+2. **Integrity check** — `PRAGMA integrity_check` on the snapshot.
+3. **Gzip + SHA-256** — a deterministic archive (`mtime=0`); the digest is stored both on the
+   `backup_runs` row and in the R2 object's `sha256` metadata, alongside `tables`, `size_bytes`,
+   `compressed_bytes`, `created_at` and `trigger`.
+4. **Upload** — key `db/ebay-lister-YYYYMMDD-HHMMSS.sqlite3.gz`, written into `R2_BACKUP_BUCKET`.
+5. **Retention** — archives older than `R2_BACKUP_RETENTION_DAYS` are deleted; the archive just
+   uploaded and the newest object in the bucket are always kept, so a long outage can never
+   empty the bucket.
+
+Every attempt is a `backup_runs` row (`0015_backup_runs`: `trigger` `SCHEDULED`/`MANUAL`,
+`status` `RUNNING` → `SUCCEEDED`/`FAILED`, bucket, key, sizes, sha256, table count, duration,
+error). The `RUNNING` row is committed **before** the snapshot and the terminal state in a
+separate short transaction afterwards, so no SQLite write lock is held across gzip and network
+I/O. A process-wide non-reentrant lock allows one backup at a time (`409 BACKUP_IN_PROGRESS`).
+
+**Schedule** — `app/workers/db_backup.py` (wired into the FastAPI lifespan) checks every five
+minutes whether a backup is due (`backup_runs` has no success inside
+`R2_BACKUP_INTERVAL_HOURS`) and runs one tagged `SCHEDULED`. It does not start when
+`R2_BACKUP_ENABLED=false`, when `R2_BACKUP_BUCKET` is blank, or under pytest.
+
+**Settings → Database Backups card** — shows the configured bucket/prefix, interval, retention,
+`Next backup` (or `due now`), the last archive's key/size, an amber banner for a failed attempt,
+and a **Back up now** button (`POST /api/v1/backups/run`, disabled while a backup runs or when
+unconfigured). The card reads only `GET /api/v1/backups/status` — a 0-call local query.
+
+**Restoring** — stop the backend first, then:
+
+```bash
+cd backend
+.venv/bin/python scripts/restore_db_from_r2.py --list
+.venv/bin/python scripts/restore_db_from_r2.py --download latest --out data/db/app.db
+.venv/bin/python scripts/restore_db_from_r2.py --download db/ebay-lister-20261219-031500.sqlite3.gz \
+    --out data/db/app.db --force
+```
+
+The script downloads into a temp file **in `--out`'s directory** (so `--out` can be on another
+mount), verifies the archive's SHA-256 against the object's `sha256` metadata when present,
+gunzips to a second temp file, runs `PRAGMA integrity_check`, then `shutil.move`s the verified
+file over `--out` (`--force` is required to overwrite an existing file) and removes stale
+`-wal`/`-shm`/`-journal` sidecars. Exit codes: `0` ok, `1` restore failed, `2` backups not
+configured. Restart the API after a restore.
+
+### Smoke checklist
+
+| Check | Expected |
+|---|---|
+| `GET /backups/status` with `R2_BACKUP_BUCKET` blank | `configured=false`, `due_now=false`, 0 calls; card explains which variables to set |
+| `POST /backups/run` with `R2_BACKUP_BUCKET` blank | `422 BACKUP_NOT_CONFIGURED` |
+| Set `R2_BACKUP_BUCKET`, press **Back up now** | `200`, `run.status=SUCCEEDED`, `run.object_key=db/ebay-lister-….sqlite3.gz`, `run.table_count=26`, `sha256` 64 hex chars; the object appears in the private bucket with `sha256` metadata |
+| Press **Back up now** twice quickly | first `200`; concurrent second call `409 BACKUP_IN_PROGRESS` |
+| `R2_BACKUP_ENABLED=false`, restart, press **Back up now** | card shows `Daily schedule paused`; the manual backup still returns `200` |
+| Bucket credentials without write access | `502 BACKUP_UPLOAD_FAILED`; card shows the failed attempt and the error; the next tick retries |
+| `restore_db_from_r2.py --download latest --out …` | verifies SHA-256, prints the table count, writes a readable SQLite file; `--out` that exists without `--force` is refused |
+
 ## Database
 ## COGS, margin and eBay UK comps (ROADMAP P5)
 
@@ -1152,10 +1238,12 @@ Publish page shows `ad_calls` in the estimate and the `ad_summary` line on each 
 | A publish run whose ad call is rejected (`35002`) | run `COMPLETED`, every item `SUCCESS`, `ad_summary.status="PARTIAL"` |
 | `/ebay/auth/status` after a token without `sell.marketing` | `marketing_scope=false`, `marketing_reauth_required=true`; Marketing routes `409 MARKETING_SCOPE_MISSING` |
 
-The migrations create all 19 tables — including the Phase 2 ones (`product_listings`,
+The migrations create all 26 tables — including the Phase 2 ones (`product_listings`,
 `ebay_notifications`, `product_status_history`), the warehouse pick list (`dispatch_units`,
-revision `0006`) and the P5 cost columns (`products.cost_cents`,
-`products.postage_cost_cents`, revision `0008`) — and seed the locked defaults into
+revision `0006`), the P5 cost columns (`products.cost_cents`,
+`products.postage_cost_cents`, revision `0008`), the Seller Hub sync audit tables (revision
+`0013`), the eBay Finances mirror (revision `0014`) and the backup audit trail
+(`backup_runs`, revision `0015`) — and seed the locked defaults into
 `app_settings` plus the `SKU` counter row (`prefix='SKU'`, `next_number=1`). Seeding uses
 `INSERT OR IGNORE`, so re-running is safe; the documents added by revisions `0007`, `0008` and
 `0011` (`ebay.postage_presets`, `pricing.margin_defaults`, `ebay.promoted_listings`) instead

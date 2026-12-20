@@ -247,6 +247,21 @@ class Settings(BaseSettings):
     r2_region: str = "auto"
     r2_cache_control: str = "public, max-age=31536000, immutable"
 
+    # --- Daily SQLite backups → private R2 bucket -------------------------- #
+    #: Master switch for the *automatic* schedule. ``POST /api/v1/backups/run`` still works
+    #: when this is false: the flag pauses the timer, it does not disable manual backups.
+    r2_backup_enabled: bool = True
+    #: Private bucket holding the gzipped snapshots. Deliberately separate from ``R2_BUCKET``,
+    #: which is public so eBay can fetch listing images; backups are never served publicly.
+    r2_backup_bucket: str = ""
+    #: Key prefix inside the backup bucket.
+    r2_backup_key_prefix: str = "db/"
+    #: Hours between automatic backups (the worker ticks more often and asks "is one due?").
+    r2_backup_interval_hours: int = 24
+    #: Archives older than this many days are pruned after a successful upload. The newest
+    #: object is never deleted, so a long outage can never leave the bucket empty.
+    r2_backup_retention_days: int = 30
+
     @field_validator("app_log_level")
     @classmethod
     def _normalise_log_level(cls, value: str) -> str:
@@ -394,6 +409,35 @@ class Settings(BaseSettings):
     def r2_public_base(self) -> str:
         """``R2_PUBLIC_BASE_URL`` without a trailing slash (keys are appended)."""
         return self.r2_public_base_url.strip().rstrip("/")
+
+    @property
+    def r2_backup_configured(self) -> bool:
+        """``True`` when there is a backup bucket plus the credentials to write it with.
+
+        The account id and API token are the same ones the image host uses; only the bucket is
+        separate. ``R2_PUBLIC_BASE_URL`` is **not** required: the backup bucket is private and
+        nothing ever links to an archive over HTTP.
+        """
+        return all(
+            value.strip()
+            for value in (
+                self.r2_account_id,
+                self.r2_backup_bucket,
+                self.r2_access_key_id,
+                self.r2_secret_access_key,
+            )
+        )
+
+    @property
+    def r2_backup_endpoint(self) -> str:
+        """S3 endpoint for the backup bucket (the same R2 account as the image host)."""
+        return self.r2_endpoint
+
+    @property
+    def r2_backup_prefix(self) -> str:
+        """``R2_BACKUP_KEY_PREFIX`` with a guaranteed trailing slash."""
+        prefix = self.r2_backup_key_prefix.strip().strip("/")
+        return f"{prefix}/" if prefix else ""
 
 
 @lru_cache(maxsize=1)

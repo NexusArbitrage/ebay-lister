@@ -12,6 +12,7 @@ from app.db.base import get_db
 from app.services.ebay.client import EbayClient
 from app.services.ebay.factory import get_ebay_client
 from app.services.storage import ObjectStorage, get_object_storage
+from app.services.storage.r2_backup import BackupStore, get_backup_store
 
 #: Request-scoped SQLAlchemy session.
 DbSession = Annotated[Session, Depends(get_db)]
@@ -44,11 +45,24 @@ def ebay_client_dependency(settings: SettingsDep) -> EbayClient:
 
 EbayClientDep = Annotated[EbayClient, Depends(ebay_client_dependency)]
 
+
+def backup_store_dependency(settings: SettingsDep) -> BackupStore | None:
+    """The private R2 backup bucket client, or ``None`` when ``R2_BACKUP_*`` is blank.
+
+    Tests override this with an in-memory store so ``POST /backups/run`` never touches R2.
+    """
+    return get_backup_store(settings)
+
+
+BackupStoreDep = Annotated[BackupStore | None, Depends(backup_store_dependency)]
+
 __all__ = [
+    "BackupStoreDep",
     "DbSession",
     "EbayClientDep",
     "SettingsDep",
     "StorageDep",
+    "backup_store_dependency",
     "ebay_client_dependency",
     "object_storage_dependency",
     "settings_dependency",

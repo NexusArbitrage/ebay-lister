@@ -1,4 +1,4 @@
-"""Schema-level guarantees: 25 tables, WAL, foreign keys and the seeded defaults."""
+"""Schema-level guarantees: 26 tables, WAL, foreign keys and the seeded defaults."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 EXPECTED_TABLES = {
     "ai_generations",
     "app_settings",
+    "backup_runs",
     "dispatch_units",
     "ebay_categories",
     "ebay_category_aspects",
@@ -52,8 +53,8 @@ EXPECTED_SETTING_KEYS = {
 }
 
 
-def test_model_registry_declares_twenty_five_tables() -> None:
-    assert len(MODEL_TABLES) == 25
+def test_model_registry_declares_twenty_six_tables() -> None:
+    assert len(MODEL_TABLES) == 26
     assert set(MODEL_TABLES) == EXPECTED_TABLES
 
 
@@ -644,3 +645,68 @@ def test_ebay_finances_migration_round_trips(tmp_path) -> None:
     assert new_tables <= tables
     assert {"bank_reference", "instrument_last4"} <= payout_columns
     assert "accounting.uk_vat" in setting_keys
+
+
+def test_backup_runs_migration_round_trips(tmp_path) -> None:
+    """``0015`` must upgrade, downgrade cleanly and upgrade again on a fresh database."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "backups.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    columns = {
+        "trigger",
+        "status",
+        "bucket",
+        "object_key",
+        "size_bytes",
+        "compressed_bytes",
+        "sha256",
+        "table_count",
+        "duration_ms",
+        "error",
+        "started_at",
+        "finished_at",
+    }
+
+    def describe() -> tuple[set[str], set[str]]:
+        from sqlalchemy import create_engine
+
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                tables = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                backup_columns: set[str] = set()
+                if "backup_runs" in tables:
+                    backup_columns = {
+                        row[1]
+                        for row in connection.exec_driver_sql("PRAGMA table_info(backup_runs)")
+                    }
+        finally:
+            local.dispose()
+        return tables, backup_columns
+
+    command.upgrade(config, "head")
+    tables, backup_columns = describe()
+    assert "backup_runs" in tables
+    assert columns <= backup_columns
+
+    command.downgrade(config, "0014")
+    tables, backup_columns = describe()
+    assert "backup_runs" not in tables
+    assert "products" in tables
+
+    command.upgrade(config, "head")
+    tables, backup_columns = describe()
+    assert "backup_runs" in tables
+    assert columns <= backup_columns

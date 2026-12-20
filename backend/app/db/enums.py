@@ -243,6 +243,21 @@ class SyncChangeKind(enum.StrEnum):
     LISTING_MISSING = "LISTING_MISSING"
 
 
+class BackupTrigger(enum.StrEnum):
+    """Who started a database backup: the daily worker or the operator's button."""
+
+    SCHEDULED = "SCHEDULED"
+    MANUAL = "MANUAL"
+
+
+class BackupStatus(enum.StrEnum):
+    """Lifecycle of one ``backup_runs`` audit row."""
+
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+
+
 class SyncChangeResolution(enum.StrEnum):
     """How a recorded change was settled (``CONFLICT`` is the one still-open state)."""
 

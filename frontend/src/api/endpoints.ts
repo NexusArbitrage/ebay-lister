@@ -13,6 +13,8 @@ import type {
   AiGeneration,
   AiJob,
   BatchActionResponse,
+  BackupRunResponse,
+  BackupStatusResponse,
   BinAssignPayload,
   BinAssignResponse,
   CampaignEnsureRequest,
@@ -976,6 +978,20 @@ export const settingsApi = {
     request<StorageTestResponse>("/settings/storage/test", {
       method: "POST",
       timeoutMs: 30_000,
+    }),
+};
+
+/** Daily SQLite backups to the private R2 bucket (roadmap P2-11). */
+export const backupApi = {
+  /** `GET /backups/status` — configuration, schedule and recent attempts (0 calls). */
+  status: (signal?: AbortSignal): Promise<BackupStatusResponse> =>
+    request<BackupStatusResponse>("/backups/status", { signal }),
+
+  /** `POST /backups/run` — snapshot and upload now, even when the schedule is paused. */
+  runNow: (): Promise<BackupRunResponse> =>
+    request<BackupRunResponse>("/backups/run", {
+      method: "POST",
+      timeoutMs: 120_000,
     }),
 };
 

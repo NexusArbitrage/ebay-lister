@@ -1151,6 +1151,47 @@ export interface StorageTestResponse {
   latency_ms: number;
 }
 
+/* --- Database backups (roadmap P2-11) ------------------------------------- */
+
+export type BackupTrigger = "SCHEDULED" | "MANUAL";
+export type BackupRunStatus = "RUNNING" | "SUCCEEDED" | "FAILED";
+
+export interface BackupRun {
+  id: number;
+  trigger: BackupTrigger;
+  status: BackupRunStatus;
+  bucket: string;
+  object_key: string | null;
+  size_bytes: number | null;
+  compressed_bytes: number | null;
+  sha256: string | null;
+  table_count: number | null;
+  duration_ms: number | null;
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface BackupStatusResponse {
+  configured: boolean;
+  enabled: boolean;
+  bucket: string;
+  prefix: string;
+  interval_hours: number;
+  retention_days: number;
+  running: boolean;
+  due_now: boolean;
+  next_due_at: string | null;
+  latest: BackupRun | null;
+  last_success: BackupRun | null;
+  recent: BackupRun[];
+}
+
+export interface BackupRunResponse {
+  run: BackupRun;
+  pruned: string[];
+}
+
 
 
 /** `GET/PUT /ai/rules` — the effective SEO rules plus the built-in defaults. */

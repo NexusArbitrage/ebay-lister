@@ -47,6 +47,12 @@ os.environ.update(
         "R2_ACCESS_KEY_ID": "",
         "R2_SECRET_ACCESS_KEY": "",
         "R2_PUBLIC_BASE_URL": "",
+        # Daily backups: blank bucket (unconfigured) and off, so no worker or upload can run.
+        "R2_BACKUP_ENABLED": "false",
+        "R2_BACKUP_BUCKET": "",
+        "R2_BACKUP_KEY_PREFIX": "db/",
+        "R2_BACKUP_INTERVAL_HOURS": "24",
+        "R2_BACKUP_RETENTION_DAYS": "30",
         # --- Hermetic configuration -------------------------------------
         # A developer's real ``backend/.env`` (sandbox credentials, another marketplace, an R2
         # bucket, a different vision model) must never reach the suite: pydantic-settings gives
@@ -165,6 +171,7 @@ def db_session(migrated_db_path: Path) -> Iterator[Session]:
 
 #: Tables Steps 2+ write to. Cleared child-first so foreign keys stay satisfied.
 _MUTABLE_TABLES = (
+    "backup_runs",
     "photos",
     "ai_generations",
     "publish_items",

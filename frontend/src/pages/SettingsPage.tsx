@@ -18,9 +18,17 @@ import type { ReactNode } from "react";
 import { useEffect, useState } from "react";
 
 import { ApiError, api } from "../api/client";
-import { aiApi, ebayApi, marketingApi, pricingApi, settingsApi } from "../api/endpoints";
+import {
+  aiApi,
+  backupApi,
+  ebayApi,
+  marketingApi,
+  pricingApi,
+  settingsApi,
+} from "../api/endpoints";
 import type {
   AppConfigResponse,
+  BackupStatusResponse,
   EbayAuthStatus,
   EbayPolicyListResponse,
   MarginDefaults,
@@ -55,6 +63,7 @@ type LoadState =
 
 type Action =
   | "r2"
+  | "backup"
   | "token"
   | "policies"
   | "categories"
@@ -78,6 +87,14 @@ function message(error: unknown): string {
 function formatTime(value: string | null): string {
   if (!value) return "never";
   return new Date(value).toLocaleString();
+}
+
+/** `12345` → `12.1 KB` (the backup card shows both the archive and its raw snapshot size). */
+function formatBytes(value: number | null): string {
+  if (value === null || !Number.isFinite(value) || value < 0) return "—";
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /** Normalise the stored `ebay.sync_policy` document the same way the backend does. */
@@ -426,6 +443,8 @@ export function SettingsPage() {
   const [action, setAction] = useState<Action>(null);
   const [notice, setNotice] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [storageResult, setStorageResult] = useState<StorageTestResponse | null>(null);
+  // Database backups card (`GET /backups/status`, 0 network calls).
+  const [backupStatus, setBackupStatus] = useState<BackupStatusResponse | null>(null);
 
   // Local drafts for the editable documents.
   const [ruleDraft, setRuleDraft] = useState<Record<string, unknown>>({});
@@ -451,7 +470,7 @@ export function SettingsPage() {
 
     const load = async () => {
       try {
-        const [config, stats, auth, policies, rules, settings, margin, promoted] =
+        const [config, stats, auth, policies, rules, settings, margin, promoted, backups] =
           await Promise.all([
             api.config(),
             api.stats(),
@@ -461,6 +480,7 @@ export function SettingsPage() {
             settingsApi.list(),
             pricingApi.defaults(controller.signal),
             marketingApi.campaign(controller.signal),
+            backupApi.status(controller.signal),
           ]);
         if (!active) return;
         const defaultsEntry = settings.items.find((item) => item.key === "listing.defaults");
@@ -482,6 +502,7 @@ export function SettingsPage() {
         setPostageDraft(postageDraftFrom(postageEntry?.value));
         setMarginDraft(margin);
         setPromotedDraft(promoted);
+        setBackupStatus(backups);
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") return;
         if (active) setState({ status: "error", message: message(error) });
@@ -858,6 +879,97 @@ export function SettingsPage() {
                   Run the test to prove the credentials can write, read back and delete{" "}
                   <span className="font-mono">_healthcheck/ping.txt</span>.
                 </p>
+              )}
+            </Card>
+
+            <Card
+              title="Database Backups"
+              description="A gzipped SQLite snapshot is uploaded to a private R2 bucket once a day (0 eBay calls)."
+              actions={
+                <Button
+                  label={action === "backup" ? "Backing up…" : "Back up now"}
+                  busy={action === "backup"}
+                  disabled={!backupStatus?.configured || backupStatus.running}
+                  tone="primary"
+                  onClick={() =>
+                    void runAction("backup", async () => {
+                      const result = await backupApi.runNow();
+                      return `Backup uploaded to ${result.run.bucket}: ${result.run.object_key ?? "—"}`;
+                    })
+                  }
+                />
+              }
+            >
+              {backupStatus ? (
+                <>
+                  <div className="mb-3 flex flex-wrap gap-2">
+                    <Flag label="Backup bucket configured" on={backupStatus.configured} />
+                    <Flag
+                      label={backupStatus.enabled ? "Daily schedule on" : "Daily schedule paused"}
+                      on={backupStatus.enabled}
+                    />
+                    {backupStatus.running ? <Flag label="Backup running…" on /> : null}
+                  </div>
+                  {backupStatus.configured ? (
+                    <>
+                      <Row label="Bucket" value={backupStatus.bucket} />
+                      <Row label="Prefix" value={backupStatus.prefix || "(root)"} />
+                      <Row
+                        label="Schedule"
+                        value={`every ${backupStatus.interval_hours}h · keep ${backupStatus.retention_days} days`}
+                      />
+                      <Row
+                        label="Next backup"
+                        value={
+                          backupStatus.due_now ? "due now" : formatTime(backupStatus.next_due_at)
+                        }
+                      />
+                    </>
+                  ) : (
+                    <p className="text-xs text-slate-500">
+                      Set <span className="font-mono">R2_BACKUP_BUCKET</span> (plus the R2
+                      credentials) in <span className="font-mono">backend/.env</span> to enable
+                      backups.
+                    </p>
+                  )}
+                  {backupStatus.last_success ? (
+                    <>
+                      <Row
+                        label="Last backup"
+                        value={formatTime(backupStatus.last_success.finished_at)}
+                      />
+                      <Row
+                        label="Latest archive"
+                        value={backupStatus.last_success.object_key ?? "—"}
+                      />
+                      <Row
+                        label="Size"
+                        value={`${formatBytes(backupStatus.last_success.compressed_bytes)} gzip · ${formatBytes(backupStatus.last_success.size_bytes)} snapshot`}
+                      />
+                    </>
+                  ) : null}
+                  {backupStatus.latest && backupStatus.latest.status === "FAILED" ? (
+                    <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                      Last attempt failed: {backupStatus.latest.error ?? "unknown error"}
+                    </p>
+                  ) : null}
+                  {backupStatus.recent.length > 0 ? (
+                    <p className="mt-2 text-xs text-slate-500">
+                      {backupStatus.recent.length} recent attempt
+                      {backupStatus.recent.length === 1 ? "" : "s"} recorded. Restore with{" "}
+                      <span className="font-mono">
+                        scripts/restore_db_from_r2.py --download latest --out …
+                      </span>
+                      .
+                    </p>
+                  ) : (
+                    <p className="mt-2 text-xs text-slate-500">
+                      No backup has run yet{backupStatus.configured ? " — press Back up now." : "."}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="text-xs text-slate-500">Loading the backup status…</p>
               )}
             </Card>
           </div>

@@ -1,7 +1,7 @@
 # Pre-Live Roadmap — What Ships Before Real Inventory
 
-> **Status:** P1–P5 are implemented. The *Completed Baseline* plus P1–P5 describe what the code
-> does today, and this file records what remains before live inventory.
+> **Status:** P1–P9 and P2-11 are implemented. The *Completed Baseline* plus those priorities
+> describe what the code does today, and this file records what remains before live inventory.
 > **Companion docs:** `PLAN.md` is the Phase 1 build plan (source of truth for what was built),
 > `README.md` documents the shipped behaviour, endpoint by endpoint.
 
@@ -131,6 +131,28 @@ are additive. Each priority is independently shippable and independently testabl
       **Deferred by design:** the Xero export itself (a separate `xero_*` table in `0015`);
       splitting buyer-paid postage out of gross sales (the orders feed is not persisted); and
       real eBay payloads are validated against the fixture shape only until the first live sync.
+
+- [x] **P2-11 — Automated daily SQLite backups to a private R2 bucket:** snapshot the live
+      SQLite database online (WAL-safe), verify it, gzip it, upload it to a **private** R2
+      bucket with rolling age-based retention, show the state on `/settings`, and provide a
+      one-command restore. — shipped as migration `0015_backup_runs` (`backup_runs`: trigger,
+      status, bucket, object key, sizes, sha256, table count, duration, error),
+      `app/services/backup_service.py` (`create_snapshot` via `sqlite3.Connection.backup()`,
+      `PRAGMA integrity_check`, deterministic gzip + SHA-256 stored as `sha256` object metadata,
+      `run_backup` committing the `RUNNING` row before any file/network I/O and the terminal
+      state in a second short transaction, a process-wide non-reentrant lock → `409
+      BACKUP_IN_PROGRESS`, age-based `prune_old_archives` that never deletes the newest
+      archive), `app/services/storage/r2_backup.py` (`BackupStore` protocol + `R2BackupStore`
+      on the private `R2_BACKUP_BUCKET`, no public URLs), `app/workers/db_backup.py` (five-minute
+      due-check loop, `R2_BACKUP_ENABLED=false` pauses the timer only, never starts under
+      pytest), `GET /api/v1/backups/status` (0 calls) + `POST /api/v1/backups/run` (gated on
+      `r2_backup_configured` only), the Settings → *Database Backups* card, and
+      `scripts/restore_db_from_r2.py` (`--list`, `--download latest|<key> --out … [--force]`,
+      SHA-256 metadata verification, gunzip + integrity check, temp files in `--out.parent`,
+      stale `-wal`/`-shm`/`-journal` cleanup), with
+      `tests/test_backup_service.py` / `test_backup_api.py` / `test_backup_worker.py` /
+      `test_restore_script.py`. Manual **Back up now** still works when the automatic schedule
+      is paused (`R2_BACKUP_ENABLED=false`); retention defaults to 30 days.
 
 ## Production Cutover Checklist
 

@@ -26,6 +26,7 @@ from app.core.paths import get_data_paths
 from app.db.base import ping_database, session_scope
 from app.services import ai_job_service, prompt_service
 from app.services.vision import get_vision_provider
+from app.workers.db_backup import reset_backup_worker, start_default_backup_worker
 from app.workers.ebay_sync import reset_sync_worker, start_default_sync_worker
 from app.workers.watcher import reset_watcher, start_default_watcher
 
@@ -119,10 +120,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.watcher = start_default_watcher(settings, paths)
     # Off unless EBAY_BACKGROUND_SYNC_MINUTES > 0: an idle app makes no eBay calls at all.
     app.state.sync_worker = start_default_sync_worker(settings)
+    # Daily SQLite backup: off when R2_BACKUP_ENABLED=false or R2_BACKUP_* is blank.
+    app.state.backup_worker = start_default_backup_worker(settings)
 
     try:
         yield
     finally:
+        reset_backup_worker()
         reset_sync_worker()
         reset_watcher()
         ai_job_service.reset_jobs()

@@ -6,6 +6,7 @@ Alembic's ``env.py`` imports it before reading ``target_metadata``.
 
 from app.db.base import Base
 from app.models.ai import AiGeneration, PromptTemplate
+from app.models.backup import BackupRun
 from app.models.dispatch import DispatchUnit
 from app.models.ebay import (
     EbayCategory,
@@ -57,11 +58,13 @@ MODEL_TABLES: tuple[str, ...] = (
     EbayFinanceTransaction.__tablename__,
     EbayTransactionFee.__tablename__,
     EbayFinanceSyncRun.__tablename__,
+    BackupRun.__tablename__,
 )
 
 __all__ = [
     "AiGeneration",
     "AppSetting",
+    "BackupRun",
     "Base",
     "DispatchUnit",
     "EbayCategory",
