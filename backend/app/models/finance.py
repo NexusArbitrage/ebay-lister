@@ -10,6 +10,9 @@ Four tables, one purpose: make ``GET /finances/*`` a **0-call local read** once 
   (``CREDIT``/``DEBIT``), and the sign is applied on import so
   ``SUM(amount_cents) == payout.amount_cents`` reconciles on real payloads. ``payout_id`` is
   nullable and indexed because eBay can list a transaction before it lands in a payout.
+  ``transaction_id`` alone is **not** unique (a shipping-label purchase emits a
+  ``SHIPPING_LABEL`` ``DEBIT`` and a same-amount ``TRANSFER`` ``CREDIT`` sharing one id), so
+  rows are unique on the natural key ``(transaction_id, transaction_type, booking_entry)``.
 * :class:`EbayTransactionFee` — the fee breakdown of a transaction (``FINAL_VALUE_FEE``,
   ``AD_FEE``, ``SHIPPING_LABEL``, …), stored as positive magnitudes exactly as eBay reports
   them, with ``booking_entry`` telling a charge (``DEBIT``) from a fee **credit**
@@ -124,9 +127,19 @@ class EbayFinanceTransaction(Base):
     )
 
     __table_args__ = (
-        sa.UniqueConstraint(
-            "transaction_id", name="uq_ebay_finance_transactions_transaction_id"
+        # eBay is **not** unique on ``transactionId``: a shipping-label purchase emits a
+        # ``SHIPPING_LABEL``/``DEBIT`` row and a same-amount ``TRANSFER``/``CREDIT``
+        # (``TRANSFER_FROM``) row sharing one id. The natural key adds the type and the
+        # nullable booking entry, with ``COALESCE`` so a NULL entry still collides with
+        # itself (SQLite treats NULLs as distinct in a unique index).
+        sa.Index(
+            "uq_ebay_finance_transactions_natural",
+            "transaction_id",
+            "transaction_type",
+            sa.text("COALESCE(booking_entry, '')"),
+            unique=True,
         ),
+        sa.Index("ix_ebay_finance_transactions_transaction_id", "transaction_id"),
         sa.Index("ix_ebay_finance_transactions_payout", "payout_id"),
         sa.Index("ix_ebay_finance_transactions_order", "order_id"),
         sa.Index("ix_ebay_finance_transactions_date", "transaction_date"),

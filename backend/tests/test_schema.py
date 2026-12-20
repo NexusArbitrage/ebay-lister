@@ -825,3 +825,128 @@ def test_xero_integration_migration_round_trips(tmp_path) -> None:
     assert new_tables <= tables
     assert document_columns <= columns
     assert "accounting.xero_mapping" in setting_keys
+
+
+def test_finance_tx_composite_key_migration_round_trips(tmp_path) -> None:
+    """``0017`` swaps ``UNIQUE(transaction_id)`` for the natural key and downgrades cleanly."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "finance_tx_key.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    natural = "uq_ebay_finance_transactions_natural"
+    old_unique = "uq_ebay_finance_transactions_transaction_id"
+    plain = "ix_ebay_finance_transactions_transaction_id"
+    existing = {
+        "ix_ebay_finance_transactions_payout",
+        "ix_ebay_finance_transactions_order",
+        "ix_ebay_finance_transactions_date",
+        "ix_ebay_finance_transactions_type",
+    }
+
+    def describe() -> tuple[str, dict[str, str]]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                table_sql = connection.execute(
+                    text(
+                        "SELECT sql FROM sqlite_master "
+                        "WHERE type='table' AND name='ebay_finance_transactions'"
+                    )
+                ).scalar_one()
+                indexes = {
+                    row[0]: row[1]
+                    for row in connection.execute(
+                        text(
+                            "SELECT name, sql FROM sqlite_master "
+                            "WHERE type='index' AND tbl_name='ebay_finance_transactions' "
+                            "AND name NOT LIKE 'sqlite_autoindex%'"
+                        )
+                    )
+                }
+        finally:
+            local.dispose()
+        return str(table_sql), indexes
+
+    insert = text(
+        "INSERT INTO ebay_finance_transactions "
+        "(transaction_id, payout_id, marketplace_id, transaction_type, booking_entry, "
+        "amount_cents, currency, synced_at) VALUES "
+        "(:transaction_id, '7818939487', 'EBAY_GB', :transaction_type, :booking_entry, "
+        ":amount_cents, 'GBP', '2026-12-03 09:00:00')"
+    )
+
+    command.upgrade(config, "head")
+    table_sql, indexes = describe()
+    assert old_unique not in table_sql
+    assert natural in indexes
+    assert "COALESCE(booking_entry, '')" in indexes[natural]
+    assert "UNIQUE" in indexes[natural]
+    assert {natural, plain} | existing == set(indexes)
+
+    local = create_engine(f"sqlite:///{db_path}")
+    try:
+        with local.begin() as connection:
+            # The shipping-label pair: one transaction_id, two rows, opposite booking entries.
+            connection.execute(
+                insert,
+                {
+                    "transaction_id": "01-15395-60158",
+                    "transaction_type": "SHIPPING_LABEL",
+                    "booking_entry": "DEBIT",
+                    "amount_cents": -269,
+                },
+            )
+            connection.execute(
+                insert,
+                {
+                    "transaction_id": "01-15395-60158",
+                    "transaction_type": "TRANSFER",
+                    "booking_entry": "CREDIT",
+                    "amount_cents": 269,
+                },
+            )
+        with pytest.raises(IntegrityError):
+            with local.begin() as connection:
+                connection.execute(
+                    insert,
+                    {
+                        "transaction_id": "05-00000-00000",
+                        "transaction_type": "SALE",
+                        "booking_entry": None,
+                        "amount_cents": 100,
+                    },
+                )
+                connection.execute(
+                    insert,
+                    {
+                        "transaction_id": "05-00000-00000",
+                        "transaction_type": "SALE",
+                        "booking_entry": None,
+                        "amount_cents": 100,
+                    },
+                )
+        # Downgrade restores UNIQUE(transaction_id), which cannot hold the colliding pair.
+        with local.begin() as connection:
+            connection.execute(text("DELETE FROM ebay_finance_transactions"))
+    finally:
+        local.dispose()
+
+    command.downgrade(config, "0016")
+    table_sql, indexes = describe()
+    assert old_unique in table_sql
+    assert natural not in indexes
+    assert plain not in indexes
+    assert set(indexes) == existing
+
+    command.upgrade(config, "head")
+    table_sql, indexes = describe()
+    assert old_unique not in table_sql
+    assert {natural, plain} | existing == set(indexes)
+

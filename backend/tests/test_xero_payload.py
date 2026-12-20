@@ -37,9 +37,12 @@ from app.services.xero.payload import (
 )
 
 from ebay_factory import (
+    COLLISION_PAYOUT_A_ID,
+    COLLISION_PAYOUT_B_ID,
     PRODUCTION_PAYOUT_ID,
     RETURN_PAYOUT_ID,
     debit_transaction,
+    uk_collision_payout_transactions,
     uk_production_payout_transactions,
     uk_return_payout_transactions,
 )
@@ -493,3 +496,82 @@ def test_reference_formats() -> None:
     assert payout_reference(9755, "GBP", "7901262943") == "(£97.55) eBay-7901262943"
     assert payout_reference(-1400, "GBP", "X") == "(-£14.00) eBay-X"
     assert payout_reference(0, "GBP", "X", suffix="-M1") == "(£0.00) eBay-X-M1"
+
+
+# --------------------------------------------------------------------------- #
+# Payouts 7818939487 / 7824082255 — one transactionId, SHIPPING_LABEL + TRANSFER
+# --------------------------------------------------------------------------- #
+def _collision_payloads(payout_id: str) -> list[dict]:
+    return [
+        payload
+        for payload in uk_collision_payout_transactions()
+        if payload.get("payoutId") == payout_id
+    ]
+
+
+def _collision_plan(payout_id: str, amount_cents: int, payout_date: datetime):
+    return build_payout_plan(
+        payout_id=payout_id,
+        payout_date=payout_date,
+        amount_cents=amount_cents,
+        transactions=_tx_rows(_collision_payloads(payout_id)),
+    )
+
+
+def test_a_colliding_shipping_label_pair_stays_two_lines_and_balances() -> None:
+    """``01-15395-60158``: the DEBIT is the label line, the TRANSFER credit the clearing line."""
+    plan = _collision_plan(COLLISION_PAYOUT_A_ID, 667, datetime(2026, 12, 3, 8, 0))
+
+    assert plan.blocked == ()
+    assert plan.pushable
+    assert len(plan.documents) == 1
+    doc = plan.documents[0]
+    assert doc.total_cents == 667
+    lines = _lines(doc)
+    assert lines == [
+        ("eBay Sales", "LMB40", "OUTPUT2", 6004),
+        ("eBay Fees - Final Value Fee", "LMB44", "INPUT2", -960),
+        ("eBay Fees - Final Value Fee Fixed Per Order", "LMB44", "INPUT2", -90),
+        ("eBay Fees - Advertisement Fee", "LMB44", "INPUT2", -240),
+        ("eBay Fees - Shipping labels", "LMB44", "INPUT2", -1076),
+        ("eBay clearing - disputes, holds & transfers", "LMB45", "NONE", -2971),
+    ]
+    assert sum(line[3] for line in lines) == 667
+
+    # Dropping the TRANSFER credit (the old behaviour) leaves the lines 269p short and blocks.
+    rows = [
+        row
+        for row in _tx_rows(_collision_payloads(COLLISION_PAYOUT_A_ID))
+        if not (
+            row.transaction_id == "01-15395-60158" and row.transaction_type == "TRANSFER"
+        )
+    ]
+    dropped = build_payout_plan(
+        payout_id=COLLISION_PAYOUT_A_ID,
+        payout_date=datetime(2026, 12, 3, 8, 0),
+        amount_cents=667,
+        transactions=rows,
+    )
+    assert sum(line[3] for line in _lines(dropped.documents[0])) == 398
+    assert BLOCK_LINES_DO_NOT_MATCH in dropped.blocked
+
+
+def test_the_second_colliding_payout_stays_two_lines_and_balances() -> None:
+    """``09-15391-63368``: same pair shape on payout ``7824082255`` (£129.87)."""
+    plan = _collision_plan(COLLISION_PAYOUT_B_ID, 12987, datetime(2026, 12, 4, 8, 0))
+
+    assert plan.blocked == ()
+    assert plan.pushable
+    assert len(plan.documents) == 1
+    doc = plan.documents[0]
+    assert doc.total_cents == 12987
+    lines = _lines(doc)
+    assert lines == [
+        ("eBay Sales", "LMB40", "OUTPUT2", 14915),
+        ("eBay Fees - Final Value Fee", "LMB44", "INPUT2", -640),
+        ("eBay Fees - Final Value Fee Fixed Per Order", "LMB44", "INPUT2", -60),
+        ("eBay Fees - Advertisement Fee", "LMB44", "INPUT2", -360),
+        ("eBay Fees - Shipping labels", "LMB44", "INPUT2", -913),
+        ("eBay clearing - disputes, holds & transfers", "LMB45", "NONE", 45),
+    ]
+    assert sum(line[3] for line in lines) == 12987

@@ -30,6 +30,8 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from ebay_factory import (
+    COLLISION_PAYOUT_A_ID,
+    COLLISION_PAYOUT_B_ID,
     PRODUCTION_PAYOUT_ID,
     RETURN_PAYOUT_ID,
     FakeEbay,
@@ -40,6 +42,8 @@ from ebay_factory import (
     make_settings,
     payout_row,
     sale_transaction,
+    uk_collision_payout_transactions,
+    uk_collision_payouts,
     uk_payout_transactions,
     uk_production_payout_transactions,
     uk_return_payout_transactions,
@@ -354,6 +358,147 @@ def test_a_transaction_without_a_payout_counts_as_unmatched(db_session: Session)
     assert result.transactions_fetched == 6
     assert result.unmatched_transactions == 1
     assert result.reconciled_payouts == 1
+
+
+# --------------------------------------------------------------------------- #
+# Duplicated transactionId: a shipping-label pair shares one eBay id
+# --------------------------------------------------------------------------- #
+def _collision_fake_overrides() -> dict[str, object]:
+    """Payouts ``7818939487`` (£6.67 / 9 rows) and ``7824082255`` (£129.87 / 8 rows)."""
+    return {
+        "payouts": uk_collision_payouts(),
+        "transactions": uk_collision_payout_transactions(),
+    }
+
+
+def _stored_transactions(db: Session) -> list[EbayFinanceTransaction]:
+    return list(db.scalars(select(EbayFinanceTransaction).order_by(EbayFinanceTransaction.id)))
+
+
+def _stored_pair(db: Session, transaction_id: str) -> list[EbayFinanceTransaction]:
+    return sorted(
+        (row for row in _stored_transactions(db) if row.transaction_id == transaction_id),
+        key=lambda row: row.amount_cents,
+    )
+
+
+def test_a_shipping_label_pair_sharing_a_transaction_id_keeps_both_rows(
+    db_session: Session,
+) -> None:
+    """``01-15395-60158`` and ``09-15391-63368``: the DEBIT and the TRANSFER credit both land."""
+    fake, _client_, _settings_, result = _synced(db_session, **_collision_fake_overrides())
+
+    assert result.status == "COMPLETED"
+    assert result.payouts_fetched == 2
+    assert result.payouts_upserted == 2
+    assert result.transactions_fetched == 17
+    assert result.transactions_upserted == 17
+    assert fake.finances_count() == 3
+    assert len(_stored_transactions(db_session)) == 17
+
+    for transaction_id, payout_id, cents in (
+        ("01-15395-60158", COLLISION_PAYOUT_A_ID, 269),
+        ("09-15391-63368", COLLISION_PAYOUT_B_ID, 913),
+    ):
+        pair = _stored_pair(db_session, transaction_id)
+        assert [
+            (row.transaction_type, row.booking_entry, row.amount_cents, row.transaction_memo)
+            for row in pair
+        ] == [
+            ("SHIPPING_LABEL", "DEBIT", -cents, "Shipping label purchased"),
+            ("TRANSFER", "CREDIT", cents, "TRANSFER_FROM"),
+        ]
+        assert {row.payout_id for row in pair} == {payout_id}
+
+
+def test_colliding_transaction_ids_reconcile_to_both_payout_amounts(
+    db_session: Session,
+) -> None:
+    """Buying the label debits £2.69 / £9.13 and the TRANSFER credit brings it straight back."""
+    _fake_, _client_, _settings_, result = _synced(db_session, **_collision_fake_overrides())
+
+    assert result.reconciled_payouts == 2
+    assert result.unreconciled_payouts == 0
+    assert result.unmatched_transactions == 0
+
+    expected = {
+        COLLISION_PAYOUT_A_ID: (667, 9, "01-15395-60158"),
+        COLLISION_PAYOUT_B_ID: (12987, 8, "09-15391-63368"),
+    }
+    for payout_id, (cents, count, pair_id) in expected.items():
+        detail = finances_service.payout_detail(db_session, payout_id)
+        b = detail.view.breakdown
+        assert b.transaction_total_cents == cents
+        assert b.payout_amount_cents == cents
+        assert b.difference_cents == 0
+        assert b.reconciled is True
+        assert b.transaction_count == count == len(detail.transactions)
+        assert detail.ebay_calls == 0
+        stored = db_session.scalar(
+            select(func.count())
+            .select_from(EbayFinanceTransaction)
+            .where(EbayFinanceTransaction.payout_id == payout_id)
+        )
+        assert int(stored or 0) == count
+        assert sum(1 for tx in detail.transactions if tx.transaction_id == pair_id) == 2
+
+
+def test_a_forced_resync_of_colliding_transactions_is_idempotent(db_session: Session) -> None:
+    """A second sync over the same pair updates the 17 rows in place — never duplicates them."""
+    fake = FakeEbay(**_collision_fake_overrides())
+    client = _client(fake)
+    first = finances_service.run_sync(db_session, client, settings=_settings())
+    second = finances_service.run_sync(db_session, client, settings=_settings(), force=True)
+
+    assert (first.transactions_upserted, second.transactions_upserted) == (17, 17)
+    assert (first.reconciled_payouts, second.reconciled_payouts) == (2, 2)
+    assert len(_stored_transactions(db_session)) == 17
+    pair = _stored_pair(db_session, "01-15395-60158")
+    assert [(row.transaction_type, row.amount_cents) for row in pair] == [
+        ("SHIPPING_LABEL", -269),
+        ("TRANSFER", 269),
+    ]
+
+    # The 1-call payout refresh re-parses the stored raw payloads: the pair must survive it.
+    detail = finances_service.payout_detail(
+        db_session, COLLISION_PAYOUT_A_ID, refresh=True, client=client, settings=_settings()
+    )
+    assert detail.ebay_calls == 1
+    assert len(detail.transactions) == 9
+    assert sum(1 for tx in detail.transactions if tx.transaction_id == "01-15395-60158") == 2
+    assert len(_stored_transactions(db_session)) == 17
+
+
+def test_a_transaction_without_a_booking_entry_stays_idempotent(db_session: Session) -> None:
+    """A NULL ``booking_entry`` keys as ``""`` — no duplicate rows, no constraint failure."""
+    payload = debit_transaction("SALE", "TX-NO-ENTRY", amount="4.00", payout_id="PAYOUT-NO-ENTRY")
+    payload.pop("bookingEntry")
+    fake = FakeEbay(
+        payouts=[payout_row("PAYOUT-NO-ENTRY", amount="4.00", transaction_count=1)],
+        transactions=[payload],
+    )
+    client = _client(fake)
+
+    first = finances_service.run_sync(db_session, client, settings=_settings())
+    second = finances_service.run_sync(db_session, client, settings=_settings(), force=True)
+
+    rows = _stored_transactions(db_session)
+    assert [(row.transaction_id, row.transaction_type, row.booking_entry) for row in rows] == [
+        ("TX-NO-ENTRY", "SALE", None)
+    ]
+    assert rows[0].amount_cents == 400
+    assert (first.transactions_upserted, second.transactions_upserted) == (1, 1)
+    assert (first.reconciled_payouts, second.reconciled_payouts) == (1, 1)
+
+
+def test_tx_natural_key_distinguishes_the_pair_and_keys_null_as_empty() -> None:
+    debit = finances_service._tx_natural_key("01-15395-60158", "SHIPPING_LABEL", "DEBIT")
+    credit = finances_service._tx_natural_key("01-15395-60158", "TRANSFER", "CREDIT")
+
+    assert debit != credit
+    assert debit == ("01-15395-60158", "SHIPPING_LABEL", "DEBIT")
+    assert finances_service._tx_natural_key("TX-1", "SALE", None) == ("TX-1", "SALE", "")
+    assert finances_service._tx_natural_key(" tx-1 ", "sale", None) == ("tx-1", "SALE", "")
 
 
 # --------------------------------------------------------------------------- #

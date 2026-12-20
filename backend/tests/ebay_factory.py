@@ -624,6 +624,206 @@ def uk_return_payout_transactions(
     ]
 
 
+#: The two production payouts whose shipping-label purchase reuses one ``transactionId``.
+COLLISION_PAYOUT_A_ID = "7818939487"  # 9 rows, £6.67
+COLLISION_PAYOUT_B_ID = "7824082255"  # 8 rows, £129.87
+
+
+def uk_collision_payouts() -> list[dict[str, Any]]:
+    """The two real payout rows behind :func:`uk_collision_payout_transactions`."""
+    return [
+        payout_row(
+            COLLISION_PAYOUT_A_ID,
+            amount="6.67",
+            transaction_count=9,
+            payout_date="2026-12-03T08:00:00.000Z",
+            bank_reference="EBAY-REF-7818939487",
+        ),
+        payout_row(
+            COLLISION_PAYOUT_B_ID,
+            amount="129.87",
+            transaction_count=8,
+            payout_date="2026-12-04T08:00:00.000Z",
+            bank_reference="EBAY-REF-7824082255",
+        ),
+    ]
+
+
+def _collision_payout_a_transactions() -> list[dict[str, Any]]:
+    """Payout ``7818939487`` — 9 rows summing to ``667p`` (£6.67).
+
+    ``3334 + 483 + 1137 + 269 − 240 − 269 − 3240 − 538 − 269``; the ``01-15395-60158`` pair
+    (``SHIPPING_LABEL`` ``DEBIT`` ``-2.69`` + ``TRANSFER`` ``CREDIT`` ``+2.69``) sits side by
+    side with the debit carrying the order id and the credit carrying only ``TRANSFER_FROM``.
+    """
+    return [
+        debit_transaction(
+            "NON_SALE_CHARGE",
+            "FEE-8229729949419_11",
+            amount="2.40",
+            payout_id=COLLISION_PAYOUT_A_ID,
+            date="2026-12-03T08:05:00.000Z",
+            memo="Promoted Listings - General fee",
+            fee_type="AD_FEE",
+            references=[{"referenceId": "27-15351-06872", "referenceType": "ORDER_ID"}],
+        ),
+        sale_transaction(
+            "27-15351-06872",
+            order_id="27-15351-06872",
+            line_item_id="LI-COL-A-1",
+            amount="33.34",
+            payout_id=COLLISION_PAYOUT_A_ID,
+            date="2026-12-03T08:10:00.000Z",
+        ),
+        debit_transaction(
+            "SHIPPING_LABEL",
+            "23-15356-94349",
+            amount="2.69",
+            payout_id=COLLISION_PAYOUT_A_ID,
+            date="2026-12-03T08:15:00.000Z",
+            memo="Shipping label purchased",
+        ),
+        sale_transaction(
+            "11-15351-03371",
+            order_id="11-15351-03371",
+            line_item_id="LI-COL-A-2",
+            amount="4.83",
+            payout_id=COLLISION_PAYOUT_A_ID,
+            date="2026-12-03T09:00:00.000Z",
+        ),
+        debit_transaction(
+            "SHIPPING_LABEL",
+            "01-15395-60158",
+            amount="2.69",
+            payout_id=COLLISION_PAYOUT_A_ID,
+            order_id="07-15381-56618",
+            date="2026-12-03T09:30:00.000Z",
+            memo="Shipping label purchased",
+        ),
+        credit_transaction(
+            "TRANSFER",
+            "01-15395-60158",
+            amount="2.69",
+            payout_id=COLLISION_PAYOUT_A_ID,
+            date="2026-12-03T09:30:00.000Z",
+            memo="TRANSFER_FROM",
+        ),
+        sale_transaction(
+            "19-15362-74118",
+            order_id="19-15362-74118",
+            line_item_id="LI-COL-A-3",
+            amount="11.37",
+            payout_id=COLLISION_PAYOUT_A_ID,
+            date="2026-12-03T10:15:00.000Z",
+        ),
+        debit_transaction(
+            "NON_SALE_CHARGE",
+            "INVOICE-8235485383701_10",
+            amount="32.40",
+            payout_id=COLLISION_PAYOUT_A_ID,
+            date="2026-12-03T11:00:00.000Z",
+            memo="2026-10-31 - 2026-11-29",
+        ),
+        debit_transaction(
+            "SHIPPING_LABEL",
+            "17-15358-21035",
+            amount="5.38",
+            payout_id=COLLISION_PAYOUT_A_ID,
+            order_id="27-15351-06872",
+            date="2026-12-03T11:45:00.000Z",
+            memo="Shipping label purchased",
+        ),
+    ]
+
+
+def _collision_payout_b_transactions() -> list[dict[str, Any]]:
+    """Payout ``7824082255`` — 8 rows summing to ``12987p`` (£129.87).
+
+    ``13171 + 1044 + 913 − 360 − 913 − 720 − 48 − 100``; the ``09-15391-63368`` pair is the
+    same shipping-label ``SHIPPING_LABEL`` ``DEBIT`` + ``TRANSFER`` ``CREDIT`` collision.
+    """
+    return [
+        debit_transaction(
+            "NON_SALE_CHARGE",
+            "FEE-8237296818119_11",
+            amount="3.60",
+            payout_id=COLLISION_PAYOUT_B_ID,
+            date="2026-12-04T08:05:00.000Z",
+            memo="Promoted Listings - General fee",
+            fee_type="AD_FEE",
+            references=[{"referenceId": "09-15379-64122", "referenceType": "ORDER_ID"}],
+        ),
+        sale_transaction(
+            "09-15379-64122",
+            order_id="09-15379-64122",
+            line_item_id="LI-COL-B-1",
+            amount="131.71",
+            payout_id=COLLISION_PAYOUT_B_ID,
+            date="2026-12-04T08:20:00.000Z",
+        ),
+        sale_transaction(
+            "05-15383-10271",
+            order_id="05-15383-10271",
+            line_item_id="LI-COL-B-2",
+            amount="10.44",
+            payout_id=COLLISION_PAYOUT_B_ID,
+            date="2026-12-04T08:40:00.000Z",
+        ),
+        debit_transaction(
+            "SHIPPING_LABEL",
+            "09-15391-63368",
+            amount="9.13",
+            payout_id=COLLISION_PAYOUT_B_ID,
+            date="2026-12-04T09:10:00.000Z",
+            memo="Shipping label purchased",
+        ),
+        credit_transaction(
+            "TRANSFER",
+            "09-15391-63368",
+            amount="9.13",
+            payout_id=COLLISION_PAYOUT_B_ID,
+            date="2026-12-04T09:10:00.000Z",
+            memo="TRANSFER_FROM",
+        ),
+        debit_transaction(
+            "NON_SALE_CHARGE",
+            "FEE-8237296818120_12",
+            amount="7.20",
+            payout_id=COLLISION_PAYOUT_B_ID,
+            date="2026-12-04T10:00:00.000Z",
+            memo="eBay store subscription",
+        ),
+        debit_transaction(
+            "NON_SALE_CHARGE",
+            "FEE-8237296818121_13",
+            amount="0.48",
+            payout_id=COLLISION_PAYOUT_B_ID,
+            date="2026-12-04T10:05:00.000Z",
+            memo="International fee",
+        ),
+        debit_transaction(
+            "NON_SALE_CHARGE",
+            "FEE-8237296818122_14",
+            amount="1.00",
+            payout_id=COLLISION_PAYOUT_B_ID,
+            date="2026-12-04T10:10:00.000Z",
+            memo="Regulatory operating fee",
+        ),
+    ]
+
+
+def uk_collision_payout_transactions() -> list[dict[str, Any]]:
+    """The 17 real movements of payouts ``7818939487`` and ``7824082255`` — the id collision.
+
+    eBay UK emitted **two rows sharing one ``transactionId``** on each payout: buying a
+    shipping label books a ``SHIPPING_LABEL`` ``DEBIT`` and a same-amount ``TRANSFER``
+    ``CREDIT`` (``transactionMemo: "TRANSFER_FROM"``) side by side. Keying on the id alone
+    overwrote the credit, leaving payout A at ``398p`` instead of ``667p`` and payout B at
+    ``12074p`` instead of ``12987p``.
+    """
+    return [*_collision_payout_a_transactions(), *_collision_payout_b_transactions()]
+
+
 #: ``getSellerFundsSummary`` answer: Available / Processing / On Hold in GBP.
 UK_FUNDS_SUMMARY: dict[str, Any] = {
     "availableFunds": {"value": "412.37", "currency": "GBP"},
@@ -1970,6 +2170,8 @@ __all__ = [
     "CAMPAIGN_NOT_FOUND_ERROR",
     "CATEGORY_SUGGESTIONS",
     "CATEGORY_TREE",
+    "COLLISION_PAYOUT_A_ID",
+    "COLLISION_PAYOUT_B_ID",
     "COMMERCE_SCOPE",
     "CONDITIONS_SUFFIX",
     "FINANCES_HOSTS",
@@ -2024,6 +2226,8 @@ __all__ = [
     "seller_hub_item",
     "seller_hub_offer",
     "signature_created",
+    "uk_collision_payout_transactions",
+    "uk_collision_payouts",
     "uk_payout_transactions",
     "uk_return_payout_transactions",
     "verify_signature",

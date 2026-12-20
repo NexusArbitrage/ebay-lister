@@ -238,7 +238,7 @@ data/
 | Method | Path | Purpose | eBay calls |
 |---|---|---|---|
 | POST | `/api/v1/finances/sync/estimate` | `{days?}` → window, minimum cost (`estimated_calls` ≥ 3), cached `local_payouts`/`local_transactions`, `last_synced_at`, `finances_scope`; prices the sync before anything is spent | 0 |
-| POST | `/api/v1/finances/sync` | `{days?, force?}` → fetch payouts, transactions (+ fee lines) and the funds summary over the window; upsert by `payout_id`/`transaction_id`, replace fee lines, reconcile each payout (`reconciled_payouts`/`unreconciled_payouts`/`unmatched_transactions`); a repeat within 5 minutes is skipped (`skipped=true`, 0 calls) unless `force=true`; `409 FINANCES_SCOPE_MISSING`, `422 FINANCES_MARKETPLACE_UNSUPPORTED`, `422 INVALID_SYNC_WINDOW` | 3+ (1 payouts page + 1 transactions page + 1 funds summary, +1 per extra page) |
+| POST | `/api/v1/finances/sync` | `{days?, force?}` → fetch payouts, transactions (+ fee lines) and the funds summary over the window; upsert by `payout_id` / `(transaction_id, transaction_type, booking_entry)`, replace fee lines, reconcile each payout (`reconciled_payouts`/`unreconciled_payouts`/`unmatched_transactions`); a repeat within 5 minutes is skipped (`skipped=true`, 0 calls) unless `force=true`; `409 FINANCES_SCOPE_MISSING`, `422 FINANCES_MARKETPLACE_UNSUPPORTED`, `422 INVALID_SYNC_WINDOW` | 3+ (1 payouts page + 1 transactions page + 1 funds summary, +1 per extra page) |
 | GET | `/api/v1/finances/summary` | `?days=` → portfolio totals (gross sales, refunds, shipping labels, other charges, selling/ad/other fees, eBay-collected tax), reconciliation counts, matched COGS, VAT (`vat_scheme`, `seller_output_vat_cents`, `fee_input_vat_cents`), `realized_net_profit_cents` (`null` until every sale order has a COGS) and cached Available/Processing/On Hold funds | 0 |
 | GET | `/api/v1/finances/payouts` | `?days=&limit=&offset=` → payouts with their full breakdown (the table) | 0 |
 | GET | `/api/v1/finances/payouts/{payout_id}` | `?refresh=false` → payout + breakdown + every transaction with its fee lines; `refresh=true` re-reads one payout from eBay (bank metadata) and re-parses that payout's stored raw transaction payloads locally | 0, or 1 with `refresh=true` |
@@ -907,7 +907,14 @@ UK VAT seed:
   `amount.value` plus `bookingEntry` (`CREDIT`/`DEBIT`), so the store writes canonical **signed**
   pence (`CREDIT` → `+abs`, `DEBIT` → `-abs`) and `SUM(amount_cents) == payout.amount_cents` is
   the reconciliation. `payout_id` is nullable + indexed (eBay lists transactions before their
-  payout exists) and `order_id` is indexed for COGS matching.
+  payout exists) and `order_id` is indexed for COGS matching. `transaction_id` alone is **not
+  unique**: buying a shipping label emits a `SHIPPING_LABEL` `DEBIT` and a same-amount
+  `TRANSFER` `CREDIT` (`transactionMemo: "TRANSFER_FROM"`) sharing one `transactionId`
+  (`01-15395-60158`, `09-15391-63368` on real payouts), so migration
+  `0017_finance_tx_composite_key` replaced `UNIQUE(transaction_id)` with a unique index on the
+  natural key `(transaction_id, transaction_type, COALESCE(booking_entry, ''))` (and kept a plain
+  `transaction_id` index for lookups). Both rows are stored and the sync upserts by that natural
+  key, so the label cost reconciles and a re-sync never duplicates a row.
 * **`ebay_transaction_fees`** — the fee lines (`FINAL_VALUE_FEE`, `FINAL_VALUE_FEE_FIXED_PER_ORDER`,
   `AD_FEE`, `SHIPPING_LABEL`, …) as positive magnitudes with a nullable `line_item_id` and a
   `booking_entry` that distinguishes a charge (`DEBIT`/`None`) from a fee **credit** (`CREDIT`:
@@ -937,7 +944,9 @@ before spending a call. `/ebay/auth/status` exposes `finances_scope` and
 
 **Call model.** `POST /finances/sync/estimate` is local (3 calls minimum). `POST /finances/sync`
 spends 1 payouts page + 1 transactions page + 1 funds summary (+1 per extra page), records the
-exact `ebay_calls` and is fully re-runnable: payouts and transactions upsert by eBay id, fee
+exact `ebay_calls` and is fully re-runnable: payouts and transactions upsert by their natural
+keys (`payout_id`; `(transaction_id, transaction_type, booking_entry)` — eBay reuses one
+`transactionId` for the shipping-label `SHIPPING_LABEL`/`DEBIT` + `TRANSFER`/`CREDIT` pair), fee
 lines are replaced, and a repeat inside 5 minutes is skipped unless `force=true`. Every other
 route — summary, payouts list, detail, CSV — is a local read (**0 calls**); `GET
 /finances/payouts/{id}?refresh=true` is the one 1-call read.
@@ -1010,6 +1019,7 @@ breakdown is gross `124.98`, refunds `-70.00`, selling fees `9.95` (`16.53 − 6
 | `GET /finances/summary` / `/payouts` / `/payouts/{id}` / `export.csv` | 0 eBay requests, identical totals |
 | `GET /finances/payouts/{id}?refresh=true` | `ebay_calls=1`, payout request on `apiz.*` (bank metadata); the payout's stored raw transaction payloads are then re-parsed locally (0 extra calls) |
 | `POST /finances/sync` with `force=true` after a parser change | same payout/transaction row counts; fee lines and order links overwritten in place, no duplicates |
+| Payout whose shipping-label pair shares one `transactionId` (`SHIPPING_LABEL` `DEBIT` + `TRANSFER` `CREDIT`) | both rows stored; `difference_cents=0` (payouts `7818939487` → `667p` / 9 rows, `7824082255` → `12987p` / 8 rows); Xero plan keeps the label line and the clearing line separate and balances to the payout |
 | Refresh token without `sell.finances` | `/ebay/auth/status` → `finances_scope=false`; `POST /finances/sync` → `409 FINANCES_SCOPE_MISSING` with 0 finances calls; Marketing still granted |
 | Payout whose transactions do not sum to its amount | `reconciled=false`, `difference_cents` shown; summary warns |
 | Sale order with no `cost_cents` (or no dispatch unit) | `realized_net_profit_cents=null`, order listed in `missing_cogs_orders` |

@@ -491,7 +491,9 @@ export function PayoutDrawer({ payoutId, onClose, onRefreshed }: PayoutDrawerPro
                           0,
                         );
                         return (
-                          <tr key={tx.transaction_id}>
+                          <tr
+                            key={`${tx.transaction_id}-${tx.transaction_type}-${tx.booking_entry ?? ""}`}
+                          >
                             <td className="py-1 pr-2 font-medium text-slate-700">
                               {tx.transaction_type}
                             </td>

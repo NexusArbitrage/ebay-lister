@@ -4,9 +4,12 @@ The whole module is shaped by one rule: **spending calls is the exception, readi
 
 * ``estimate_sync`` — 0 calls: prices a sync (3 calls minimum) and counts what is cached;
 * ``run_sync`` — the only write path. Fetches payouts, transactions and the funds summary,
-  upserts by natural key (``payout_id`` / ``transaction_id``), replaces fee lines wholesale
-  and reconciles ``SUM(transactions.amount_cents)`` against each payout amount. Fully
-  re-runnable: a second run corrects rows rather than duplicating them;
+  upserts by natural key (``payout_id``; transactions by
+  ``(transaction_id, transaction_type, booking_entry)`` — eBay reuses one ``transactionId``
+  for the ``SHIPPING_LABEL``/``DEBIT`` + ``TRANSFER``/``CREDIT`` pair a label purchase
+  emits), replaces fee lines wholesale and reconciles ``SUM(transactions.amount_cents)``
+  against each payout amount. Fully re-runnable: a second run corrects rows rather than
+  duplicating them;
 * ``summary`` / ``list_payouts`` / ``payout_detail`` / ``export_csv`` — 0 calls. They read the
   mirror through :mod:`app.services.finance_breakdown`, whose sums are integer pence.
 
@@ -593,6 +596,27 @@ def _upsert_payouts(
     return len(written), written
 
 
+def _tx_natural_key(
+    transaction_id: str | None,
+    transaction_type: str | None,
+    booking_entry: str | None,
+) -> tuple[str, str, str]:
+    """Natural key of one money movement: ``(transactionId, transactionType, bookingEntry)``.
+
+    eBay UK is **not** unique on ``transactionId``: a shipping-label purchase emits a
+    ``SHIPPING_LABEL`` ``DEBIT`` row and a same-amount ``TRANSFER`` ``CREDIT``
+    (``TRANSFER_FROM``) row sharing one id, so keying on the id alone overwrote the credit and
+    left the payout short by the label cost. ``booking_entry`` is nullable; the ``or ""``
+    matches the unique index's ``COALESCE(booking_entry, '')`` (SQLite treats NULLs as distinct
+    in a unique index, so an empty string is what makes a NULL entry collide with itself).
+    """
+    return (
+        (transaction_id or "").strip(),
+        (transaction_type or "").strip().upper(),
+        (booking_entry or "").strip().upper(),
+    )
+
+
 def _upsert_transactions(
     db: Session,
     payloads: Sequence[Mapping[str, Any]],
@@ -600,28 +624,37 @@ def _upsert_transactions(
     default_currency: str,
     now: datetime,
 ) -> tuple[int, int]:
-    parsed: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    parsed: dict[tuple[str, str, str], tuple[dict[str, Any], list[dict[str, Any]]]] = {}
     for payload in payloads:
         values = _transaction_values(payload, marketplace_id, now, default_currency)
         if values is None:
             continue
-        parsed[values["transaction_id"]] = (
+        natural_key = _tx_natural_key(
+            values["transaction_id"], values["transaction_type"], values["booking_entry"]
+        )
+        parsed[natural_key] = (
             values,
             _fee_values(payload, values["order_line_item_id"], values["currency"]),
         )
     if not parsed:
         return 0, 0
+    # Load every row sharing a transaction_id in the batch: the id alone is not unique, so a
+    # SHIPPING_LABEL/DEBIT and its TRANSFER/CREDIT partner must both be found (and kept apart).
     existing = {
-        row.transaction_id: row
+        _tx_natural_key(row.transaction_id, row.transaction_type, row.booking_entry): row
         for row in db.scalars(
             select(EbayFinanceTransaction)
             .options(selectinload(EbayFinanceTransaction.fees))
-            .where(EbayFinanceTransaction.transaction_id.in_(list(parsed)))
+            .where(
+                EbayFinanceTransaction.transaction_id.in_(
+                    sorted({natural_key[0] for natural_key in parsed})
+                )
+            )
         )
     }
     fees_written = 0
-    for transaction_id, (values, fee_rows) in parsed.items():
-        row = existing.get(transaction_id)
+    for natural_key, (values, fee_rows) in parsed.items():
+        row = existing.get(natural_key)
         if row is None:
             row = EbayFinanceTransaction(**values)
             db.add(row)
