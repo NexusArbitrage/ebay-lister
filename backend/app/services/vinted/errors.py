@@ -1,0 +1,158 @@
+"""Errors raised by the Vinted-via-Dotb integration.
+
+They all derive from :class:`~app.core.exceptions.AppError`, so the existing handler turns
+them into the uniform ``{"error": {...}}`` envelope with no route-level try/except. The
+distinction matters to the UI:
+
+* :class:`VintedNotConfiguredError` — **our** misconfiguration (422): ``DOTB_API_TOKEN`` is
+  blank.
+* :class:`VintedWriteDisabledError` — 409: every write method refuses before the transport
+  is touched. Phase 1A is read-only, so this is the normal answer for a write.
+* :class:`VintedWebhookNotConfiguredError` / :class:`VintedWebhookSignatureError` — the
+  dormant webhook receiver: no secret configured (422) or the delivery failed verification
+  (401).
+* :class:`VintedAuthError` — Dotb rejected the token (502).
+* :class:`VintedScopeMissingError` — the token lacks a scope the request needs (409).
+* :class:`VintedApiError` — Dotb answered with an error body (502); carries Dotb's own
+  ``error.message`` so the UI can show exactly what Dotb said.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.core.exceptions import AppError
+
+
+class VintedError(AppError):
+    """Base class for every Vinted / Dotb integration failure."""
+
+    code = "VINTED_ERROR"
+    status_code = 502
+    message = "The Vinted integration failed."
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        code: str | None = None,
+        status_code: int | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, code=code, status_code=status_code, details=details)
+
+
+class VintedNotConfiguredError(VintedError):
+    """``DOTB_API_TOKEN`` is blank — nothing can be read from Dotb."""
+
+    code = "DOTB_NOT_CONFIGURED"
+    status_code = 422
+    message = (
+        "The Dotb API token is not configured. Add DOTB_API_TOKEN to backend/.env and restart "
+        "the API."
+    )
+
+
+class VintedAuthError(VintedError):
+    """Dotb refused the API token (HTTP 401)."""
+
+    code = "DOTB_AUTH_FAILED"
+    message = "Dotb rejected the API token. Check DOTB_API_TOKEN in backend/.env."
+
+
+class VintedScopeMissingError(VintedError):
+    """The token lacks a scope the request needs (HTTP 403)."""
+
+    code = "DOTB_SCOPE_MISSING"
+    status_code = 409
+    message = (
+        "The Dotb API token cannot read a requested type. Grant accounts_read, orders_read "
+        "and items_read to the token in the Dotb dashboard."
+    )
+
+
+class VintedWriteDisabledError(VintedError):
+    """A write was attempted while the integration is read-only (Phase 1A)."""
+
+    code = "VINTED_WRITE_DISABLED"
+    status_code = 409
+    message = (
+        "Vinted writes are disabled: this integration is read-only "
+        "(VINTED_WRITE_ENABLED=false) and no write is implemented yet."
+    )
+
+    def __init__(
+        self,
+        method: str = "",
+        *,
+        message: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.method = method
+        payload_details = dict(details or {})
+        if method:
+            payload_details.setdefault("method", method)
+        payload_details.setdefault("write_enabled", False)
+        super().__init__(message, details=payload_details)
+
+
+class VintedWebhookNotConfiguredError(VintedError):
+    """``DOTB_WEBHOOK_SECRET`` is blank — the receiver stays dormant (422)."""
+
+    code = "DOTB_WEBHOOK_NOT_CONFIGURED"
+    status_code = 422
+    message = (
+        "The Dotb webhook signing secret is not configured. Add DOTB_WEBHOOK_SECRET to "
+        "backend/.env to receive deliveries."
+    )
+
+
+class VintedWebhookSignatureError(VintedError):
+    """A webhook delivery failed Standard Webhooks verification (401)."""
+
+    code = "VINTED_WEBHOOK_SIGNATURE_INVALID"
+    status_code = 401
+    message = "The webhook delivery failed signature verification."
+
+
+class VintedApiError(VintedError):
+    """A non-retryable (or retry-exhausted) Dotb API response."""
+
+    code = "DOTB_API_ERROR"
+    message = "Dotb returned an error response."
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        endpoint: str = "",
+        http_status: int | None = None,
+        dotb_message: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.endpoint = endpoint
+        self.http_status = http_status
+        #: Dotb's own ``error.message`` text, kept verbatim for the UI.
+        self.dotb_message = dotb_message
+        payload_details = dict(details or {})
+        payload_details.setdefault("endpoint", endpoint)
+        if http_status is not None:
+            payload_details.setdefault("http_status", http_status)
+        if dotb_message:
+            payload_details.setdefault("dotb_message", dotb_message)
+        base_message = message or type(self).message
+        if dotb_message and dotb_message not in base_message:
+            base_message = f"{base_message} {dotb_message}"
+        super().__init__(base_message, details=payload_details)
+
+
+__all__ = [
+    "VintedApiError",
+    "VintedAuthError",
+    "VintedError",
+    "VintedNotConfiguredError",
+    "VintedScopeMissingError",
+    "VintedWebhookNotConfiguredError",
+    "VintedWebhookSignatureError",
+    "VintedWriteDisabledError",
+]

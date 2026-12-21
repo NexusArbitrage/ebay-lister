@@ -13,6 +13,8 @@ from app.services.ebay.client import EbayClient
 from app.services.ebay.factory import get_ebay_client
 from app.services.storage import ObjectStorage, get_object_storage
 from app.services.storage.r2_backup import BackupStore, get_backup_store
+from app.services.vinted.dotb import DotbVintedClient
+from app.services.vinted.factory import get_vinted_client
 from app.services.xero.client import XeroClient
 from app.services.xero.factory import get_xero_client
 
@@ -70,16 +72,30 @@ def xero_client_dependency(settings: SettingsDep) -> XeroClient:
 
 XeroClientDep = Annotated[XeroClient, Depends(xero_client_dependency)]
 
+
+def vinted_client_dependency(settings: SettingsDep) -> DotbVintedClient:
+    """The shared Dotb (Vinted) client — read-only in Phase 1A.
+
+    Tests override this dependency with a client built on ``httpx.MockTransport`` (or a fake
+    provider) so the whole suite runs offline while still exercising the real request code.
+    """
+    return get_vinted_client(settings)
+
+
+VintedClientDep = Annotated[DotbVintedClient, Depends(vinted_client_dependency)]
+
 __all__ = [
     "BackupStoreDep",
     "DbSession",
     "EbayClientDep",
     "SettingsDep",
     "StorageDep",
+    "VintedClientDep",
     "XeroClientDep",
     "backup_store_dependency",
     "ebay_client_dependency",
     "object_storage_dependency",
     "settings_dependency",
+    "vinted_client_dependency",
     "xero_client_dependency",
 ]

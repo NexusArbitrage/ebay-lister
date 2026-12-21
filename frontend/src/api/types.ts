@@ -2140,3 +2140,218 @@ export interface XeroAccountsResponse {
   missing: string[];
   xero_calls: number;
 }
+
+
+/* ------------------------------------------------------------------------- *
+ * Vinted via Dotb (P2-12) — READ-ONLY in Phase 1A
+ *
+ * Every read below is a **0 Dotb call** local read of the mirror. `POST /vinted/sync`
+ * is the only route that talks to Dotb and reports `dotb_calls`. Writes stay disabled:
+ * `VINTED_WRITE_ENABLED=false`, `VINTED_DIRECT_PUBLISH_ENABLED=false`.
+ * ------------------------------------------------------------------------- */
+
+export type VintedOrderLifecycle =
+  | "IN_TRANSIT"
+  | "DELIVERED_HOLD"
+  | "CLEARED_AVAILABLE"
+  | "WITHDRAWN"
+  | "RETURNED_REFUNDED"
+  | "CANCELLED";
+
+export type VintedEventStatus = "PENDING" | "PROCESSED" | "IGNORED" | "FAILED";
+
+export type VintedSyncStatus = "RUNNING" | "COMPLETED" | "COMPLETED_WITH_ERRORS" | "FAILED";
+
+export type VintedSyncTrigger = "MANUAL" | "WORKER";
+
+export interface VintedAccount {
+  dotb_account_id: string;
+  login: string | null;
+  vinted_id: number | null;
+  country: string | null;
+  channel: string | null;
+  desktop_connected: boolean | null;
+  desktop_last_seen_at: string | null;
+  bridge_connected: boolean | null;
+  bridge_last_seen_at: string | null;
+  token_scopes: string | null;
+  first_seen_at: string;
+  last_synced_at: string;
+}
+
+export interface VintedOrder {
+  dotb_order_id: string;
+  account_login: string | null;
+  buyer_login: string | null;
+  buyer_name: string | null;
+  buyer_country_code: string | null;
+  customer_id: string | null;
+  title: string | null;
+  status: string | null;
+  normalized_status: string | null;
+  transaction_user_status: string | null;
+  lifecycle_state: VintedOrderLifecycle;
+  order_date: string | null;
+  status_updated_at: string | null;
+  shipping_deadline_date: string | null;
+  ready_for_pickup_at: string | null;
+  delivered_at: string | null;
+  estimated_clear_at: string | null;
+  cleared_at: string | null;
+  refunded_at: string | null;
+  cancelled_at: string | null;
+  withdrawn_at: string | null;
+  currency: string | null;
+  original_price_cents: number | null;
+  subtotal_cents: number | null;
+  subtotal_vat_cents: number | null;
+  shipping_cents: number | null;
+  shipping_vat_cents: number | null;
+  service_fee_cents: number | null;
+  vat_rate: string | null;
+  payout_cents: number | null;
+  gross_profit_cents: number | null;
+  total_cost_cents: number | null;
+  item_count: number;
+  dotb_invoice_id: string | null;
+  vinted_order_uuid: string | null;
+  vinted_transaction_id: number | null;
+  vinted_conversation_uuid: string | null;
+  vinted_conversation_id: number | null;
+  carrier_name: string | null;
+  tracking_code: string | null;
+  tracking_url: string | null;
+  shipping_label_url: string | null;
+  note: string | null;
+  ship_name: string | null;
+  ship_line1: string | null;
+  ship_line2: string | null;
+  ship_city: string | null;
+  ship_postal_code: string | null;
+  ship_country_code: string | null;
+  first_seen_at: string;
+  last_synced_at: string;
+}
+
+export interface VintedOrderItem {
+  dotb_order_item_id: string;
+  vinted_item_id: string | null;
+  vinted_id: number | null;
+  title: string | null;
+  catalog_id: number | null;
+  sku: string | null;
+  product_id: number | null;
+  location: string | null;
+  thumbnail_url: string | null;
+  supplier_link: string | null;
+  original_price_cents: number | null;
+  selling_price_cents: number | null;
+  purchase_price_cents: number | null;
+  currency: string | null;
+  first_seen_at: string;
+  last_synced_at: string;
+}
+
+export interface VintedEvent {
+  event_id: string;
+  source: string;
+  event_type: string;
+  dotb_order_id: string | null;
+  created_at: string | null;
+  received_at: string;
+  status: VintedEventStatus;
+  attempts: number;
+  processed_at: string | null;
+  error: string | null;
+}
+
+export interface VintedSyncRun {
+  id: number;
+  trigger: VintedSyncTrigger;
+  status: VintedSyncStatus;
+  window_start: string | null;
+  window_end: string | null;
+  accounts_synced: number;
+  orders_fetched: number;
+  orders_created: number;
+  orders_upserted: number;
+  items_upserted: number;
+  items_removed: number;
+  products_linked: number;
+  events_fetched: number;
+  events_processed: number;
+  events_ignored: number;
+  events_failed: number;
+  orders_cleared: number;
+  dotb_calls: number;
+  errors: string[];
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface VintedAccountListResponse {
+  items: VintedAccount[];
+}
+
+export interface VintedOrderPage {
+  items: VintedOrder[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface VintedOrderDetail {
+  order: VintedOrder;
+  items: VintedOrderItem[];
+  events: VintedEvent[];
+}
+
+export interface VintedEventPage {
+  items: VintedEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface VintedSyncStatusResponse {
+  configured: boolean;
+  webhook_configured: boolean;
+  write_enabled: boolean;
+  direct_publish_enabled: boolean;
+  base_url: string;
+  scopes: string[];
+  accounts: number;
+  orders: number;
+  by_lifecycle: Record<string, number>;
+  events: number;
+  events_pending: number;
+  last_run: VintedSyncRun | null;
+}
+
+export interface VintedSyncRequest {
+  lookback_days?: number | null;
+}
+
+export interface VintedSyncResult {
+  run_id: number | null;
+  trigger: VintedSyncTrigger;
+  status: VintedSyncStatus;
+  window_start: string | null;
+  window_end: string | null;
+  dotb_calls: number;
+  accounts_synced: number;
+  orders_fetched: number;
+  orders_created: number;
+  orders_upserted: number;
+  items_upserted: number;
+  items_removed: number;
+  products_linked: number;
+  events_fetched: number;
+  events_processed: number;
+  events_ignored: number;
+  events_failed: number;
+  orders_cleared: number;
+  errors: string[];
+  started_at: string | null;
+  finished_at: string | null;
+}

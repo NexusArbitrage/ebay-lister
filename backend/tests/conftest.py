@@ -60,6 +60,21 @@ os.environ.update(
         "XERO_PUSH_ENABLED": "false",
         "XERO_PUSH_STATUS": "AUTHORISED",
         "XERO_REDIRECT_URI": "http://127.0.0.1:8000/api/v1/xero/callback",
+        # Vinted via Dotb (P2-12): dormant by default — blank token and webhook secret, both
+        # write gates closed, no poller. A developer's real token in ``backend/.env`` must
+        # never reach the suite (and nothing here ever calls dotb.io).
+        "DOTB_API_TOKEN": "",
+        "DOTB_API_BASE_URL": "https://dotb.io/api/public/v1",
+        "DOTB_WEBHOOK_SECRET": "",
+        "DOTB_API_SCOPES": "accounts_read orders_read items_read",
+        "VINTED_WRITE_ENABLED": "false",
+        "VINTED_DIRECT_PUBLISH_ENABLED": "false",
+        "VINTED_REQUEST_TIMEOUT_SECONDS": "5",
+        "VINTED_SYNC_LOOKBACK_DAYS": "60",
+        "VINTED_SYNC_OVERLAP_DAYS": "2",
+        "VINTED_CLEAR_HOLD_DAYS": "14",
+        "VINTED_MAX_ORDER_REFRESHES": "50",
+        "VINTED_BACKGROUND_SYNC_MINUTES": "0",
         # --- Hermetic configuration -------------------------------------
         # A developer's real ``backend/.env`` (sandbox credentials, another marketplace, an R2
         # bucket, a different vision model) must never reach the suite: pydantic-settings gives
@@ -181,6 +196,12 @@ _MUTABLE_TABLES = (
     "backup_runs",
     "xero_documents",
     "xero_connections",
+    "vinted_invoices",
+    "vinted_order_items",
+    "vinted_events",
+    "vinted_orders",
+    "vinted_accounts",
+    "vinted_sync_runs",
     "photos",
     "ai_generations",
     "publish_items",
@@ -247,7 +268,13 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
     yield
 
     from app.db.base import session_scope
-    from app.services import finances_service, pricing, prompt_service, settings_service
+    from app.services import (
+        finances_service,
+        pricing,
+        prompt_service,
+        settings_service,
+        vinted_service,
+    )
     from app.services.ebay import marketing, postage
     from app.services.ebay.mapper import DEFAULT_POLICIES_KEY
     from app.services.vision import DEFAULT_SEO_RULES
@@ -313,6 +340,20 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
             xero_payload.XERO_MAPPING_KEY,
             xero_payload.default_xero_mapping(),
             description=xero_payload.XERO_MAPPING_DESCRIPTION,
+        )
+        # The two Vinted documents (migration 0018) are global rows too: a test that edits the
+        # seller identity or the invoicing counters must not change what the next test sees.
+        settings_service.set_value(
+            db,
+            vinted_service.SELLER_IDENTITY_KEY,
+            vinted_service.default_seller_identity(),
+            description=vinted_service.SELLER_IDENTITY_DESCRIPTION,
+        )
+        settings_service.set_value(
+            db,
+            vinted_service.VINTED_INVOICING_KEY,
+            vinted_service.default_vinted_invoicing(),
+            description=vinted_service.VINTED_INVOICING_DESCRIPTION,
         )
         prompt_service.seed_default_template(db)
 

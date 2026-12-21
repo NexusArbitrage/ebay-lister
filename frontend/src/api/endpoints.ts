@@ -118,6 +118,15 @@ import type {
   XeroPushResponse,
   XeroStatusResponse,
   XeroUnlinkResponse,
+  VintedAccountListResponse,
+  VintedEventPage,
+  VintedEventStatus,
+  VintedOrderDetail,
+  VintedOrderLifecycle,
+  VintedOrderPage,
+  VintedSyncRequest,
+  VintedSyncResult,
+  VintedSyncStatusResponse,
 } from "./types";
 
 interface PageQuery {
@@ -1057,5 +1066,99 @@ export const xeroApi = {
     request<XeroPushResponse>(
       `/finances/payouts/${encodeURIComponent(payoutId)}/xero/attach-csv`,
       { method: "POST", timeoutMs: 60_000 },
+    ),
+};
+
+/**
+ * Vinted via Dotb (P2-12) — READ-ONLY in Phase 1A.
+ *
+ * `accounts`, `status`, `orders`, `order` and `events` are **0 Dotb calls** local reads of
+ * the mirror. `sync` is the one route that reads Dotb (accounts, orders, one refresh per
+ * new/changed order, events) and reports `dotb_calls`. There is no write helper: every
+ * write method on the provider refuses while `VINTED_WRITE_ENABLED=false`.
+ */
+export const vintedApi = {
+  /** `GET /vinted/accounts` — mirrored Vinted accounts (0 calls). */
+  accounts: (signal?: AbortSignal): Promise<VintedAccountListResponse> =>
+    request<VintedAccountListResponse>("/vinted/accounts", { signal }),
+
+  /** `GET /vinted/sync/status` — configuration, counts and the last run (0 calls). */
+  status: (signal?: AbortSignal): Promise<VintedSyncStatusResponse> =>
+    request<VintedSyncStatusResponse>("/vinted/sync/status", { signal }),
+
+  /** `POST /vinted/sync` — mirror accounts, orders, items and events from Dotb. */
+  sync: (payload: VintedSyncRequest = {}): Promise<VintedSyncResult> =>
+    request<VintedSyncResult>("/vinted/sync", {
+      method: "POST",
+      body: payload,
+      timeoutMs: 120_000,
+    }),
+
+  /** `GET /vinted/orders` — one page of mirrored orders, newest first (0 calls). */
+  orders: (
+    {
+      lifecycle,
+      status,
+      accountId,
+      from,
+      to,
+      q,
+      limit,
+      offset,
+      signal,
+    }: {
+      lifecycle?: VintedOrderLifecycle;
+      status?: string;
+      accountId?: string;
+      from?: string;
+      to?: string;
+      q?: string;
+      limit?: number;
+      offset?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<VintedOrderPage> =>
+    request<VintedOrderPage>(
+      `/vinted/orders${queryString({
+        lifecycle_state: lifecycle,
+        status,
+        account_id: accountId,
+        from,
+        to,
+        q,
+        limit,
+        offset,
+      })}`,
+      { signal },
+    ),
+
+  /** `GET /vinted/orders/{id}` — one order with its items and events (0 calls). */
+  order: (orderId: string, signal?: AbortSignal): Promise<VintedOrderDetail> =>
+    request<VintedOrderDetail>(`/vinted/orders/${encodeURIComponent(orderId)}`, { signal }),
+
+  /** `GET /vinted/events` — mirrored Dotb events, newest first (0 calls). */
+  events: (
+    {
+      status,
+      eventType,
+      limit,
+      offset,
+      signal,
+    }: {
+      status?: VintedEventStatus;
+      eventType?: string;
+      limit?: number;
+      offset?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<VintedEventPage> =>
+    request<VintedEventPage>(
+      `/vinted/events${queryString({
+        status,
+        event_type: eventType,
+        limit,
+        offset,
+      })}`,
+      { signal },
     ),
 };

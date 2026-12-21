@@ -30,6 +30,14 @@ from app.models.product import Product, ProductStatusHistory
 from app.models.publish import PublishItem, PublishRun
 from app.models.settings import AppSetting
 from app.models.sku import Sku, SkuBatch, SkuSequence
+from app.models.vinted import (
+    VintedAccount,
+    VintedEvent,
+    VintedInvoice,
+    VintedOrder,
+    VintedOrderItem,
+    VintedSyncRun,
+)
 from app.models.xero import XeroConnection, XeroDocument
 
 #: Every mapped table name, in a stable order (handy for tests and health output).
@@ -62,6 +70,12 @@ MODEL_TABLES: tuple[str, ...] = (
     BackupRun.__tablename__,
     XeroConnection.__tablename__,
     XeroDocument.__tablename__,
+    VintedAccount.__tablename__,
+    VintedOrder.__tablename__,
+    VintedOrderItem.__tablename__,
+    VintedEvent.__tablename__,
+    VintedSyncRun.__tablename__,
+    VintedInvoice.__tablename__,
 )
 
 __all__ = [
@@ -93,6 +107,12 @@ __all__ = [
     "Sku",
     "SkuBatch",
     "SkuSequence",
+    "VintedAccount",
+    "VintedEvent",
+    "VintedInvoice",
+    "VintedOrder",
+    "VintedOrderItem",
+    "VintedSyncRun",
     "XeroConnection",
     "XeroDocument",
 ]

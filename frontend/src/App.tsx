@@ -8,6 +8,7 @@ import { PublishPage } from "./pages/PublishPage";
 import { ReviewQueuePage } from "./pages/ReviewQueuePage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SkuLabelsPage } from "./pages/SkuLabelsPage";
+import { VintedOrdersPage } from "./pages/VintedOrdersPage";
 
 export function App() {
   return (
@@ -21,6 +22,7 @@ export function App() {
           <Route path="publish" element={<PublishPage />} />
           <Route path="inventory" element={<InventoryPage />} />
           <Route path="finances" element={<FinancesPage />} />
+          <Route path="vinted" element={<VintedOrdersPage />} />
           <Route path="settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/review" replace />} />
         </Route>

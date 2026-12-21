@@ -1,0 +1,395 @@
+"""Vinted via Dotb: the account/order/event mirror and the invoicing ledger.
+
+Phase 1A is **read-only**: every row here is written by :mod:`app.services.vinted.sync` from
+the Dotb Public REST API v1 (or, for events, by the dormant webhook receiver), never by a
+write back to Vinted. Six tables:
+
+* :class:`VintedAccount` — one row per Vinted account Dotb reports (``GET /accounts``), with
+  the ``desktop`` / ``bridge`` connection state and the token's scopes.
+* :class:`VintedOrder` — one row per Dotb order (``GET /orders``), unique on the Dotb uuid.
+  Money is integer cents in the order's own currency (``payout_cents`` may be negative);
+  ``lifecycle_state`` is **our** derived money-cycle state (see
+  :class:`~app.db.enums.VintedOrderLifecycle`) and ``delivered_at`` / ``estimated_clear_at`` /
+  ``cleared_at`` / ``refunded_at`` / ``cancelled_at`` record when each transition happened.
+  ``withdrawn_at`` is reserved for Phase 2. ``raw`` keeps the last payload Dotb sent.
+* :class:`VintedOrderItem` — the order's line items, unique on the Dotb item id and upserted
+  in place (an item removed from the order is deleted). ``product_id`` links the local
+  product by SKU: re-derived whenever ``sku`` is non-blank, preserved when it is blank.
+* :class:`VintedEvent` — mirrored Dotb events (``GET /events`` or webhook deliveries),
+  deduplicated on the Dotb event id so both sources share one key. ``source`` is plain
+  ``String(16)``: ``POLL`` or ``WEBHOOK``.
+* :class:`VintedSyncRun` — one audit row per sync: window, counts, Dotb calls and errors.
+* :class:`VintedInvoice` — the Phase 1B invoicing ledger (invoices and credit notes),
+  created now so the schema is complete: unique ``invoice_number``, unique
+  ``(doc_type, sequence_number)`` and a CHECK that ``gross_cents = net_cents + vat_cents``.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+import sqlalchemy as sa
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.base import Base, utcnow
+from app.db.enums import (
+    SyncRunStatus,
+    SyncTrigger,
+    VintedEventStatus,
+    VintedInvoiceDocType,
+    VintedOrderLifecycle,
+    enum_type,
+)
+
+
+class VintedAccount(Base):
+    """One Vinted account Dotb reports for this token (``GET /accounts``)."""
+
+    __tablename__ = "vinted_accounts"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    #: Dotb's account uuid (unique — the natural key of every sync upsert).
+    dotb_account_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    login: Mapped[str | None] = mapped_column(sa.String(128))
+    #: Vinted's numeric account id.
+    vinted_id: Mapped[int | None] = mapped_column(sa.BigInteger)
+    country: Mapped[str | None] = mapped_column(sa.String(8))
+    #: ``desktop`` (Dotb Desktop profile) or ``bridge`` (the browser extension).
+    channel: Mapped[str | None] = mapped_column(sa.String(16))
+    #: ``desktop`` block: is the profile connected right now, and when was it last seen.
+    desktop_connected: Mapped[bool | None] = mapped_column(sa.Boolean)
+    desktop_last_seen_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    #: ``bridge`` block: is the extension live right now, and when was it last seen.
+    bridge_connected: Mapped[bool | None] = mapped_column(sa.Boolean)
+    bridge_last_seen_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    #: ``DOTB_API_SCOPES`` at the time of the sync (informational — what the token can read).
+    token_scopes: Mapped[str | None] = mapped_column(sa.Text)
+    first_seen_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    last_synced_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    raw: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
+
+    orders: Mapped[list[VintedOrder]] = relationship(back_populates="account")
+
+    __table_args__ = (
+        sa.UniqueConstraint("dotb_account_id", name="uq_vinted_accounts_dotb_account_id"),
+        sa.Index("ix_vinted_accounts_login", "login"),
+    )
+
+
+class VintedOrder(Base):
+    """One Vinted order as Dotb mirrors it (``GET /orders``)."""
+
+    __tablename__ = "vinted_orders"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    #: Dotb's order uuid — the natural key every sync upsert (and ``GET /orders/{id}``) uses.
+    dotb_order_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    account_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("vinted_accounts.id", ondelete="SET NULL")
+    )
+    account_login: Mapped[str | None] = mapped_column(sa.String(128))
+    #: Buyer display fields (the full buyer block lives in ``raw``).
+    buyer_login: Mapped[str | None] = mapped_column(sa.String(128))
+    buyer_name: Mapped[str | None] = mapped_column(sa.String(255))
+    buyer_country_code: Mapped[str | None] = mapped_column(sa.String(8))
+    customer_id: Mapped[str | None] = mapped_column(sa.String(64))
+    title: Mapped[str | None] = mapped_column(sa.String(512))
+    #: Vinted's raw status and Dotb's normalized status, verbatim.
+    status: Mapped[str | None] = mapped_column(sa.String(32))
+    normalized_status: Mapped[str | None] = mapped_column(sa.String(32))
+    transaction_user_status: Mapped[str | None] = mapped_column(sa.String(64))
+    #: Our derived money-cycle state (the CHECK doubles as a typo guard).
+    lifecycle_state: Mapped[VintedOrderLifecycle] = mapped_column(
+        enum_type(VintedOrderLifecycle, "ck_vinted_orders_lifecycle_state"),
+        nullable=False,
+        default=VintedOrderLifecycle.IN_TRANSIT,
+        server_default=VintedOrderLifecycle.IN_TRANSIT.value,
+    )
+    order_date: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    status_updated_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    shipping_deadline_date: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    ready_for_pickup_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    #: The lifecycle transition timestamps. ``withdrawn_at`` is reserved for Phase 2.
+    delivered_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    estimated_clear_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    cleared_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    refunded_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    cancelled_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    withdrawn_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    # --- money (integer cents in ``currency``; ``payout_cents`` may be negative) ---- #
+    currency: Mapped[str | None] = mapped_column(sa.String(8))
+    original_price_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    subtotal_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    subtotal_vat_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    shipping_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    shipping_vat_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    service_fee_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    vat_rate: Mapped[str | None] = mapped_column(sa.String(16))
+    payout_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    gross_profit_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    total_cost_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    item_count: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    # --- identifiers --------------------------------------------------------------- #
+    #: Dotb's ``invoice_id`` on the order (not our own invoicing ledger).
+    dotb_invoice_id: Mapped[str | None] = mapped_column(sa.String(64))
+    vinted_order_uuid: Mapped[str | None] = mapped_column(sa.String(64))
+    vinted_transaction_id: Mapped[int | None] = mapped_column(sa.BigInteger)
+    vinted_conversation_uuid: Mapped[str | None] = mapped_column(sa.String(64))
+    vinted_conversation_id: Mapped[int | None] = mapped_column(sa.BigInteger)
+    # --- shipping / note ------------------------------------------------------------ #
+    carrier_name: Mapped[str | None] = mapped_column(sa.String(64))
+    tracking_code: Mapped[str | None] = mapped_column(sa.String(128))
+    tracking_url: Mapped[str | None] = mapped_column(sa.String(512))
+    shipping_label_url: Mapped[str | None] = mapped_column(sa.String(1024))
+    note: Mapped[str | None] = mapped_column(sa.String(500))
+    ship_name: Mapped[str | None] = mapped_column(sa.String(128))
+    ship_line1: Mapped[str | None] = mapped_column(sa.String(255))
+    ship_line2: Mapped[str | None] = mapped_column(sa.String(255))
+    ship_city: Mapped[str | None] = mapped_column(sa.String(128))
+    ship_postal_code: Mapped[str | None] = mapped_column(sa.String(32))
+    ship_country_code: Mapped[str | None] = mapped_column(sa.String(8))
+    #: The two timestamps the mirror carries — no redundant created_at/updated_at.
+    first_seen_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    last_synced_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    raw: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
+
+    account: Mapped[VintedAccount | None] = relationship(back_populates="orders")
+    items: Mapped[list[VintedOrderItem]] = relationship(
+        back_populates="order",
+        cascade="all, delete-orphan",
+        order_by="VintedOrderItem.id",
+    )
+
+    __table_args__ = (
+        sa.UniqueConstraint("dotb_order_id", name="uq_vinted_orders_dotb_order_id"),
+        sa.Index("ix_vinted_orders_account", "account_id"),
+        sa.Index("ix_vinted_orders_normalized_status", "normalized_status"),
+        sa.Index("ix_vinted_orders_lifecycle_state", "lifecycle_state"),
+        sa.Index("ix_vinted_orders_order_date", "order_date"),
+        sa.Index("ix_vinted_orders_estimated_clear_at", "estimated_clear_at"),
+    )
+
+
+class VintedOrderItem(Base):
+    """One line item of a Vinted order, linked to the local product by SKU."""
+
+    __tablename__ = "vinted_order_items"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    order_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("vinted_orders.id", ondelete="CASCADE"), nullable=False
+    )
+    #: Dotb's item uuid — the key the sync upserts on (items removed from the order go).
+    dotb_order_item_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    vinted_item_id: Mapped[str | None] = mapped_column(sa.String(64))
+    vinted_id: Mapped[int | None] = mapped_column(sa.BigInteger)
+    title: Mapped[str | None] = mapped_column(sa.String(512))
+    catalog_id: Mapped[int | None] = mapped_column(sa.BigInteger)
+    #: The SKU Dotb carries for the item; matched against ``products.sku_code``.
+    sku: Mapped[str | None] = mapped_column(sa.String(64))
+    #: Local product link: set from ``sku`` when non-blank, preserved when blank.
+    product_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("products.id", ondelete="SET NULL")
+    )
+    location: Mapped[str | None] = mapped_column(sa.String(64))
+    thumbnail_url: Mapped[str | None] = mapped_column(sa.String(1024))
+    supplier_link: Mapped[str | None] = mapped_column(sa.String(1024))
+    original_price_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    selling_price_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    purchase_price_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    currency: Mapped[str | None] = mapped_column(sa.String(8))
+    first_seen_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    last_synced_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+
+    order: Mapped[VintedOrder] = relationship(back_populates="items")
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "dotb_order_item_id", name="uq_vinted_order_items_dotb_order_item_id"
+        ),
+        sa.Index("ix_vinted_order_items_order", "order_id"),
+        sa.Index("ix_vinted_order_items_sku", "sku"),
+        sa.Index("ix_vinted_order_items_product", "product_id"),
+    )
+
+
+class VintedEvent(Base):
+    """One mirrored Dotb event (polled via ``GET /events`` or delivered by webhook)."""
+
+    __tablename__ = "vinted_events"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    #: Dotb's event id. Webhook deliveries use the body's ``id`` (falling back to the
+    #: ``webhook-id`` header) so both sources dedupe on the same key.
+    event_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    #: ``POLL`` or ``WEBHOOK`` — plain ``String(16)`` on purpose (not a CHECK enum).
+    source: Mapped[str] = mapped_column(
+        sa.String(16), nullable=False, default="POLL", server_default="POLL"
+    )
+    event_type: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    #: The Dotb order the event refers to, when one could be extracted (no FK: the event
+    #: can arrive before the order row exists).
+    dotb_order_id: Mapped[str | None] = mapped_column(sa.String(64))
+    #: Dotb's ``created_at`` for the event.
+    created_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    received_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    status: Mapped[VintedEventStatus] = mapped_column(
+        enum_type(VintedEventStatus, "ck_vinted_events_status"),
+        nullable=False,
+        default=VintedEventStatus.PENDING,
+        server_default=VintedEventStatus.PENDING.value,
+    )
+    attempts: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    error: Mapped[str | None] = mapped_column(sa.Text)
+    payload: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
+
+    __table_args__ = (
+        sa.UniqueConstraint("event_id", name="uq_vinted_events_event_id"),
+        sa.Index("ix_vinted_events_type", "event_type"),
+        sa.Index("ix_vinted_events_status", "status"),
+        sa.Index("ix_vinted_events_order", "dotb_order_id"),
+        sa.Index("ix_vinted_events_created_at", "created_at"),
+    )
+
+
+class VintedSyncRun(Base):
+    """One Vinted sync: window, counts, Dotb calls spent and any errors."""
+
+    __tablename__ = "vinted_sync_runs"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    trigger: Mapped[SyncTrigger] = mapped_column(
+        enum_type(SyncTrigger, "ck_vinted_sync_runs_trigger"),
+        nullable=False,
+        default=SyncTrigger.MANUAL,
+        server_default=SyncTrigger.MANUAL.value,
+    )
+    status: Mapped[SyncRunStatus] = mapped_column(
+        enum_type(SyncRunStatus, "ck_vinted_sync_runs_status"),
+        nullable=False,
+        default=SyncRunStatus.RUNNING,
+        server_default=SyncRunStatus.RUNNING.value,
+    )
+    window_start: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    window_end: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    accounts_synced: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    orders_fetched: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    orders_created: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    orders_upserted: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    items_upserted: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    items_removed: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    products_linked: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    events_fetched: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    events_processed: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    events_ignored: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    events_failed: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    orders_cleared: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    dotb_calls: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    errors: Mapped[list[str] | None] = mapped_column(sa.JSON)
+    started_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+
+    __table_args__ = (
+        sa.Index("ix_vinted_sync_runs_started_at", "started_at"),
+        sa.Index("ix_vinted_sync_runs_status", "status"),
+    )
+
+
+class VintedInvoice(Base):
+    """The Phase 1B invoicing ledger: one invoice or credit note (written from Phase 1B)."""
+
+    __tablename__ = "vinted_invoices"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    #: The order the document explains (kept if the order row is later removed).
+    order_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("vinted_orders.id", ondelete="SET NULL")
+    )
+    #: The human-facing number, e.g. ``VIN-0001`` — unique across both doc types.
+    invoice_number: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    doc_type: Mapped[VintedInvoiceDocType] = mapped_column(
+        enum_type(VintedInvoiceDocType, "ck_vinted_invoices_doc_type"),
+        nullable=False,
+        default=VintedInvoiceDocType.INVOICE,
+        server_default=VintedInvoiceDocType.INVOICE.value,
+    )
+    #: The per-doc-type counter value (unique within its doc type).
+    sequence_number: Mapped[int | None] = mapped_column(sa.Integer)
+    issued_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    currency: Mapped[str] = mapped_column(
+        sa.String(8), nullable=False, default="GBP", server_default="GBP"
+    )
+    net_cents: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    vat_cents: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    gross_cents: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    #: The VAT rate applied, as printed on the document (``20``, ``0``, …).
+    vat_rate: Mapped[str | None] = mapped_column(sa.String(16))
+    #: Snapshots of the seller identity and buyer/order at issue time.
+    seller_snapshot: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
+    buyer_snapshot: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime, nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+    order: Mapped[VintedOrder | None] = relationship()
+
+    __table_args__ = (
+        sa.UniqueConstraint("invoice_number", name="uq_vinted_invoices_invoice_number"),
+        sa.UniqueConstraint(
+            "doc_type", "sequence_number", name="uq_vinted_invoices_doc_sequence"
+        ),
+        sa.CheckConstraint(
+            "gross_cents = net_cents + vat_cents", name="ck_vinted_invoices_gross_cents"
+        ),
+        sa.Index("ix_vinted_invoices_order", "order_id"),
+        sa.Index("ix_vinted_invoices_issued_at", "issued_at"),
+    )
+
+
+__all__ = [
+    "VintedAccount",
+    "VintedEvent",
+    "VintedInvoice",
+    "VintedOrder",
+    "VintedOrderItem",
+    "VintedSyncRun",
+]

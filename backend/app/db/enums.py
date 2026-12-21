@@ -268,3 +268,40 @@ class SyncChangeResolution(enum.StrEnum):
     PUSHED_TO_EBAY = "PUSHED_TO_EBAY"
     MARKED_ENDED = "MARKED_ENDED"
     AUTO_RESOLVED = "AUTO_RESOLVED"
+
+
+class VintedOrderLifecycle(enum.StrEnum):
+    """Where one Vinted order sits in the seller's money cycle.
+
+    ``IN_TRANSIT`` — paid, not delivered yet.
+    ``DELIVERED_HOLD`` — delivered/completed, inside the clear window
+    (``estimated_clear_at``): the payout has not landed yet.
+    ``CLEARED_AVAILABLE`` — the hold elapsed; the payout is available.
+    ``WITHDRAWN`` — reserved for Phase 2 (a manual withdrawal marker); no Dotb status
+    maps to it in Phase 1A.
+    ``RETURNED_REFUNDED`` — a return / refund is in progress or done.
+    ``CANCELLED`` — the order was cancelled.
+    """
+
+    IN_TRANSIT = "IN_TRANSIT"
+    DELIVERED_HOLD = "DELIVERED_HOLD"
+    CLEARED_AVAILABLE = "CLEARED_AVAILABLE"
+    WITHDRAWN = "WITHDRAWN"
+    RETURNED_REFUNDED = "RETURNED_REFUNDED"
+    CANCELLED = "CANCELLED"
+
+
+class VintedInvoiceDocType(enum.StrEnum):
+    """Which document a ``vinted_invoices`` row is (Phase 1B writes these)."""
+
+    INVOICE = "INVOICE"
+    CREDIT_NOTE = "CREDIT_NOTE"
+
+
+class VintedEventStatus(enum.StrEnum):
+    """Lifecycle of one mirrored Dotb event (polled or pushed by webhook)."""
+
+    PENDING = "PENDING"
+    PROCESSED = "PROCESSED"
+    IGNORED = "IGNORED"
+    FAILED = "FAILED"

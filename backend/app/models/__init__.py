@@ -28,6 +28,14 @@ from app.models.product import Product, ProductStatusHistory
 from app.models.publish import PublishItem, PublishRun
 from app.models.settings import AppSetting
 from app.models.sku import Sku, SkuBatch, SkuSequence
+from app.models.vinted import (
+    VintedAccount,
+    VintedEvent,
+    VintedInvoice,
+    VintedOrder,
+    VintedOrderItem,
+    VintedSyncRun,
+)
 from app.models.xero import XeroConnection, XeroDocument
 
 __all__ = [
@@ -55,6 +63,12 @@ __all__ = [
     "Sku",
     "SkuBatch",
     "SkuSequence",
+    "VintedAccount",
+    "VintedEvent",
+    "VintedInvoice",
+    "VintedOrder",
+    "VintedOrderItem",
+    "VintedSyncRun",
     "XeroConnection",
     "XeroDocument",
 ]

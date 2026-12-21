@@ -1,4 +1,4 @@
-"""Schema-level guarantees: 28 tables, WAL, foreign keys and the seeded defaults."""
+"""Schema-level guarantees: 34 tables, WAL, foreign keys and the seeded defaults."""
 
 from __future__ import annotations
 
@@ -34,6 +34,12 @@ EXPECTED_TABLES = {
     "sku_batches",
     "sku_sequences",
     "skus",
+    "vinted_accounts",
+    "vinted_events",
+    "vinted_invoices",
+    "vinted_order_items",
+    "vinted_orders",
+    "vinted_sync_runs",
     "xero_connections",
     "xero_documents",
 }
@@ -50,14 +56,16 @@ EXPECTED_SETTING_KEYS = {
     "ebay.sync_policy",
     "accounting.uk_vat",
     "accounting.xero_mapping",
+    "accounting.seller_identity",
+    "accounting.vinted_invoicing",
     "pricing.margin_defaults",
     "labels.defaults",
     "ingest.photos",
 }
 
 
-def test_model_registry_declares_twenty_eight_tables() -> None:
-    assert len(MODEL_TABLES) == 28
+def test_model_registry_declares_thirty_four_tables() -> None:
+    assert len(MODEL_TABLES) == 34
     assert set(MODEL_TABLES) == EXPECTED_TABLES
 
 
@@ -950,3 +958,229 @@ def test_finance_tx_composite_key_migration_round_trips(tmp_path) -> None:
     assert old_unique not in table_sql
     assert {natural, plain} | existing == set(indexes)
 
+
+
+def test_seeded_seller_identity_is_readable(engine) -> None:
+    """The 0018 seed must be exactly the document ``vinted_service`` falls back to (0 calls)."""
+    from app.db.base import get_session_factory
+    from app.models.settings import AppSetting
+    from app.services import vinted_service
+    from sqlalchemy import select
+
+    with get_session_factory()() as session:
+        row = session.execute(
+            select(AppSetting).where(AppSetting.key == "accounting.seller_identity")
+        ).scalar_one()
+
+    assert isinstance(row.value, dict)
+    assert row.value == vinted_service.default_seller_identity()
+    assert row.value["legal_name"] == ""
+    assert row.value["vat_registered"] is False
+    assert row.value["country_code"] == ""
+
+
+def test_seeded_vinted_invoicing_is_readable(engine) -> None:
+    """The 0018 seed must be exactly the document ``vinted_service`` falls back to (0 calls)."""
+    from app.db.base import get_session_factory
+    from app.models.settings import AppSetting
+    from app.services import vinted_service
+    from sqlalchemy import select
+
+    with get_session_factory()() as session:
+        row = session.execute(
+            select(AppSetting).where(AppSetting.key == "accounting.vinted_invoicing")
+        ).scalar_one()
+
+    assert isinstance(row.value, dict)
+    assert row.value == vinted_service.default_vinted_invoicing()
+    assert row.value["enabled"] is False
+    assert row.value["invoice_prefix"] == "VIN"
+    assert row.value["next_invoice_number"] == 1
+    assert row.value["issue_on"] == "CLEARED_AVAILABLE"
+
+
+def test_vinted_orders_lifecycle_check_rejects_unknown_states(engine) -> None:
+    """The CHECK constraint refuses a lifecycle value outside the six known states."""
+    insert = text(
+        "INSERT INTO vinted_orders "
+        "(dotb_order_id, lifecycle_state, item_count, first_seen_at, last_synced_at) "
+        "VALUES ('order-check', :state, 0, '2026-12-21 00:00:00', '2026-12-21 00:00:00')"
+    )
+
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(insert, {"state": "SHIPPED"})
+
+    with engine.begin() as connection:
+        connection.execute(insert, {"state": "DELIVERED_HOLD"})
+        connection.execute(text("DELETE FROM vinted_orders WHERE dotb_order_id = 'order-check'"))
+
+
+def test_vinted_invoices_guard_gross_and_uniqueness(engine) -> None:
+    """``gross_cents = net_cents + vat_cents`` and both unique keys are enforced."""
+    insert = text(
+        "INSERT INTO vinted_invoices "
+        "(invoice_number, doc_type, sequence_number, currency, net_cents, vat_cents, "
+        "gross_cents, created_at, updated_at) VALUES "
+        "(:number, :doc_type, :sequence, 'GBP', :net, :vat, :gross, "
+        "'2026-12-21 00:00:00', '2026-12-21 00:00:00')"
+    )
+
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                insert,
+                {
+                    "number": "VIN-BAD",
+                    "doc_type": "INVOICE",
+                    "sequence": 1,
+                    "net": 1000,
+                    "vat": 200,
+                    "gross": 999,
+                },
+            )
+
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                insert,
+                {
+                    "number": "VIN-OK",
+                    "doc_type": "NOT_A_DOC",
+                    "sequence": 2,
+                    "net": 1000,
+                    "vat": 200,
+                    "gross": 1200,
+                },
+            )
+
+    with engine.begin() as connection:
+        connection.execute(
+            insert,
+            {
+                "number": "VIN-OK",
+                "doc_type": "INVOICE",
+                "sequence": 1,
+                "net": 1000,
+                "vat": 200,
+                "gross": 1200,
+            },
+        )
+
+    # Same invoice_number again is refused.
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                insert,
+                {
+                    "number": "VIN-OK",
+                    "doc_type": "CREDIT_NOTE",
+                    "sequence": 1,
+                    "net": 1000,
+                    "vat": 200,
+                    "gross": 1200,
+                },
+            )
+
+    # Same (doc_type, sequence_number) with a different number is refused too.
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                insert,
+                {
+                    "number": "VIN-OTHER",
+                    "doc_type": "INVOICE",
+                    "sequence": 1,
+                    "net": 1000,
+                    "vat": 200,
+                    "gross": 1200,
+                },
+            )
+
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM vinted_invoices WHERE invoice_number = 'VIN-OK'"))
+
+
+def test_vinted_migration_round_trips(tmp_path) -> None:
+    """``0018`` must upgrade, downgrade cleanly and upgrade again on a fresh database."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "vinted.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    new_tables = {
+        "vinted_accounts",
+        "vinted_orders",
+        "vinted_order_items",
+        "vinted_events",
+        "vinted_sync_runs",
+        "vinted_invoices",
+    }
+    order_columns = {
+        "dotb_order_id",
+        "account_id",
+        "buyer_login",
+        "normalized_status",
+        "lifecycle_state",
+        "delivered_at",
+        "estimated_clear_at",
+        "cleared_at",
+        "withdrawn_at",
+        "payout_cents",
+        "item_count",
+        "first_seen_at",
+        "last_synced_at",
+        "raw",
+    }
+
+    def describe() -> tuple[set[str], set[str], set[str]]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                tables = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                columns: set[str] = set()
+                if "vinted_orders" in tables:
+                    columns = {
+                        row[1]
+                        for row in connection.exec_driver_sql(
+                            "PRAGMA table_info(vinted_orders)"
+                        )
+                    }
+                setting_keys = {
+                    row[0]
+                    for row in connection.exec_driver_sql("SELECT key FROM app_settings")
+                }
+        finally:
+            local.dispose()
+        return tables, columns, setting_keys
+
+    command.upgrade(config, "head")
+    tables, columns, setting_keys = describe()
+    assert new_tables <= tables
+    assert order_columns <= columns
+    assert {"accounting.seller_identity", "accounting.vinted_invoicing"} <= setting_keys
+
+    command.downgrade(config, "0017")
+    tables, columns, setting_keys = describe()
+    assert not (new_tables & tables)
+    assert not order_columns & columns
+    assert "accounting.seller_identity" not in setting_keys
+    assert "accounting.vinted_invoicing" not in setting_keys
+    assert "products" in tables
+
+    command.upgrade(config, "head")
+    tables, columns, setting_keys = describe()
+    assert new_tables <= tables
+    assert order_columns <= columns
+    assert {"accounting.seller_identity", "accounting.vinted_invoicing"} <= setting_keys

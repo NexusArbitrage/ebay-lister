@@ -288,6 +288,38 @@ class Settings(BaseSettings):
     #: Seconds per HTTP phase for Xero calls.
     xero_request_timeout_seconds: int = 30
 
+    # --- Vinted via Dotb Public REST API v1 (P2-12) — READ-ONLY in Phase 1A --- #
+    #: Dotb API token (dashboard → Settings → API tokens). Blank = dormant: the Vinted
+    #: section reports itself unconfigured and no Dotb call is ever made.
+    dotb_api_token: str = ""
+    dotb_api_base_url: str = "https://dotb.io/api/public/v1"
+    #: Standard Webhooks signing secret (``whsec_…``) for ``POST /vinted/webhooks/dotb``.
+    #: Blank keeps the receiver dormant (every delivery is refused before it is read).
+    dotb_webhook_secret: str = ""
+    #: Scopes granted to the token, informational (shown on the Vinted page). Phase 1A
+    #: only reads, so the default is the three read scopes it needs.
+    dotb_api_scopes: str = "accounts_read orders_read items_read"
+    #: Master gates for anything that would write to Vinted through Dotb. Both stay ``false``
+    #: in Phase 1A: every write method raises before the transport is touched.
+    vinted_write_enabled: bool = False
+    vinted_direct_publish_enabled: bool = False
+    #: Seconds per HTTP phase for Dotb calls.
+    vinted_request_timeout_seconds: int = 30
+    #: How far back a sync walks ``/orders`` (the window's start is this plus the overlap).
+    vinted_sync_lookback_days: int = 60
+    #: Extra days re-read before ``window_start`` so a late status change near the boundary
+    #: is never missed (the sync re-reads and the upsert is idempotent).
+    vinted_sync_overlap_days: int = 2
+    #: Days a delivered order stays ``DELIVERED_HOLD`` before it clears to
+    #: ``CLEARED_AVAILABLE`` (Vinted's payout window).
+    vinted_clear_hold_days: int = 14
+    #: Cap on per-order ``GET /orders/{id}`` refreshes in one sync (flow events, changed
+    #: statuses). Keeps a 60-day backfill inside the 60 requests/minute token budget.
+    vinted_max_order_refreshes: int = 50
+    #: Minutes between *background* Vinted syncs. ``0`` — the default — keeps the app
+    #: pull-only: Dotb is read when the operator presses Sync, never on a timer.
+    vinted_background_sync_minutes: int = 0
+
     @field_validator("app_log_level")
     @classmethod
     def _normalise_log_level(cls, value: str) -> str:
@@ -485,6 +517,31 @@ class Settings(BaseSettings):
     def _normalise_xero_push_status(cls, value: str) -> str:
         normalised = value.strip().upper()
         return normalised if normalised in ("AUTHORISED", "DRAFT") else "AUTHORISED"
+
+    @property
+    def dotb_configured(self) -> bool:
+        """``True`` when a Dotb API token is present."""
+        return bool(self.dotb_api_token.strip())
+
+    @property
+    def dotb_webhook_configured(self) -> bool:
+        """``True`` when the Standard Webhooks signing secret is present."""
+        return bool(self.dotb_webhook_secret.strip())
+
+    @property
+    def dotb_base_url(self) -> str:
+        """``DOTB_API_BASE_URL`` without a trailing slash (paths are appended)."""
+        return self.dotb_api_base_url.strip().rstrip("/")
+
+    @property
+    def vinted_scope_list(self) -> list[str]:
+        """``DOTB_API_SCOPES`` split into the list the Vinted page renders."""
+        return [scope for scope in self.dotb_api_scopes.replace(",", " ").split() if scope]
+
+    @property
+    def vinted_background_sync_enabled(self) -> bool:
+        """``True`` when polling is switched on *and* there is a Dotb token to poll with."""
+        return int(self.vinted_background_sync_minutes) > 0 and self.dotb_configured
 
 
 @lru_cache(maxsize=1)

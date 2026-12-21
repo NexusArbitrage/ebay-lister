@@ -1,0 +1,19 @@
+"""Vinted via the Dotb Public REST API v1 (roadmap P2-12) — READ-ONLY in Phase 1A.
+
+Modules:
+
+* :mod:`app.services.vinted.errors` — typed failures (all ``AppError`` subclasses, so the API
+  error envelope carries Dotb's own message);
+* :mod:`app.services.vinted.transport` — the IPv4-pinned ``httpx`` client factory;
+* :mod:`app.services.vinted.base` — the swappable :class:`VintedProvider` protocol (the four
+  read methods Phase 1A uses plus the ten write stubs, which all raise);
+* :mod:`app.services.vinted.signing` — Standard Webhooks HMAC-SHA256 signing/verification;
+* :mod:`app.services.vinted.dotb` — the Dotb HTTP client (metered, retrying on 429/5xx);
+* :mod:`app.services.vinted.factory` — the process-wide client singleton;
+* :mod:`app.services.vinted.mapper` — **pure** payload → row mapping and the lifecycle rule;
+* :mod:`app.services.vinted.sync` — ``sync_vinted``: accounts, orders, items, events, sweep.
+"""
+
+from __future__ import annotations
+
+__all__: list[str] = []

@@ -1,0 +1,318 @@
+"""Vinted service — **read-only** views over the mirror, plus the two settings seed documents.
+
+Phase 1A reads; nothing here talks to Dotb. The only Dotb call is ``POST /vinted/sync``, which
+goes through :func:`app.services.vinted.sync.sync_vinted`.
+
+The two constants below are the *default documents* for the settings rows migration ``0018``
+seeds (``accounting.seller_identity`` and ``accounting.vinted_invoicing``). Phase 1B adds the
+normalisers and the invoicing flows that consume them; until then they exist so the seed, the
+tests and the conftest reset share one contract.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, time
+from typing import Any
+
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings
+from app.core.exceptions import NotFoundError
+from app.db.enums import VintedEventStatus, VintedOrderLifecycle
+from app.models.vinted import (
+    VintedAccount,
+    VintedEvent,
+    VintedOrder,
+    VintedOrderItem,
+    VintedSyncRun,
+)
+
+#: ``app_settings`` key holding the seller identity printed on Vinted invoices (migration 0018).
+SELLER_IDENTITY_KEY = "accounting.seller_identity"
+SELLER_IDENTITY_DESCRIPTION = (
+    "Seller identity printed on Vinted invoices: legal/trading name, address, VAT and "
+    "company numbers."
+)
+#: ``app_settings`` key holding the Vinted invoicing switches and counters (migration 0018).
+VINTED_INVOICING_KEY = "accounting.vinted_invoicing"
+VINTED_INVOICING_DESCRIPTION = (
+    "Vinted invoicing settings: switch, invoice/credit-note prefixes and counters, VAT rate "
+    "and when a document is issued."
+)
+
+#: The longest ``q`` search string the service will look at (a LIKE guard, not a limit).
+MAX_QUERY_CHARS = 120
+
+#: How many events one order drawer shows at most.
+MAX_ORDER_EVENTS = 200
+
+
+def default_seller_identity() -> dict[str, Any]:
+    """A fresh copy of the seeded ``accounting.seller_identity`` document (all blank)."""
+    return {
+        "legal_name": "",
+        "trading_name": "",
+        "address_line1": "",
+        "address_line2": "",
+        "city": "",
+        "postal_code": "",
+        "country_code": "",
+        "email": "",
+        "phone": "",
+        "vat_registered": False,
+        "vat_number": "",
+        "company_number": "",
+    }
+
+
+def default_vinted_invoicing() -> dict[str, Any]:
+    """A fresh copy of the seeded ``accounting.vinted_invoicing`` document (off by default)."""
+    return {
+        "enabled": False,
+        "invoice_prefix": "VIN",
+        "next_invoice_number": 1,
+        "credit_note_prefix": "VCN",
+        "next_credit_note_number": 1,
+        "vat_rate_pct": 0.0,
+        "issue_on": "CLEARED_AVAILABLE",
+        "notes": "",
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class OrderPageView:
+    """One page of mirrored orders plus the total matching the filters."""
+
+    items: tuple[VintedOrder, ...]
+    total: int
+    limit: int
+    offset: int
+
+
+@dataclass(frozen=True, slots=True)
+class OrderDetailView:
+    """One order with its items and the events recorded against it."""
+
+    order: VintedOrder
+    items: tuple[VintedOrderItem, ...]
+    events: tuple[VintedEvent, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class EventPageView:
+    """One page of mirrored events plus the total matching the filters."""
+
+    items: tuple[VintedEvent, ...]
+    total: int
+    limit: int
+    offset: int
+
+
+@dataclass(frozen=True, slots=True)
+class VintedOverview:
+    """The Vinted page's status strip: configuration, counts and the last sync run."""
+
+    configured: bool
+    webhook_configured: bool
+    write_enabled: bool
+    direct_publish_enabled: bool
+    base_url: str
+    scopes: tuple[str, ...]
+    accounts: int
+    orders: int
+    by_lifecycle: dict[str, int]
+    events: int
+    events_pending: int
+    last_run: VintedSyncRun | None
+
+
+def list_accounts(db: Session) -> list[VintedAccount]:
+    """Every mirrored Vinted account, ordered by login (0 Dotb calls)."""
+    return list(
+        db.scalars(select(VintedAccount).order_by(VintedAccount.login, VintedAccount.id))
+    )
+
+
+def list_orders(
+    db: Session,
+    *,
+    lifecycle_state: VintedOrderLifecycle | None = None,
+    status: str | None = None,
+    account_id: str | None = None,
+    from_date: date | None = None,
+    to_date: date | None = None,
+    q: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> OrderPageView:
+    """One page of mirrored orders, newest first, with the filters the page offers."""
+    conditions = []
+    if lifecycle_state is not None:
+        conditions.append(VintedOrder.lifecycle_state == lifecycle_state)
+    normalized = (status or "").strip().lower()
+    if normalized:
+        conditions.append(func.lower(VintedOrder.normalized_status) == normalized)
+    account_uuid = (account_id or "").strip()
+    if account_uuid:
+        conditions.append(
+            VintedOrder.account_id.in_(
+                select(VintedAccount.id).where(VintedAccount.dotb_account_id == account_uuid)
+            )
+        )
+    if from_date is not None:
+        conditions.append(VintedOrder.order_date >= datetime.combine(from_date, time.min))
+    if to_date is not None:
+        conditions.append(VintedOrder.order_date <= datetime.combine(to_date, time.max))
+    search = (q or "").strip()[:MAX_QUERY_CHARS]
+    if search:
+        pattern = f"%{search}%"
+        conditions.append(
+            or_(
+                VintedOrder.buyer_login.ilike(pattern),
+                VintedOrder.buyer_name.ilike(pattern),
+                VintedOrder.title.ilike(pattern),
+                VintedOrder.dotb_order_id.ilike(pattern),
+                VintedOrder.items.any(VintedOrderItem.sku.ilike(pattern)),
+            )
+        )
+
+    total = int(
+        db.scalar(select(func.count()).select_from(VintedOrder).where(*conditions)) or 0
+    )
+    statement = (
+        select(VintedOrder)
+        .where(*conditions)
+        .order_by(VintedOrder.order_date.desc().nullslast(), VintedOrder.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return OrderPageView(
+        items=tuple(db.scalars(statement)),
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+def get_order_detail(db: Session, dotb_order_id: str) -> OrderDetailView:
+    """One order with its items and events; ``NotFoundError`` when it was never synced."""
+    order = db.scalar(
+        select(VintedOrder).where(VintedOrder.dotb_order_id == dotb_order_id.strip())
+    )
+    if order is None:
+        raise NotFoundError(
+            f"Vinted order {dotb_order_id!r} is not in the mirror. Run a sync first.",
+            details={"dotb_order_id": dotb_order_id},
+        )
+    items = tuple(
+        db.scalars(
+            select(VintedOrderItem)
+            .where(VintedOrderItem.order_id == order.id)
+            .order_by(VintedOrderItem.id)
+        )
+    )
+    events = tuple(
+        db.scalars(
+            select(VintedEvent)
+            .where(VintedEvent.dotb_order_id == order.dotb_order_id)
+            .order_by(VintedEvent.created_at.desc().nullslast(), VintedEvent.id.desc())
+            .limit(MAX_ORDER_EVENTS)
+        )
+    )
+    return OrderDetailView(order=order, items=items, events=events)
+
+
+def list_events(
+    db: Session,
+    *,
+    status: VintedEventStatus | None = None,
+    event_type: str | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> EventPageView:
+    """One page of mirrored events, newest first (0 Dotb calls)."""
+    conditions = []
+    if status is not None:
+        conditions.append(VintedEvent.status == status)
+    wanted_type = (event_type or "").strip()
+    if wanted_type:
+        conditions.append(VintedEvent.event_type == wanted_type)
+    total = int(db.scalar(select(func.count()).select_from(VintedEvent).where(*conditions)) or 0)
+    statement = (
+        select(VintedEvent)
+        .where(*conditions)
+        .order_by(VintedEvent.created_at.desc().nullslast(), VintedEvent.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return EventPageView(
+        items=tuple(db.scalars(statement)), total=total, limit=limit, offset=offset
+    )
+
+
+def latest_run(db: Session) -> VintedSyncRun | None:
+    """The most recent sync run (``None`` before the first sync)."""
+    return db.scalar(select(VintedSyncRun).order_by(VintedSyncRun.id.desc()).limit(1))
+
+
+def overview(db: Session, settings: Settings) -> VintedOverview:
+    """The status strip: configuration flags, mirror counts and the last run (0 calls)."""
+    lifecycle_counts = {
+        str(state): int(count)
+        for state, count in db.execute(
+            select(VintedOrder.lifecycle_state, func.count()).group_by(
+                VintedOrder.lifecycle_state
+            )
+        )
+    }
+    by_lifecycle = {state.value: 0 for state in VintedOrderLifecycle}
+    by_lifecycle.update({str(key): count for key, count in lifecycle_counts.items()})
+    accounts = int(db.scalar(select(func.count()).select_from(VintedAccount)) or 0)
+    orders = int(db.scalar(select(func.count()).select_from(VintedOrder)) or 0)
+    events = int(db.scalar(select(func.count()).select_from(VintedEvent)) or 0)
+    events_pending = int(
+        db.scalar(
+            select(func.count())
+            .select_from(VintedEvent)
+            .where(VintedEvent.status == VintedEventStatus.PENDING)
+        )
+        or 0
+    )
+    return VintedOverview(
+        configured=settings.dotb_configured,
+        webhook_configured=settings.dotb_webhook_configured,
+        write_enabled=bool(settings.vinted_write_enabled),
+        direct_publish_enabled=bool(settings.vinted_direct_publish_enabled),
+        base_url=settings.dotb_base_url,
+        scopes=tuple(settings.vinted_scope_list),
+        accounts=accounts,
+        orders=orders,
+        by_lifecycle=by_lifecycle,
+        events=events,
+        events_pending=events_pending,
+        last_run=latest_run(db),
+    )
+
+
+__all__ = [
+    "MAX_ORDER_EVENTS",
+    "MAX_QUERY_CHARS",
+    "SELLER_IDENTITY_DESCRIPTION",
+    "SELLER_IDENTITY_KEY",
+    "VINTED_INVOICING_DESCRIPTION",
+    "VINTED_INVOICING_KEY",
+    "EventPageView",
+    "OrderDetailView",
+    "OrderPageView",
+    "VintedOverview",
+    "default_seller_identity",
+    "default_vinted_invoicing",
+    "get_order_detail",
+    "latest_run",
+    "list_accounts",
+    "list_events",
+    "list_orders",
+    "overview",
+]
