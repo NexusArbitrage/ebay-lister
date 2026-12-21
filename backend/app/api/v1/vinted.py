@@ -1,6 +1,8 @@
-"""Vinted endpoints (via Dotb) — read-only mirror reads, one sync trigger and the webhook sink.
+"""Vinted endpoints (via Dotb) — the mirror reads, one sync trigger, the webhook sink and
+the local invoicing ledger (Phase 1B).
 
-Call costs are the contract (Phase 1A is READ-ONLY against Dotb):
+Call costs are the contract: **only** ``POST /vinted/sync`` reads Dotb. Everything else —
+including every Phase 1B invoicing write — makes **0 Dotb calls** and never touches Vinted:
 
 * ``GET /vinted/accounts``, ``GET /vinted/sync/status``, ``GET /vinted/orders``,
   ``GET /vinted/orders/{dotb_order_id}`` and ``GET /vinted/events`` — **0 Dotb calls**; they
@@ -11,10 +13,17 @@ Call costs are the contract (Phase 1A is READ-ONLY against Dotb):
 * ``POST /vinted/webhooks/dotb`` — the **dormant** Standard Webhooks receiver: it verifies the
   signature, stores the event once (``event_id`` from the body's ``id``, falling back to the
   ``webhook-id`` header, so polled and pushed events dedupe on one key) and answers 2xx. It
-  makes no Dotb call; the next sync processes what it stored.
+  makes no Dotb call; the next sync processes what it stored;
+* **Phase 1B (local invoicing, 0 Dotb calls):**
+  ``GET /vinted/invoices``, ``GET /vinted/invoices/{invoice_number}``,
+  ``GET /vinted/invoices/{invoice_number}/pdf``, ``POST /vinted/invoices/generate`` (due
+  invoices plus the credit notes owed for refunded or cancelled invoiced orders),
+  ``POST /vinted/invoices/{invoice_number}/credit-note`` and
+  ``PATCH /vinted/orders/{dotb_order_id}/items/{dotb_order_item_id}`` (the per-order VAT
+  override, 409 once the order has an invoice).
 
-There is deliberately **no** write route: every write method on the provider raises
-:class:`~app.services.vinted.errors.VintedWriteDisabledError`.
+There is deliberately **no** write route back to Vinted: every write method on the provider
+raises :class:`~app.services.vinted.errors.VintedWriteDisabledError`.
 """
 
 from __future__ import annotations
@@ -23,21 +32,32 @@ import json
 from datetime import date
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, Response
 from sqlalchemy import select
 
 from app.api.deps import DbSession, SettingsDep, VintedClientDep
 from app.core.exceptions import ValidationAppError
 from app.db.base import utcnow
-from app.db.enums import SyncTrigger, VintedEventStatus, VintedOrderLifecycle
+from app.db.enums import (
+    SyncTrigger,
+    VintedEventStatus,
+    VintedInvoiceDocType,
+    VintedOrderLifecycle,
+)
 from app.models.vinted import VintedEvent
 from app.schemas.vinted import (
     VintedAccountListResponse,
     VintedAccountRead,
     VintedEventListResponse,
     VintedEventRead,
+    VintedGenerateSkipRead,
+    VintedInvoiceGenerateRequest,
+    VintedInvoiceGenerateResponse,
+    VintedInvoiceListResponse,
+    VintedInvoiceRead,
     VintedOrderDetailResponse,
     VintedOrderItemRead,
+    VintedOrderItemVatUpdate,
     VintedOrderListResponse,
     VintedOrderRead,
     VintedSyncRequest,
@@ -47,7 +67,9 @@ from app.schemas.vinted import (
     VintedWebhookAck,
 )
 from app.services import vinted_service
+from app.services.vinted import invoicing
 from app.services.vinted.errors import VintedWebhookNotConfiguredError
+from app.services.vinted.invoice_pdf import invoice_filename, render_invoice_pdf
 from app.services.vinted.mapper import clean_text, extract_order_id_from_event, parse_datetime
 from app.services.vinted.signing import (
     WEBHOOK_ID_HEADER,
@@ -80,6 +102,8 @@ def _sync_response(outcome: SyncOutcome) -> VintedSyncResponse:
         events_ignored=outcome.events_ignored,
         events_failed=outcome.events_failed,
         orders_cleared=outcome.orders_cleared,
+        invoices_issued=outcome.invoices_issued,
+        credit_notes_issued=outcome.credit_notes_issued,
         errors=list(outcome.errors),
         started_at=outcome.started_at,
         finished_at=outcome.finished_at,
@@ -122,6 +146,9 @@ def vinted_sync_status(db: DbSession, settings: SettingsDep) -> VintedSyncStatus
         last_run=(
             VintedSyncRunRead.model_validate(view.last_run) if view.last_run is not None else None
         ),
+        invoices=view.invoices,
+        credit_notes=view.credit_notes,
+        invoicing_enabled=view.invoicing_enabled,
     )
 
 
@@ -190,15 +217,31 @@ def list_vinted_orders(
 @router.get(
     "/vinted/orders/{dotb_order_id}",
     response_model=VintedOrderDetailResponse,
-    summary="One mirrored Vinted order with its items and events (0 Dotb calls)",
+    summary="One mirrored Vinted order with its items, events and documents (0 Dotb calls)",
     responses={404: {"description": "Unknown order id (run a sync first)"}},
 )
 def vinted_order_detail(dotb_order_id: str, db: DbSession) -> VintedOrderDetailResponse:
     detail = vinted_service.get_order_detail(db, dotb_order_id)
+    config = invoicing.load_invoicing_settings(db)
+    items = [
+        VintedOrderItemRead.model_validate(item).model_copy(
+            update={"resolved_vat_treatment": resolved}
+        )
+        for item, resolved in invoicing.item_resolutions(db, detail.items)
+    ]
+    invoice = invoicing.invoice_for_order(db, int(detail.order.id))
+    credit_note = (
+        invoicing.credit_note_for_invoice(db, int(invoice.id)) if invoice is not None else None
+    )
     return VintedOrderDetailResponse(
         order=VintedOrderRead.model_validate(detail.order),
-        items=[VintedOrderItemRead.model_validate(item) for item in detail.items],
+        items=items,
         events=[VintedEventRead.model_validate(event) for event in detail.events],
+        invoice=VintedInvoiceRead.model_validate(invoice) if invoice is not None else None,
+        credit_note=(
+            VintedInvoiceRead.model_validate(credit_note) if credit_note is not None else None
+        ),
+        vat_review_hold=invoicing.order_held_for_vat_review(detail.items, config),
     )
 
 
@@ -290,6 +333,150 @@ async def receive_dotb_webhook(
     )
     db.commit()
     return VintedWebhookAck(status="accepted", event_id=event_id, event_type=event_type)
+
+
+# --------------------------------------------------------------------------- #
+# Phase 1B — the local invoicing ledger (every route below makes 0 Dotb calls)
+# --------------------------------------------------------------------------- #
+@router.get(
+    "/vinted/invoices",
+    response_model=VintedInvoiceListResponse,
+    summary="Issued Vinted invoices and credit notes, newest first (0 Dotb calls)",
+)
+def list_vinted_invoices(
+    db: DbSession,
+    doc_type: VintedInvoiceDocType | None = None,
+    dotb_order_id: str | None = Query(default=None, description="Dotb order uuid"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> VintedInvoiceListResponse:
+    page = invoicing.list_invoices(
+        db, doc_type=doc_type, dotb_order_id=dotb_order_id, limit=limit, offset=offset
+    )
+    return VintedInvoiceListResponse(
+        items=[VintedInvoiceRead.model_validate(invoice) for invoice in page.items],
+        total=page.total,
+        limit=page.limit,
+        offset=page.offset,
+    )
+
+
+@router.get(
+    "/vinted/invoices/{invoice_number}",
+    response_model=VintedInvoiceRead,
+    summary="One issued Vinted document with its frozen lines (0 Dotb calls)",
+    responses={404: {"description": "Unknown invoice number"}},
+)
+def vinted_invoice_detail(invoice_number: str, db: DbSession) -> VintedInvoiceRead:
+    return VintedInvoiceRead.model_validate(invoicing.get_invoice(db, invoice_number))
+
+
+@router.get(
+    "/vinted/invoices/{invoice_number}/pdf",
+    response_class=Response,
+    summary="Download one issued document as PDF (0 Dotb calls)",
+    responses={
+        200: {"content": {"application/pdf": {}}},
+        404: {"description": "Unknown invoice number"},
+    },
+)
+def vinted_invoice_pdf(invoice_number: str, db: DbSession) -> Response:
+    """Render the stored snapshot — never live settings — so a reprint is identical."""
+    invoice = invoicing.get_invoice(db, invoice_number)
+    content = render_invoice_pdf(
+        invoice,
+        related_invoice_number=invoicing.related_invoice_number(db, invoice),
+    )
+    return Response(
+        content=content,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{invoice_filename(invoice)}"'
+        },
+    )
+
+
+@router.post(
+    "/vinted/invoices/generate",
+    response_model=VintedInvoiceGenerateResponse,
+    summary="Issue the due Vinted invoices and credit notes (local ledger, 0 Dotb calls)",
+    responses={
+        409: {"description": "The invoicing switch is off"},
+        422: {"description": "The request body is invalid"},
+    },
+)
+def generate_vinted_invoices(
+    db: DbSession, payload: VintedInvoiceGenerateRequest | None = None
+) -> VintedInvoiceGenerateResponse:
+    """Issue every due invoice (or just ``dotb_order_ids``) and report the skipped orders.
+
+    Invoiced orders that have since been refunded or cancelled get their one linked credit
+    note from the same run and are reported under ``credit_notes``.
+    """
+    request = payload or VintedInvoiceGenerateRequest()
+    outcome = invoicing.generate_invoices(
+        db,
+        include_unlinked=request.include_unlinked,
+        dotb_order_ids=request.dotb_order_ids,
+    )
+    db.commit()
+    for document in (*outcome.invoices, *outcome.credit_notes):
+        db.refresh(document)
+    return VintedInvoiceGenerateResponse(
+        issued=[VintedInvoiceRead.model_validate(invoice) for invoice in outcome.invoices],
+        credit_notes=[
+            VintedInvoiceRead.model_validate(credit_note)
+            for credit_note in outcome.credit_notes
+        ],
+        skipped=[
+            VintedGenerateSkipRead(dotb_order_id=skip.dotb_order_id, reason=skip.reason)
+            for skip in outcome.skipped
+        ],
+    )
+
+
+@router.post(
+    "/vinted/invoices/{invoice_number}/credit-note",
+    response_model=VintedInvoiceRead,
+    summary="Issue the credit note for an invoice (local ledger only, 0 Dotb calls)",
+    responses={
+        404: {"description": "Unknown invoice number"},
+        409: {"description": "Already credited, or the document is not an invoice"},
+    },
+)
+def credit_vinted_invoice(invoice_number: str, db: DbSession) -> VintedInvoiceRead:
+    credit_note = invoicing.issue_credit_note(db, invoice_number)
+    db.commit()
+    db.refresh(credit_note)
+    return VintedInvoiceRead.model_validate(credit_note)
+
+
+@router.patch(
+    "/vinted/orders/{dotb_order_id}/items/{dotb_order_item_id}",
+    response_model=VintedOrderItemRead,
+    summary="Set (or clear) one Vinted item's VAT treatment override (0 Dotb calls)",
+    responses={
+        404: {"description": "Unknown order or item (run a sync first)"},
+        409: {"description": "The order already has an invoice — its snapshot is immutable"},
+    },
+)
+def update_vinted_order_item(
+    dotb_order_id: str,
+    dotb_order_item_id: str,
+    payload: VintedOrderItemVatUpdate,
+    db: DbSession,
+) -> VintedOrderItemRead:
+    item, resolved = invoicing.set_item_vat_treatment(
+        db,
+        dotb_order_id=dotb_order_id,
+        dotb_order_item_id=dotb_order_item_id,
+        treatment=payload.vat_treatment_override,
+    )
+    db.commit()
+    db.refresh(item)
+    return VintedOrderItemRead.model_validate(item).model_copy(
+        update={"resolved_vat_treatment": resolved}
+    )
 
 
 __all__ = ["router"]

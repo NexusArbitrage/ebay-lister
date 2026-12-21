@@ -20,8 +20,11 @@ write back to Vinted. Six tables:
   ``String(16)``: ``POLL`` or ``WEBHOOK``.
 * :class:`VintedSyncRun` — one audit row per sync: window, counts, Dotb calls and errors.
 * :class:`VintedInvoice` — the Phase 1B invoicing ledger (invoices and credit notes),
-  created now so the schema is complete: unique ``invoice_number``, unique
-  ``(doc_type, sequence_number)`` and a CHECK that ``gross_cents = net_cents + vat_cents``.
+  created in ``0018``: unique ``invoice_number``, unique ``(doc_type, sequence_number)`` and a
+  CHECK that ``gross_cents = net_cents + vat_cents`` (no non-negative CHECK — a credit note's
+  amounts are negated). Migration ``0019`` adds ``tax_point_date``, ``related_invoice_id``,
+  the ``lines`` / ``vat_breakdown`` snapshots, the frozen ``notes`` footer and the unique
+  ``(order_id, doc_type)`` index.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from app.db.enums import (
     VintedEventStatus,
     VintedInvoiceDocType,
     VintedOrderLifecycle,
+    VintedVatTreatment,
     enum_type,
 )
 
@@ -201,6 +205,11 @@ class VintedOrderItem(Base):
     selling_price_cents: Mapped[int | None] = mapped_column(sa.Integer)
     purchase_price_cents: Mapped[int | None] = mapped_column(sa.Integer)
     currency: Mapped[str | None] = mapped_column(sa.String(8))
+    #: Per-order VAT override (migration 0019): ``STANDARD`` / ``ZERO`` or ``NULL`` = inherit.
+    #: Locked once the order has an invoice — the document snapshots the treatment it used.
+    vat_treatment_override: Mapped[VintedVatTreatment | None] = mapped_column(
+        enum_type(VintedVatTreatment, "ck_vinted_order_items_vat_treatment"), nullable=True
+    )
     first_seen_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
     last_synced_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
 
@@ -314,6 +323,14 @@ class VintedSyncRun(Base):
     orders_cleared: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
+    #: Invoices auto-issued by this run (migration 0019; 0 Dotb calls).
+    invoices_issued: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    #: Credit notes auto-issued by this run for refunded/cancelled invoiced orders (0019).
+    credit_notes_issued: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
     dotb_calls: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
@@ -348,9 +365,14 @@ class VintedInvoice(Base):
     #: The per-doc-type counter value (unique within its doc type).
     sequence_number: Mapped[int | None] = mapped_column(sa.Integer)
     issued_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    #: The HMRC tax point (migration 0019): ``NULL`` until Phase 2 populates it from the
+    #: payment/refund settlement — under UK VAT Cash Accounting it is the payment date, and
+    #: the PDF prints the cash-accounting wording while this is empty.
+    tax_point_date: Mapped[datetime | None] = mapped_column(sa.DateTime)
     currency: Mapped[str] = mapped_column(
         sa.String(8), nullable=False, default="GBP", server_default="GBP"
     )
+    #: All three may be negative on a ``CREDIT_NOTE`` (0018 placed no non-negative CHECK).
     net_cents: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
@@ -360,8 +382,20 @@ class VintedInvoice(Base):
     gross_cents: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
-    #: The VAT rate applied, as printed on the document (``20``, ``0``, …).
+    #: The VAT rate(s) printed on the document: ``"20"``, ``"0"`` or ``"MIXED"``.
     vat_rate: Mapped[str | None] = mapped_column(sa.String(16))
+    #: The invoice a ``CREDIT_NOTE`` cancels (migration 0019); ``NULL`` on an invoice.
+    related_invoice_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("vinted_invoices.id", ondelete="SET NULL")
+    )
+    #: Snapshot of the lines at issue time (migration 0019): identity, treatment, rate and
+    #: the apportioned integer-cent amounts, so the document can be reprinted unchanged.
+    lines: Mapped[list[dict[str, Any]] | None] = mapped_column(sa.JSON)
+    #: Snapshot of the per-rate totals printed in the VAT breakdown (migration 0019).
+    vat_breakdown: Mapped[list[dict[str, Any]] | None] = mapped_column(sa.JSON)
+    #: The footer note frozen at issue time (migration 0019) — a credit note copies its
+    #: invoice's snapshot, so a later settings edit never rewrites an issued document.
+    notes: Mapped[str | None] = mapped_column(sa.Text)
     #: Snapshots of the seller identity and buyer/order at issue time.
     seller_snapshot: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
     buyer_snapshot: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
@@ -371,6 +405,7 @@ class VintedInvoice(Base):
     )
 
     order: Mapped[VintedOrder | None] = relationship()
+    related_invoice: Mapped[VintedInvoice | None] = relationship(remote_side="VintedInvoice.id")
 
     __table_args__ = (
         sa.UniqueConstraint("invoice_number", name="uq_vinted_invoices_invoice_number"),
@@ -380,8 +415,12 @@ class VintedInvoice(Base):
         sa.CheckConstraint(
             "gross_cents = net_cents + vat_cents", name="ck_vinted_invoices_gross_cents"
         ),
+        #: One document of each type per order (migration 0019): an order is invoiced once and
+        #: its invoice is credited at most once. Multiple ``NULL`` order ids stay legal.
+        sa.Index("uq_vinted_invoices_order_doc", "order_id", "doc_type", unique=True),
         sa.Index("ix_vinted_invoices_order", "order_id"),
         sa.Index("ix_vinted_invoices_issued_at", "issued_at"),
+        sa.Index("ix_vinted_invoices_related", "related_invoice_id"),
     )
 
 

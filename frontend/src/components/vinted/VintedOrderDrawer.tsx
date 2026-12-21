@@ -1,8 +1,10 @@
 /**
- * The Vinted order drawer: one order, its items and its events, all from the local mirror.
+ * The Vinted order drawer: one order, its items, its events and its invoices.
  *
- * Opening it costs **0 Dotb calls** — there is no button here that spends one (Phase 1A is
- * read-only; the Sync button on the page is the only route that reads Dotb).
+ * Opening it costs **0 Dotb calls** — and so does everything inside it. Phase 1B adds the
+ * local invoicing ledger: "Issue invoice", "Issue credit note", the PDF links and the
+ * per-item VAT treatment override all write SQLite only (the Sync button on the page is
+ * still the only route that reads Dotb, and nothing is ever written back to Vinted).
  */
 
 import { useEffect, useState } from "react";
@@ -10,13 +12,41 @@ import type { ReactNode } from "react";
 
 import { ApiError } from "../../api/client";
 import { vintedApi } from "../../api/endpoints";
-import type { VintedOrderDetail, VintedOrderItem } from "../../api/types";
+import type {
+  VintedOrderDetail,
+  VintedOrderItem,
+  VintedVatTreatment,
+} from "../../api/types";
 import { formatMoney } from "../review/reviewOptions";
 import { lifecycleHint, lifecycleLabel, lifecycleTone } from "./lifecycleStyles";
 
 interface VintedOrderDrawerProps {
   orderId: string | null;
   onClose: () => void;
+}
+
+/** What the generate endpoint's machine skip reasons mean, in words. */
+const SKIP_REASON_LABELS: Record<string, string> = {
+  already_invoiced: "this order already has an invoice",
+  not_ready: "the order is not delivered or cleared yet",
+  refunded: "the order is returned or cancelled",
+  payout_missing: "Dotb carries no payout for the order",
+  no_items: "the order has no items (issue it with include_unlinked)",
+  vat_review: "an item is unlinked with no VAT treatment — set one below",
+  unknown_order: "the order is not in the mirror",
+};
+
+/** The three choices of the per-item VAT override ("" = inherit). */
+const VAT_OPTIONS: { value: VintedVatTreatment | ""; label: string }[] = [
+  { value: "", label: "Inherit" },
+  { value: "STANDARD", label: "Standard 20%" },
+  { value: "ZERO", label: "Zero-rated 0%" },
+];
+
+function vatTreatmentLabel(value: string | null): string {
+  if (value === "ZERO") return "Zero-rated";
+  if (value === "STANDARD") return "Standard";
+  return "—";
 }
 
 function errorMessage(error: unknown): string {
@@ -26,6 +56,22 @@ function errorMessage(error: unknown): string {
 
 function formatDateTime(value: string | null): string {
   return value ? new Date(value).toLocaleString() : "—";
+}
+
+/**
+ * UK VAT Cash Accounting: the tax point is the payment (or refund) date, not the print date.
+ * Until Phase 2 records the settlement the drawer and the PDF print this wording instead.
+ */
+const TAX_POINT_ROWS = {
+  invoice: { fallback: "On receipt of payment (UK VAT Cash Accounting)", label: "Invoice date" },
+  creditNote: {
+    fallback: "On refund / adjustment (UK VAT Cash Accounting)",
+    label: "Credit note date",
+  },
+} as const;
+
+function taxPointText(value: string | null, fallback: string): string {
+  return value ? formatDateTime(value) : fallback;
 }
 
 function Line({
@@ -63,7 +109,20 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-function ItemRow({ item, currency }: { item: VintedOrderItem; currency: string }) {
+function ItemRow({
+  item,
+  currency,
+  locked,
+  busy,
+  onVatChange,
+}: {
+  item: VintedOrderItem;
+  currency: string;
+  locked: boolean;
+  busy: boolean;
+  onVatChange: (treatment: VintedVatTreatment | null) => void;
+}) {
+  const resolved = item.resolved_vat_treatment;
   return (
     <div className="flex items-start gap-3 border-b border-slate-100 py-2 last:border-b-0">
       {item.thumbnail_url ? (
@@ -96,6 +155,43 @@ function ItemRow({ item, currency }: { item: VintedOrderItem; currency: string }
           {item.location ? <span>loc {item.location}</span> : null}
           {item.vinted_id !== null ? <span>vinted #{item.vinted_id}</span> : null}
         </div>
+        <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+          <label className="flex items-center gap-1">
+            <span>VAT</span>
+            <select
+              value={item.vat_treatment_override ?? ""}
+              disabled={locked || busy}
+              title={
+                locked
+                  ? "Locked: the order's invoice already snapshots this line"
+                  : "Per-order VAT treatment override (local only, 0 Dotb calls)"
+              }
+              onChange={(event) =>
+                onVatChange(
+                  event.target.value === "" ? null : (event.target.value as VintedVatTreatment),
+                )
+              }
+              className="rounded border border-slate-300 bg-white px-1 py-0.5 text-[11px] text-slate-700 disabled:bg-slate-100 disabled:text-slate-400"
+            >
+              {VAT_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <span
+            className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+              resolved === "ZERO"
+                ? "bg-emerald-50 text-emerald-700"
+                : "bg-slate-100 text-slate-600"
+            }`}
+            title="What an invoice would print for this line right now"
+          >
+            {vatTreatmentLabel(resolved)}
+          </span>
+          {locked ? <span className="text-slate-400">locked (invoiced)</span> : null}
+        </div>
       </div>
       <div className="shrink-0 text-right text-[11px] tabular-nums text-slate-600">
         <div className="font-semibold text-slate-800">
@@ -111,19 +207,147 @@ function ItemRow({ item, currency }: { item: VintedOrderItem; currency: string }
   );
 }
 
+function InvoiceSection({
+  detail,
+  busy,
+  message,
+  onIssue,
+  onCredit,
+}: {
+  detail: VintedOrderDetail;
+  busy: boolean;
+  message: { tone: "ok" | "error"; text: string } | null;
+  onIssue: () => void;
+  onCredit: () => void;
+}) {
+  const invoice = detail.invoice;
+  const creditNote = detail.credit_note;
+  const linkClass =
+    "rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50";
+  const primaryClass =
+    "rounded-md bg-brand-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-brand-700 disabled:opacity-50";
+  return (
+    <Section title="Invoice (local ledger, 0 Dotb calls)">
+      {detail.vat_review_hold ? (
+        <p className="mb-2 rounded-lg bg-amber-50 px-2 py-1 text-[11px] text-amber-800">
+          Held for VAT review: an unlinked item has no override and no zero-rated catalog
+          match. Pick a treatment below, then issue the invoice.
+        </p>
+      ) : null}
+      {invoice ? (
+        <div className="flex flex-col gap-1.5">
+          <Line label="Invoice" value={invoice.invoice_number} />
+          <Line label={TAX_POINT_ROWS.invoice.label} value={formatDateTime(invoice.issued_at)} />
+          <Line
+            label="VAT rate"
+            value={invoice.vat_rate ? `${invoice.vat_rate}${invoice.vat_rate === "MIXED" ? "" : "%"}` : "—"}
+          />
+          <Line
+            label="Net · VAT · gross"
+            value={`${formatMoney(invoice.net_cents, invoice.currency)} · ${formatMoney(
+              invoice.vat_cents,
+              invoice.currency,
+            )} · ${formatMoney(invoice.gross_cents, invoice.currency)}`}
+          />
+          <Line
+            label="Tax point"
+            value={taxPointText(invoice.tax_point_date, TAX_POINT_ROWS.invoice.fallback)}
+          />
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <a
+              href={vintedApi.invoicePdfUrl(invoice.invoice_number)}
+              target="_blank"
+              rel="noreferrer"
+              className={linkClass}
+            >
+              Open invoice PDF
+            </a>
+            {creditNote ? null : (
+              <button type="button" onClick={onCredit} disabled={busy} className={linkClass}>
+                {busy ? "Working…" : "Issue credit note"}
+              </button>
+            )}
+          </div>
+          {creditNote ? (
+            <div className="mt-1 rounded-lg border border-slate-200 p-2">
+              <Line label="Credit note" value={creditNote.invoice_number} />
+              <Line
+                label={TAX_POINT_ROWS.creditNote.label}
+                value={formatDateTime(creditNote.issued_at)}
+              />
+              <Line
+                label="Tax point"
+                value={taxPointText(
+                  creditNote.tax_point_date,
+                  TAX_POINT_ROWS.creditNote.fallback,
+                )}
+              />
+              <Line
+                label="Credited gross"
+                value={formatMoney(creditNote.gross_cents, creditNote.currency)}
+                tone="text-rose-700"
+              />
+              <div className="mt-1">
+                <a
+                  href={vintedApi.invoicePdfUrl(creditNote.invoice_number)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={linkClass}
+                >
+                  Open credit note PDF
+                </a>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          <p className="text-[11px] text-slate-500">
+            No invoice has been issued for this order yet. Issuing writes the local ledger
+            only — nothing is sent to Vinted or Dotb.
+          </p>
+          <div>
+            <button type="button" onClick={onIssue} disabled={busy} className={primaryClass}>
+              {busy ? "Working…" : "Issue invoice"}
+            </button>
+          </div>
+        </div>
+      )}
+      {message ? (
+        <p
+          className={`mt-2 rounded-lg px-2 py-1 text-[11px] ${
+            message.tone === "ok"
+              ? "bg-emerald-50 text-emerald-700"
+              : "bg-amber-50 text-amber-800"
+          }`}
+        >
+          {message.text}
+        </p>
+      ) : null}
+    </Section>
+  );
+}
+
 export function VintedOrderDrawer({ orderId, onClose }: VintedOrderDrawerProps) {
   const [detail, setDetail] = useState<VintedOrderDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [actionMessage, setActionMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(
+    null,
+  );
+  const [reloadToken, setReloadToken] = useState(0);
+
+  // A different order starts clean; a reload of the same one keeps what is on screen.
+  useEffect(() => {
+    setDetail(null);
+    setActionMessage(null);
+    setError(null);
+  }, [orderId]);
 
   useEffect(() => {
-    setError(null);
-    if (orderId === null) {
-      setDetail(null);
-      return;
-    }
+    if (orderId === null) return;
     let active = true;
-    setDetail(null);
     setLoading(true);
     vintedApi
       .order(orderId)
@@ -139,12 +363,74 @@ export function VintedOrderDrawer({ orderId, onClose }: VintedOrderDrawerProps) 
     return () => {
       active = false;
     };
-  }, [orderId]);
+  }, [orderId, reloadToken]);
 
   if (orderId === null) return null;
 
   const order = detail?.order;
   const currency = order?.currency ?? "GBP";
+  const reload = () => setReloadToken((token) => token + 1);
+
+  const issueInvoice = async () => {
+    setBusy(true);
+    setActionMessage(null);
+    try {
+      const outcome = await vintedApi.generateInvoices({ dotb_order_ids: [orderId] });
+      if (outcome.issued.length > 0) {
+        setActionMessage({ tone: "ok", text: `Issued ${outcome.issued[0].invoice_number}.` });
+      } else if (outcome.credit_notes.length > 0) {
+        setActionMessage({
+          tone: "ok",
+          text: `Issued credit note ${outcome.credit_notes[0].invoice_number}.`,
+        });
+      } else {
+        const reason = outcome.skipped[0]?.reason ?? "unknown_order";
+        setActionMessage({
+          tone: "error",
+          text: `Not issued: ${SKIP_REASON_LABELS[reason] ?? reason}.`,
+        });
+      }
+      reload();
+    } catch (failure) {
+      setActionMessage({ tone: "error", text: errorMessage(failure) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const issueCreditNote = async () => {
+    const invoiceNumber = detail?.invoice?.invoice_number;
+    if (!invoiceNumber) return;
+    setBusy(true);
+    setActionMessage(null);
+    try {
+      const creditNote = await vintedApi.creditInvoice(invoiceNumber);
+      setActionMessage({ tone: "ok", text: `Issued credit note ${creditNote.invoice_number}.` });
+      reload();
+    } catch (failure) {
+      setActionMessage({ tone: "error", text: errorMessage(failure) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const changeVat = async (itemId: string, treatment: VintedVatTreatment | null) => {
+    setBusy(true);
+    setActionMessage(null);
+    try {
+      const updated = await vintedApi.setItemVatTreatment(orderId, itemId, treatment);
+      const resolved = updated.resolved_vat_treatment === "ZERO" ? "zero-rated" : "standard";
+      setActionMessage({
+        tone: "ok",
+        text: `VAT treatment for ${updated.sku ?? updated.title ?? "item"} is now ${resolved}.`,
+      });
+      reload();
+    } catch (failure) {
+      setActionMessage({ tone: "error", text: errorMessage(failure) });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <div
@@ -304,12 +590,29 @@ export function VintedOrderDrawer({ orderId, onClose }: VintedOrderDrawerProps) 
               </Section>
             </div>
 
+            <InvoiceSection
+              detail={detail}
+              busy={busy}
+              message={actionMessage}
+              onIssue={() => void issueInvoice()}
+              onCredit={() => void issueCreditNote()}
+            />
+
             <Section title={`Items (${detail.items.length})`}>
               {detail.items.length === 0 ? (
                 <p className="text-[11px] text-slate-500">No items were included in this order.</p>
               ) : (
                 detail.items.map((item) => (
-                  <ItemRow key={item.dotb_order_item_id} item={item} currency={currency} />
+                  <ItemRow
+                    key={item.dotb_order_item_id}
+                    item={item}
+                    currency={currency}
+                    locked={detail.invoice !== null}
+                    busy={busy}
+                    onVatChange={(treatment) =>
+                      void changeVat(item.dotb_order_item_id, treatment)
+                    }
+                  />
                 ))
               )}
             </Section>

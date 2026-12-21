@@ -362,9 +362,10 @@ def get_review_queue(
 def update_product(product_id: int, payload: ProductUpdate, db: DbSession) -> ProductDetail:
     """Apply a partial edit and return the refreshed draft.
 
-    ``storage_bin`` and ``product_code`` are editable in *any* status — including after the
-    item is published (plan A3) — because a shelf position changes without the listing
-    changing. ``notes`` (the "Notes for AI" field) is editable on ``DRAFT``, ``APPROVED``
+    ``storage_bin``, ``product_code`` and ``vat_treatment`` are editable in *any* status —
+    including after the item is published (plan A3) — because a shelf position (or the VAT
+    treatment printed on a future Vinted invoice) changes without the listing changing.
+    ``notes`` (the "Notes for AI" field) is editable on ``DRAFT``, ``APPROVED``
     and ``PUBLISH_FAILED`` only; on a published/sold/ended/archived item it is frozen and
     returns ``409 PRODUCT_NOTES_LOCKED``. Copy fields are checked against the same
     guardrails the generator enforces; a rejected edit changes nothing and returns

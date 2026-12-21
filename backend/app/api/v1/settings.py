@@ -49,6 +49,14 @@ EDITABLE_SETTINGS = frozenset(
         # zero-rated order overrides, the Verified flag and the two opt-in COGS accounts).
         # Seeded by migration 0016; pushes stay blocked until Verified is ticked.
         "accounting.xero_mapping",
+        # The Vinted seller identity printed on invoices (migration 0018, backfilled by 0019):
+        # legal/trading name, address, VAT/company numbers and the place of registration.
+        "accounting.seller_identity",
+        # The Vinted invoicing document (migration 0018, backfilled by 0019): the switch, the
+        # invoice/credit-note prefixes and counters, the VAT rate, when a document is issued,
+        # the zero-rated catalog ids and the two hold/auto-issue switches. Editing these
+        # issues local documents only — 0 Dotb calls.
+        "accounting.vinted_invoicing",
     }
 )
 

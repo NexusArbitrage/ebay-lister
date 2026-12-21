@@ -14,7 +14,13 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
-from app.db.enums import AiGenerationStatus, AiTrigger, ProductStatus, StatusActor
+from app.db.enums import (
+    AiGenerationStatus,
+    AiTrigger,
+    ProductStatus,
+    StatusActor,
+    VintedVatTreatment,
+)
 from app.schemas.common import BinStr, UtcDatetime
 from app.schemas.photo import PhotoRead
 
@@ -102,6 +108,9 @@ class ProductRead(BaseModel):
     postage_cost_cents: int | None = None
     #: Promoted Listings ad rate override (``None`` = account default, ``0`` = opt out).
     ad_rate_pct: float | None = None
+    #: VAT treatment printed on a Vinted invoice for this product (``None`` = inherit the
+    #: zero-rated catalog list, then standard). Local only, never sent to eBay.
+    vat_treatment: VintedVatTreatment | None = None
     currency: str = "GBP"
     quantity: int = 1
 
@@ -176,6 +185,10 @@ class ProductUpdate(BaseModel):
     #: default, ``0`` opts the item out, ``2.0..100.0`` (one decimal) promotes at that rate.
     #: Saved locally (0 eBay calls); a live listing's ad changes only via Apply/Remove.
     ad_rate_pct: float | None = None
+    #: VAT treatment for the Vinted invoice (``STANDARD`` / ``ZERO``, ``null`` = inherit).
+    #: Local only (0 eBay calls) and editable in *any* status — the invoice reads it at
+    #: issue time, and an already-issued document keeps its snapshot.
+    vat_treatment: VintedVatTreatment | None = None
     currency: CurrencyStr | None = None
     quantity: Annotated[int, Field(ge=1)] | None = None
 

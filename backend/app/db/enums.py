@@ -298,6 +298,20 @@ class VintedInvoiceDocType(enum.StrEnum):
     CREDIT_NOTE = "CREDIT_NOTE"
 
 
+class VintedVatTreatment(enum.StrEnum):
+    """How one Vinted line is treated for VAT on the invoice (Phase 1B, migration 0019).
+
+    ``STANDARD`` — UK standard rate (20% unless the invoicing settings say otherwise).
+    ``ZERO`` — zero-rated (0%): books, children's clothes and the other zero-rated lines an
+    owner puts in ``accounting.vinted_invoicing.zero_rated_catalog_ids`` or sets per product.
+    A blank/unknown stored value is treated as *unset* and resolves to ``STANDARD`` (fail
+    safe: never under-charge VAT by accident).
+    """
+
+    STANDARD = "STANDARD"
+    ZERO = "ZERO"
+
+
 class VintedEventStatus(enum.StrEnum):
     """Lifecycle of one mirrored Dotb event (polled or pushed by webhook)."""
 

@@ -39,6 +39,8 @@ import type {
   StorageTestResponse,
   SyncPolicy,
   VatSettings,
+  VintedInvoicingSettings,
+  VintedSellerIdentity,
   XeroAccountsResponse,
   XeroMapping,
   XeroMappingAccount,
@@ -80,6 +82,7 @@ type Action =
   | "promoted"
   | "sync-policy"
   | "vat"
+  | "vinted-invoicing"
   | "ensure-campaign"
   | "verify-campaign"
   | "xero-connect"
@@ -134,6 +137,66 @@ function vatSettingsFrom(value: unknown): VatSettings {
     flat_rate_pct: Number.isFinite(flat) ? Math.min(Math.max(flat, 0), 100) : 10,
     ebay_fees_include_vat: Boolean(stored.ebay_fees_include_vat ?? true),
   };
+}
+
+/** Normalise the stored `accounting.vinted_invoicing` document the way the backend does. */
+function vintedInvoicingFrom(value: unknown): VintedInvoicingSettings {
+  const stored =
+    value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const rate = Number(stored.vat_rate_pct);
+  const nextInvoice = Number(stored.next_invoice_number);
+  const nextCredit = Number(stored.next_credit_note_number);
+  const catalogs = Array.isArray(stored.zero_rated_catalog_ids)
+    ? stored.zero_rated_catalog_ids
+        .map((entry) => Number(entry))
+        .filter((entry) => Number.isFinite(entry) && entry > 0)
+    : [];
+  const issueOn = String(stored.issue_on ?? "CLEARED_AVAILABLE").toUpperCase();
+  return {
+    enabled: Boolean(stored.enabled ?? false),
+    invoice_prefix: String(stored.invoice_prefix ?? "VIN") || "VIN",
+    next_invoice_number: Number.isFinite(nextInvoice) && nextInvoice >= 1 ? Math.round(nextInvoice) : 1,
+    credit_note_prefix: String(stored.credit_note_prefix ?? "VCN") || "VCN",
+    next_credit_note_number:
+      Number.isFinite(nextCredit) && nextCredit >= 1 ? Math.round(nextCredit) : 1,
+    vat_rate_pct: Number.isFinite(rate) ? Math.min(Math.max(rate, 0), 100) : 0,
+    issue_on: issueOn === "DELIVERED_HOLD" ? "DELIVERED_HOLD" : "CLEARED_AVAILABLE",
+    notes: String(stored.notes ?? ""),
+    zero_rated_catalog_ids: Array.from(new Set(catalogs)),
+    auto_issue_on_sync: Boolean(stored.auto_issue_on_sync ?? false),
+    hold_unlinked_for_vat_review: Boolean(stored.hold_unlinked_for_vat_review ?? true),
+  };
+}
+
+/** Normalise the stored `accounting.seller_identity` document the way the backend does. */
+function vintedSellerFrom(value: unknown): VintedSellerIdentity {
+  const stored =
+    value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  const text = (key: string) => String(stored[key] ?? "").trim();
+  return {
+    legal_name: text("legal_name"),
+    trading_name: text("trading_name"),
+    address_line1: text("address_line1"),
+    address_line2: text("address_line2"),
+    city: text("city"),
+    postal_code: text("postal_code"),
+    country_code: text("country_code"),
+    email: text("email"),
+    phone: text("phone"),
+    vat_registered: Boolean(stored.vat_registered ?? false),
+    vat_number: text("vat_number"),
+    company_number: text("company_number"),
+    place_of_registration: text("place_of_registration"),
+  };
+}
+
+/** `"1234, 5678"` → `[1234, 5678]` (blanks and non-numbers dropped). */
+function catalogIdsFromText(raw: string): number[] {
+  const ids = raw
+    .split(/[,\s]+/)
+    .map((entry) => Number(entry.trim()))
+    .filter((entry) => Number.isFinite(entry) && entry > 0);
+  return Array.from(new Set(ids));
 }
 
 function Card({
@@ -342,6 +405,57 @@ function RuleToggle({
   );
 }
 
+/** One text field of the Vinted seller-identity document printed on invoices. */
+function SellerField({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <label className="grid gap-1 text-[11px] font-medium text-slate-500">
+      {label}
+      <input
+        type="text"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-800"
+      />
+    </label>
+  );
+}
+
+/** One boolean switch of the Vinted invoicing card. */
+function VintedToggle({
+  label,
+  hint,
+  checked,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <label className="flex items-center justify-between gap-3 border-b border-slate-100 py-1.5">
+      <span className="text-xs text-slate-600">
+        {label}
+        <span className="mt-0.5 block text-[11px] text-slate-400">{hint}</span>
+      </span>
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={(event) => onChange(event.target.checked)}
+        className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-200"
+      />
+    </label>
+  );
+}
+
 /** One editable parcel class in the postage card. */
 interface PostagePresetDraftRow {
   name: string;
@@ -532,6 +646,11 @@ export function SettingsPage() {
   const [syncPolicyDraft, setSyncPolicyDraft] = useState<SyncPolicy | null>(null);
   // The UK VAT assumptions (`accounting.uk_vat`), used by the Finances profit maths.
   const [vatDraft, setVatDraft] = useState<VatSettings | null>(null);
+  // The Vinted invoicing documents (0018, backfilled by 0019) — local ledger only.
+  const [vintedInvoicingDraft, setVintedInvoicingDraft] =
+    useState<VintedInvoicingSettings | null>(null);
+  const [vintedSellerDraft, setVintedSellerDraft] = useState<VintedSellerIdentity | null>(null);
+  const [vintedCatalogText, setVintedCatalogText] = useState("");
   // The Xero link (`GET /xero/status`, 0 calls): connection flags, scopes and the mapping.
   const [xeroStatus, setXeroStatus] = useState<XeroStatusResponse | null>(null);
   const [xeroMappingDraft, setXeroMappingDraft] = useState<XeroMapping | null>(null);
@@ -567,9 +686,19 @@ export function SettingsPage() {
         const postageEntry = settings.items.find((item) => item.key === "ebay.postage_presets");
         const syncPolicyEntry = settings.items.find((item) => item.key === "ebay.sync_policy");
         const vatEntry = settings.items.find((item) => item.key === "accounting.uk_vat");
+        const vintedInvoicingEntry = settings.items.find(
+          (item) => item.key === "accounting.vinted_invoicing",
+        );
+        const vintedSellerEntry = settings.items.find(
+          (item) => item.key === "accounting.seller_identity",
+        );
         setState({ status: "ready", config, stats, auth, policies, rules, defaults });
         setSyncPolicyDraft(syncPolicyFrom(syncPolicyEntry?.value));
         setVatDraft(vatSettingsFrom(vatEntry?.value));
+        const invoicingDraft = vintedInvoicingFrom(vintedInvoicingEntry?.value);
+        setVintedInvoicingDraft(invoicingDraft);
+        setVintedCatalogText(invoicingDraft.zero_rated_catalog_ids.join(", "));
+        setVintedSellerDraft(vintedSellerFrom(vintedSellerEntry?.value));
         setRuleDraft({ ...rules.rules });
         setBannedWords(
           Array.isArray(rules.rules.banned_words) ? rules.rules.banned_words.join(", ") : "",
@@ -711,6 +840,36 @@ export function SettingsPage() {
       const stored = vatSettingsFrom(saved.value);
       setVatDraft(stored);
       return `VAT settings saved — scheme ${stored.vat_scheme} (0 eBay calls). The Finances breakdown uses them immediately.`;
+    });
+
+  const updateVintedInvoicing = (patch: Partial<VintedInvoicingSettings>) =>
+    setVintedInvoicingDraft((current) => (current ? { ...current, ...patch } : current));
+
+  const updateVintedSeller = (patch: Partial<VintedSellerIdentity>) =>
+    setVintedSellerDraft((current) => (current ? { ...current, ...patch } : current));
+
+  const saveVintedInvoicing = () =>
+    runAction("vinted-invoicing", async () => {
+      if (!vintedInvoicingDraft || !vintedSellerDraft) {
+        return "The Vinted invoicing settings have not loaded yet.";
+      }
+      // The two counters ride along untouched — the issuer owns them.
+      const savedInvoicing = await settingsApi.update("accounting.vinted_invoicing", {
+        ...vintedInvoicingDraft,
+        zero_rated_catalog_ids: catalogIdsFromText(vintedCatalogText),
+      });
+      const stored = vintedInvoicingFrom(savedInvoicing.value);
+      setVintedInvoicingDraft(stored);
+      setVintedCatalogText(stored.zero_rated_catalog_ids.join(", "));
+      const savedSeller = await settingsApi.update("accounting.seller_identity", {
+        ...vintedSellerDraft,
+      });
+      setVintedSellerDraft(vintedSellerFrom(savedSeller.value));
+      const rate = stored.vat_rate_pct > 0 ? `${stored.vat_rate_pct}%` : "UK 20% fallback";
+      const next = `${stored.invoice_prefix}-${String(stored.next_invoice_number).padStart(4, "0")}`;
+      return stored.enabled
+        ? `Vinted invoicing saved — issuing ON (${rate}, next invoice ${next}). Local ledger only: 0 Dotb calls.`
+        : "Vinted invoicing saved — issuing is OFF; nothing is issued until the switch is on.";
     });
 
   const updateXeroMapping = (patch: Partial<XeroMapping>) =>
@@ -1659,6 +1818,239 @@ export function SettingsPage() {
             ) : null}
             {vatDraft ? <VatCardBody draft={vatDraft} auth={state.auth} onChange={updateVat} /> : (
               <p className="text-xs text-slate-500">Loading the VAT settings…</p>
+            )}
+          </Card>
+
+          <Card
+            title="Vinted invoicing (local ledger)"
+            description="The seller identity and the invoicing document printed on Vinted invoices. Issuing writes SQLite only — 0 Dotb calls, nothing is ever sent to Vinted. A registered seller left at 0% falls back to the UK 20% standard; a mixed-rate bundle prints MIXED with a per-rate breakdown."
+            actions={
+              <Button
+                label={action === "vinted-invoicing" ? "Saving…" : "Save invoicing settings"}
+                busy={action === "vinted-invoicing"}
+                tone="primary"
+                disabled={!vintedInvoicingDraft || !vintedSellerDraft}
+                onClick={() => void saveVintedInvoicing()}
+              />
+            }
+          >
+            {vintedInvoicingDraft && vintedSellerDraft ? (
+              <div className="grid gap-4">
+                <div className="grid gap-2">
+                  <div className="mb-1 flex flex-wrap gap-2">
+                    <Flag
+                      label={`issuing ${vintedInvoicingDraft.enabled ? "ON" : "OFF"}`}
+                      on={vintedInvoicingDraft.enabled}
+                    />
+                    <Flag
+                      label={`VAT ${
+                        vintedSellerDraft.vat_registered
+                          ? vintedInvoicingDraft.vat_rate_pct > 0
+                            ? `${vintedInvoicingDraft.vat_rate_pct}%`
+                            : "20% (fallback)"
+                          : "not registered"
+                      }`}
+                      on={vintedSellerDraft.vat_registered}
+                    />
+                    <Flag
+                      label={`hold unlinked ${
+                        vintedInvoicingDraft.hold_unlinked_for_vat_review ? "ON" : "OFF"
+                      }`}
+                      on={vintedInvoicingDraft.hold_unlinked_for_vat_review}
+                    />
+                  </div>
+                  <VintedToggle
+                    label="Issue invoices (the switch)"
+                    hint="Off: manual generate is refused (409) and the sync's auto-issue does nothing."
+                    checked={vintedInvoicingDraft.enabled}
+                    onChange={(value) => updateVintedInvoicing({ enabled: value })}
+                  />
+                  <VintedToggle
+                    label="Auto-issue on sync"
+                    hint="Issue every due invoice at the end of a sync (0 extra Dotb calls). Needs the switch above."
+                    checked={vintedInvoicingDraft.auto_issue_on_sync}
+                    onChange={(value) => updateVintedInvoicing({ auto_issue_on_sync: value })}
+                  />
+                  <VintedToggle
+                    label="Hold unlinked orders for VAT review"
+                    hint="An order with an unlinked item (no override, no catalog hit) — or no items at all — waits until a treatment is chosen."
+                    checked={vintedInvoicingDraft.hold_unlinked_for_vat_review}
+                    onChange={(value) =>
+                      updateVintedInvoicing({ hold_unlinked_for_vat_review: value })
+                    }
+                  />
+                  <label className="flex items-center justify-between gap-3 border-b border-slate-100 py-1.5">
+                    <span className="text-xs text-slate-600">
+                      Standard VAT rate %
+                      <span className="mt-0.5 block text-[11px] text-slate-400">
+                        0 = not configured: a VAT-registered seller falls back to 20%.
+                      </span>
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step={0.1}
+                      value={vintedInvoicingDraft.vat_rate_pct}
+                      onChange={(event) =>
+                        updateVintedInvoicing({ vat_rate_pct: Number(event.target.value) || 0 })
+                      }
+                      className="w-24 rounded border border-slate-300 px-2 py-1 text-right text-xs tabular-nums"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-3 border-b border-slate-100 py-1.5">
+                    <span className="text-xs text-slate-600">
+                      Issue when
+                      <span className="mt-0.5 block text-[11px] text-slate-400">
+                        The lifecycle threshold an order must reach before it is due.
+                      </span>
+                    </span>
+                    <select
+                      value={vintedInvoicingDraft.issue_on}
+                      onChange={(event) =>
+                        updateVintedInvoicing({
+                          issue_on: event.target.value as VintedInvoicingSettings["issue_on"],
+                        })
+                      }
+                      className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-800"
+                    >
+                      <option value="CLEARED_AVAILABLE">CLEARED_AVAILABLE (hold elapsed)</option>
+                      <option value="DELIVERED_HOLD">DELIVERED_HOLD (delivered)</option>
+                    </select>
+                  </label>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <SellerField
+                      label="Invoice prefix"
+                      value={vintedInvoicingDraft.invoice_prefix}
+                      onChange={(value) => updateVintedInvoicing({ invoice_prefix: value })}
+                    />
+                    <SellerField
+                      label="Credit-note prefix"
+                      value={vintedInvoicingDraft.credit_note_prefix}
+                      onChange={(value) => updateVintedInvoicing({ credit_note_prefix: value })}
+                    />
+                  </div>
+                  <Row
+                    label="Next invoice / credit note (issuer-owned)"
+                    value={`${vintedInvoicingDraft.invoice_prefix}-${String(
+                      vintedInvoicingDraft.next_invoice_number,
+                    ).padStart(4, "0")} / ${vintedInvoicingDraft.credit_note_prefix}-${String(
+                      vintedInvoicingDraft.next_credit_note_number,
+                    ).padStart(4, "0")}`}
+                  />
+                  <label className="grid gap-1 text-[11px] font-medium text-slate-500">
+                    Zero-rated Vinted catalog ids (comma separated)
+                    <input
+                      type="text"
+                      value={vintedCatalogText}
+                      onChange={(event) => setVintedCatalogText(event.target.value)}
+                      placeholder="1234, 5678"
+                      className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-800"
+                    />
+                    <span className="font-normal text-slate-400">
+                      The catalog tier of the VAT resolution: order-item override → product →
+                      this list → standard.
+                    </span>
+                  </label>
+                  <label className="grid gap-1 text-[11px] font-medium text-slate-500">
+                    Invoice notes (printed at the foot of the PDF)
+                    <textarea
+                      rows={2}
+                      value={vintedInvoicingDraft.notes}
+                      onChange={(event) => updateVintedInvoicing({ notes: event.target.value })}
+                      className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-800"
+                    />
+                  </label>
+                </div>
+                <div className="grid gap-2">
+                  <p className="text-xs font-semibold text-slate-700">
+                    Seller identity (printed on every invoice)
+                  </p>
+                  <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    <SellerField
+                      label="Legal name"
+                      value={vintedSellerDraft.legal_name}
+                      onChange={(value) => updateVintedSeller({ legal_name: value })}
+                    />
+                    <SellerField
+                      label="Trading name"
+                      value={vintedSellerDraft.trading_name}
+                      onChange={(value) => updateVintedSeller({ trading_name: value })}
+                    />
+                    <SellerField
+                      label="Company number"
+                      value={vintedSellerDraft.company_number}
+                      onChange={(value) => updateVintedSeller({ company_number: value })}
+                    />
+                    <SellerField
+                      label="Address line 1"
+                      value={vintedSellerDraft.address_line1}
+                      onChange={(value) => updateVintedSeller({ address_line1: value })}
+                    />
+                    <SellerField
+                      label="Address line 2"
+                      value={vintedSellerDraft.address_line2}
+                      onChange={(value) => updateVintedSeller({ address_line2: value })}
+                    />
+                    <SellerField
+                      label="City"
+                      value={vintedSellerDraft.city}
+                      onChange={(value) => updateVintedSeller({ city: value })}
+                    />
+                    <SellerField
+                      label="Postal code"
+                      value={vintedSellerDraft.postal_code}
+                      onChange={(value) => updateVintedSeller({ postal_code: value })}
+                    />
+                    <SellerField
+                      label="Country code"
+                      value={vintedSellerDraft.country_code}
+                      onChange={(value) => updateVintedSeller({ country_code: value })}
+                    />
+                    <SellerField
+                      label="Email"
+                      value={vintedSellerDraft.email}
+                      onChange={(value) => updateVintedSeller({ email: value })}
+                    />
+                    <SellerField
+                      label="Phone"
+                      value={vintedSellerDraft.phone}
+                      onChange={(value) => updateVintedSeller({ phone: value })}
+                    />
+                    <SellerField
+                      label="VAT number"
+                      value={vintedSellerDraft.vat_number}
+                      onChange={(value) => updateVintedSeller({ vat_number: value })}
+                    />
+                    <SellerField
+                      label="VAT place of registration"
+                      value={vintedSellerDraft.place_of_registration}
+                      onChange={(value) =>
+                        updateVintedSeller({ place_of_registration: value })
+                      }
+                    />
+                  </div>
+                  <label className="flex items-center justify-between gap-3 py-1.5">
+                    <span className="text-xs text-slate-600">
+                      VAT registered
+                      <span className="mt-0.5 block text-[11px] text-slate-400">
+                        Off: every line is charged at 0% (no VAT number is printed). On: the
+                        standard rate above applies to STANDARD lines.
+                      </span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={vintedSellerDraft.vat_registered}
+                      onChange={(event) =>
+                        updateVintedSeller({ vat_registered: event.target.checked })
+                      }
+                      className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-200"
+                    />
+                  </label>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">Loading the Vinted invoicing settings…</p>
             )}
           </Card>
 

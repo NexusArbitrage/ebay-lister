@@ -570,6 +570,28 @@ export function ListingEditor({
             </span>
           </label>
 
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            VAT treatment <span className="font-normal text-slate-400">(Vinted invoices)</span>
+            <select
+              value={form.vatTreatment}
+              disabled={busy}
+              onChange={(event) =>
+                onFormChange({
+                  vatTreatment: event.target.value as ListingForm["vatTreatment"],
+                })
+              }
+              className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
+            >
+              <option value="">Inherit (catalog rule, then standard)</option>
+              <option value="STANDARD">Standard rate (20%)</option>
+              <option value="ZERO">Zero-rated (0%)</option>
+            </select>
+            <span className="text-[11px] font-normal text-slate-400">
+              Printed on Vinted invoices only. Editable in any status; an invoice already
+              issued keeps the treatment it snapshotted. Local only (0 eBay calls).
+            </span>
+          </label>
+
         </div>
 
         <div className="mt-3">

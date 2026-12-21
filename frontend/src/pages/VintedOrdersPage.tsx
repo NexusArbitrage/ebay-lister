@@ -1,10 +1,11 @@
 /**
- * Vinted — mirrored orders, their money-cycle state and the Dotb sync (`/vinted`).
+ * Vinted — mirrored orders, their money-cycle state, the Dotb sync and the invoices (`/vinted`).
  *
- * Call budget is the contract of Phase 1A (read-only):
+ * Call budget is the contract:
  *
- * 1. **Everything on screen is free.** The status strip, the orders table, the filters and the
- *    order drawer are local reads of the mirror (0 Dotb calls).
+ * 1. **Everything on screen is free.** The status strip, the orders table, the filters, the
+ *    order drawer and everything in it — including issuing an invoice, a credit note or a VAT
+ *    override — are local reads/writes of SQLite (0 Dotb calls).
  * 2. **Sync is the one button that reads Dotb.** It mirrors accounts, orders, items and events
  *    and reports exactly how many Dotb calls it spent.
  * 3. **Nothing is written to Vinted.** `VINTED_WRITE_ENABLED=false` and
@@ -46,6 +47,7 @@ export function VintedOrdersPage() {
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [syncing, setSyncing] = useState(false);
+  const [invoicing, setInvoicing] = useState(false);
   const [openOrderId, setOpenOrderId] = useState<string | null>(null);
 
   // Debounce the free-text filter so typing does not refetch on every keystroke.
@@ -101,7 +103,9 @@ export function VintedOrdersPage() {
         text:
           `Mirrored ${outcome.orders_fetched} order(s) (${outcome.orders_created} new), ` +
           `${outcome.items_upserted} item(s), ${outcome.events_processed} event(s) processed, ` +
-          `${outcome.orders_cleared} cleared — ${outcome.dotb_calls} Dotb call(s).` +
+          `${outcome.orders_cleared} cleared, ${outcome.invoices_issued} invoice(s) and ` +
+          `${outcome.credit_notes_issued} credit note(s) issued — ` +
+          `${outcome.dotb_calls} Dotb call(s).` +
           (outcome.errors.length > 0 ? ` ${outcome.errors.join(" ")}` : ""),
       });
       reload();
@@ -112,6 +116,44 @@ export function VintedOrdersPage() {
     }
   };
 
+  // Local ledger only (0 Dotb calls): issues every due invoice and reports the skips.
+  const generateInvoices = async () => {
+    setInvoicing(true);
+    setMessage(null);
+    try {
+      const outcome = await vintedApi.generateInvoices({});
+      const issued = outcome.issued.map((invoice) => invoice.invoice_number);
+      const credited = outcome.credit_notes.map((invoice) => invoice.invoice_number);
+      const skipped = outcome.skipped.length;
+      const parts: string[] = [];
+      if (issued.length > 0) {
+        parts.push(`Issued ${issued.length} invoice(s): ${issued.join(", ")}.`);
+      }
+      if (credited.length > 0) {
+        parts.push(
+          `Credited ${credited.length} refunded or cancelled order(s): ${credited.join(", ")}.`,
+        );
+      }
+      if (parts.length === 0) {
+        parts.push("No invoice was due.");
+      }
+      if (skipped > 0) {
+        parts.push(
+          `${skipped} order(s) skipped — open an order to see why (VAT review, not ready…).`,
+        );
+      }
+      setMessage({
+        tone: issued.length > 0 || credited.length > 0 ? "ok" : "error",
+        text: parts.join(" "),
+      });
+      reload();
+    } catch (failure) {
+      setMessage({ tone: "error", text: errorMessage(failure) });
+    } finally {
+      setInvoicing(false);
+    }
+  };
+
   return (
     <>
       <PageHeader
@@ -119,14 +161,25 @@ export function VintedOrdersPage() {
         subtitle="Vinted orders mirrored from Dotb through a read-only API link: what is in transit, what is delivered and waiting to clear, and what has cleared. Reading this page spends nothing — only Sync Vinted talks to Dotb."
         badge="Orders & payouts"
         actions={
-          <button
-            type="button"
-            onClick={reload}
-            disabled={loading || syncing}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-          >
-            Refresh
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void generateInvoices()}
+              disabled={invoicing || syncing || loading}
+              title="Issue every due invoice into the local ledger — 0 Dotb calls"
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              {invoicing ? "Issuing…" : "Issue due invoices"}
+            </button>
+            <button
+              type="button"
+              onClick={reload}
+              disabled={loading || syncing}
+              className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              Refresh
+            </button>
+          </div>
         }
       />
 

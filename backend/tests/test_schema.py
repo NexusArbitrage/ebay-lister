@@ -1184,3 +1184,199 @@ def test_vinted_migration_round_trips(tmp_path) -> None:
     assert new_tables <= tables
     assert order_columns <= columns
     assert {"accounting.seller_identity", "accounting.vinted_invoicing"} <= setting_keys
+
+
+def test_vinted_0019_round_trips_and_backfills_settings(tmp_path) -> None:
+    """``0019`` adds the VAT/snapshot columns, backfills the settings and reverses cleanly."""
+    import json
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "vinted-0019.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    def columns(table: str) -> set[str]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                return {
+                    row[1]
+                    for row in connection.exec_driver_sql(f"PRAGMA table_info({table})")
+                }
+        finally:
+            local.dispose()
+
+    def indexes() -> set[str]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                return {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                    )
+                }
+        finally:
+            local.dispose()
+
+    def settings() -> dict[str, dict[str, object]]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                rows = connection.exec_driver_sql(
+                    "SELECT key, value FROM app_settings WHERE key IN "
+                    "('accounting.seller_identity', 'accounting.vinted_invoicing')"
+                ).fetchall()
+        finally:
+            local.dispose()
+        return {str(key): dict(json.loads(value)) for key, value in rows}
+
+    command.upgrade(config, "head")
+    assert "vat_treatment" in columns("products")
+    assert "vat_treatment_override" in columns("vinted_order_items")
+    assert {
+        "tax_point_date",
+        "related_invoice_id",
+        "lines",
+        "vat_breakdown",
+        "notes",
+    } <= columns("vinted_invoices")
+    assert {"invoices_issued", "credit_notes_issued"} <= columns("vinted_sync_runs")
+    assert "uq_vinted_invoices_order_doc" in indexes()
+    documents = settings()
+    assert documents["accounting.seller_identity"]["place_of_registration"] == ""
+    invoicing_doc = documents["accounting.vinted_invoicing"]
+    assert invoicing_doc["zero_rated_catalog_ids"] == []
+    assert invoicing_doc["auto_issue_on_sync"] is False
+    assert invoicing_doc["hold_unlinked_for_vat_review"] is True
+
+    # An owner edit must survive the merge-when-missing backfill and the downgrade.
+    local = create_engine(f"sqlite:///{db_path}")
+    try:
+        with local.begin() as connection:
+            seller = settings()["accounting.seller_identity"]
+            seller["legal_name"] = "Owner Edit Ltd"
+            connection.exec_driver_sql(
+                "UPDATE app_settings SET value = ? WHERE key = 'accounting.seller_identity'",
+                (json.dumps(seller),),
+            )
+    finally:
+        local.dispose()
+
+    command.downgrade(config, "0018")
+    assert "vat_treatment" not in columns("products")
+    assert "vat_treatment_override" not in columns("vinted_order_items")
+    assert "lines" not in columns("vinted_invoices")
+    assert "tax_point_date" not in columns("vinted_invoices")
+    assert "related_invoice_id" not in columns("vinted_invoices")
+    assert "vat_breakdown" not in columns("vinted_invoices")
+    assert "notes" not in columns("vinted_invoices")
+    assert "invoices_issued" not in columns("vinted_sync_runs")
+    assert "credit_notes_issued" not in columns("vinted_sync_runs")
+    assert "uq_vinted_invoices_order_doc" not in indexes()
+    downgraded = settings()
+    assert "place_of_registration" not in downgraded["accounting.seller_identity"]
+    assert downgraded["accounting.seller_identity"]["legal_name"] == "Owner Edit Ltd"
+    assert "zero_rated_catalog_ids" not in downgraded["accounting.vinted_invoicing"]
+    assert "auto_issue_on_sync" not in downgraded["accounting.vinted_invoicing"]
+    assert "hold_unlinked_for_vat_review" not in downgraded["accounting.vinted_invoicing"]
+    assert downgraded["accounting.vinted_invoicing"]["invoice_prefix"] == "VIN"
+
+    command.upgrade(config, "head")
+    assert "vat_treatment" in columns("products")
+    assert "notes" in columns("vinted_invoices")
+    assert "credit_notes_issued" in columns("vinted_sync_runs")
+    assert "uq_vinted_invoices_order_doc" in indexes()
+    upgraded = settings()
+    assert upgraded["accounting.seller_identity"]["legal_name"] == "Owner Edit Ltd"
+    assert "place_of_registration" in upgraded["accounting.seller_identity"]
+    assert upgraded["accounting.vinted_invoicing"]["hold_unlinked_for_vat_review"] is True
+
+
+
+def test_vinted_0019_guards_vat_treatments_and_allows_negative_credit_notes(engine) -> None:
+    """Unknown VAT treatments are refused; a negated credit note inserts (no ``>= 0`` CHECK)."""
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO skus (code, prefix, sequence_number, status, created_at) "
+                "VALUES ('SKU-9998', 'SKU', 9998, 'ASSIGNED', '2026-12-21 00:00:00')"
+            )
+        )
+        sku_id = int(
+            connection.execute(text("SELECT id FROM skus WHERE code = 'SKU-9998'")).scalar_one()
+        )
+
+    product_insert = text(
+        "INSERT INTO products (sku_id, sku_code, vat_treatment, created_at, updated_at) "
+        "VALUES (:sku, 'SKU-9998', :treatment, '2026-12-21 00:00:00', '2026-12-21 00:00:00')"
+    )
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(product_insert, {"sku": sku_id, "treatment": "NOPE"})
+    with engine.begin() as connection:
+        connection.execute(product_insert, {"sku": sku_id, "treatment": "ZERO"})
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO vinted_orders (dotb_order_id, item_count, first_seen_at, "
+                "last_synced_at) VALUES ('order-0019', 0, '2026-12-21 00:00:00', "
+                "'2026-12-21 00:00:00')"
+            )
+        )
+        order_id = int(
+            connection.execute(
+                text("SELECT id FROM vinted_orders WHERE dotb_order_id = 'order-0019'")
+            ).scalar_one()
+        )
+
+    item_insert = text(
+        "INSERT INTO vinted_order_items (order_id, dotb_order_item_id, "
+        "vat_treatment_override, first_seen_at, last_synced_at) VALUES "
+        "(:order, :item, :treatment, '2026-12-21 00:00:00', '2026-12-21 00:00:00')"
+    )
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                item_insert, {"order": order_id, "item": "item-bad", "treatment": "NOPE"}
+            )
+    with engine.begin() as connection:
+        connection.execute(
+            item_insert, {"order": order_id, "item": "item-bad", "treatment": "ZERO"}
+        )
+
+    invoice_insert = text(
+        "INSERT INTO vinted_invoices "
+        "(invoice_number, doc_type, sequence_number, currency, net_cents, vat_cents, "
+        "gross_cents, created_at, updated_at) VALUES "
+        "(:number, 'CREDIT_NOTE', :sequence, 'GBP', :net, :vat, :gross, "
+        "'2026-12-21 00:00:00', '2026-12-21 00:00:00')"
+    )
+    with engine.begin() as connection:
+        connection.execute(
+            invoice_insert,
+            {"number": "VCN-NEG", "sequence": 900, "net": -1000, "vat": -200, "gross": -1200},
+        )
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                invoice_insert,
+                {"number": "VCN-ODD", "sequence": 901, "net": -1000, "vat": -200, "gross": -1199},
+            )
+
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM vinted_invoices WHERE invoice_number = 'VCN-NEG'"))
+        connection.execute(
+            text("DELETE FROM vinted_order_items WHERE dotb_order_item_id = 'item-bad'")
+        )
+        connection.execute(text("DELETE FROM vinted_orders WHERE dotb_order_id = 'order-0019'"))
+        connection.execute(text("DELETE FROM products WHERE sku_code = 'SKU-9998'"))
+        connection.execute(text("DELETE FROM skus WHERE code = 'SKU-9998'"))
+

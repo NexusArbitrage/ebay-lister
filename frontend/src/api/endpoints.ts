@@ -121,12 +121,19 @@ import type {
   VintedAccountListResponse,
   VintedEventPage,
   VintedEventStatus,
+  VintedInvoice,
+  VintedInvoiceDocType,
+  VintedInvoiceGenerateRequest,
+  VintedInvoiceGenerateResponse,
+  VintedInvoiceListResponse,
   VintedOrderDetail,
+  VintedOrderItem,
   VintedOrderLifecycle,
   VintedOrderPage,
   VintedSyncRequest,
   VintedSyncResult,
   VintedSyncStatusResponse,
+  VintedVatTreatment,
 } from "./types";
 
 interface PageQuery {
@@ -1070,12 +1077,13 @@ export const xeroApi = {
 };
 
 /**
- * Vinted via Dotb (P2-12) — READ-ONLY in Phase 1A.
+ * Vinted via Dotb (P2-12) — the read-only mirror and the Phase 1B local invoicing ledger.
  *
- * `accounts`, `status`, `orders`, `order` and `events` are **0 Dotb calls** local reads of
- * the mirror. `sync` is the one route that reads Dotb (accounts, orders, one refresh per
- * new/changed order, events) and reports `dotb_calls`. There is no write helper: every
- * write method on the provider refuses while `VINTED_WRITE_ENABLED=false`.
+ * `accounts`, `status`, `orders`, `order`, `events` and every `invoices…` helper are
+ * **0 Dotb calls** local reads/writes of SQLite. `sync` is the one route that reads Dotb
+ * (accounts, orders, one refresh per new/changed order, events) and reports `dotb_calls`.
+ * There is still no write back to Vinted: every write method on the provider refuses while
+ * `VINTED_WRITE_ENABLED=false`.
  */
 export const vintedApi = {
   /** `GET /vinted/accounts` — mirrored Vinted accounts (0 calls). */
@@ -1160,5 +1168,71 @@ export const vintedApi = {
         offset,
       })}`,
       { signal },
+    ),
+
+  /** `GET /vinted/invoices` — issued invoices and credit notes, newest first (0 calls). */
+  invoices: (
+    {
+      docType,
+      orderId,
+      limit,
+      offset,
+      signal,
+    }: {
+      docType?: VintedInvoiceDocType;
+      orderId?: string;
+      limit?: number;
+      offset?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<VintedInvoiceListResponse> =>
+    request<VintedInvoiceListResponse>(
+      `/vinted/invoices${queryString({
+        doc_type: docType,
+        dotb_order_id: orderId,
+        limit,
+        offset,
+      })}`,
+      { signal },
+    ),
+
+  /** `GET /vinted/invoices/{invoice_number}` — one document with its frozen lines (0 calls). */
+  invoice: (invoiceNumber: string, signal?: AbortSignal): Promise<VintedInvoice> =>
+    request<VintedInvoice>(`/vinted/invoices/${encodeURIComponent(invoiceNumber)}`, {
+      signal,
+    }),
+
+  /** Absolute URL of `GET /vinted/invoices/{invoice_number}/pdf` (direct link, 0 calls). */
+  invoicePdfUrl: (invoiceNumber: string): string =>
+    `${API_BASE_URL}/vinted/invoices/${encodeURIComponent(invoiceNumber)}/pdf`,
+
+  /** `POST /vinted/invoices/generate` — issue the due invoices (local ledger, 0 calls). */
+  generateInvoices: (
+    payload: VintedInvoiceGenerateRequest = {},
+  ): Promise<VintedInvoiceGenerateResponse> =>
+    request<VintedInvoiceGenerateResponse>("/vinted/invoices/generate", {
+      method: "POST",
+      body: payload,
+    }),
+
+  /** `POST /vinted/invoices/{invoice_number}/credit-note` — credit one invoice (0 calls). */
+  creditInvoice: (invoiceNumber: string): Promise<VintedInvoice> =>
+    request<VintedInvoice>(
+      `/vinted/invoices/${encodeURIComponent(invoiceNumber)}/credit-note`,
+      { method: "POST" },
+    ),
+
+  /**
+   * `PATCH /vinted/orders/{order}/items/{item}` — set (or clear, with `null`) the line's
+   * VAT treatment override. A 409 once the order has an invoice (the snapshot is immutable).
+   */
+  setItemVatTreatment: (
+    orderId: string,
+    itemId: string,
+    treatment: VintedVatTreatment | null,
+  ): Promise<VintedOrderItem> =>
+    request<VintedOrderItem>(
+      `/vinted/orders/${encodeURIComponent(orderId)}/items/${encodeURIComponent(itemId)}`,
+      { method: "PATCH", body: { vat_treatment_override: treatment } },
     ),
 };

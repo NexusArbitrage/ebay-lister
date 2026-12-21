@@ -96,6 +96,64 @@ class VintedWriteDisabledError(VintedError):
         super().__init__(message, details=payload_details)
 
 
+class VintedInvoicingDisabledError(VintedError):
+    """The invoicing switch is off, so no document may be issued (409)."""
+
+    code = "VINTED_INVOICING_DISABLED"
+    status_code = 409
+    message = (
+        "Vinted invoicing is switched off. Enable 'accounting.vinted_invoicing' → enabled "
+        "before issuing invoices."
+    )
+
+
+class VintedOrderInvoicedError(VintedError):
+    """The order already has an invoice; its documents are immutable (409)."""
+
+    code = "VINTED_ORDER_INVOICED"
+    status_code = 409
+    message = "This Vinted order has already been invoiced."
+
+
+class VintedOrderNotIssuableError(VintedError):
+    """The order is not in a state an invoice may be issued for (409)."""
+
+    code = "VINTED_ORDER_NOT_ISSUABLE"
+    status_code = 409
+    message = "This Vinted order cannot be invoiced yet."
+
+    def __init__(self, reason: str, *, message: str | None = None) -> None:
+        self.reason = reason
+        super().__init__(message, details={"reason": reason})
+
+
+class VintedVatReviewHoldError(VintedError):
+    """The order is held for VAT review until every line's treatment is known (409)."""
+
+    code = "VINTED_VAT_REVIEW_HOLD"
+    status_code = 409
+    message = (
+        "This Vinted order is held for VAT review: an unlinked item has no treatment "
+        "override and no zero-rated catalog match."
+    )
+
+
+class VintedCreditNoteExistsError(VintedError):
+    """The invoice has already been credited; a second credit note is refused (409)."""
+
+    code = "VINTED_CREDIT_NOTE_EXISTS"
+    status_code = 409
+    message = "This invoice has already been credited."
+
+
+class VintedCreditNoteNotAllowedError(VintedError):
+    """A credit note was requested for a document that is not an invoice (409)."""
+
+    code = "VINTED_CREDIT_NOTE_NOT_ALLOWED"
+    status_code = 409
+    message = "Only an invoice can be credited — this document is already a credit note."
+
+
 class VintedWebhookNotConfiguredError(VintedError):
     """``DOTB_WEBHOOK_SECRET`` is blank — the receiver stays dormant (422)."""
 
@@ -149,9 +207,15 @@ class VintedApiError(VintedError):
 __all__ = [
     "VintedApiError",
     "VintedAuthError",
+    "VintedCreditNoteExistsError",
+    "VintedCreditNoteNotAllowedError",
     "VintedError",
+    "VintedInvoicingDisabledError",
     "VintedNotConfiguredError",
+    "VintedOrderInvoicedError",
+    "VintedOrderNotIssuableError",
     "VintedScopeMissingError",
+    "VintedVatReviewHoldError",
     "VintedWebhookNotConfiguredError",
     "VintedWebhookSignatureError",
     "VintedWriteDisabledError",

@@ -11,7 +11,10 @@ Modules:
 * :mod:`app.services.vinted.dotb` — the Dotb HTTP client (metered, retrying on 429/5xx);
 * :mod:`app.services.vinted.factory` — the process-wide client singleton;
 * :mod:`app.services.vinted.mapper` — **pure** payload → row mapping and the lifecycle rule;
-* :mod:`app.services.vinted.sync` — ``sync_vinted``: accounts, orders, items, events, sweep.
+* :mod:`app.services.vinted.sync` — ``sync_vinted``: accounts, orders, items, events, sweep;
+* :mod:`app.services.vinted.invoicing` — Phase 1B: VAT resolution, payout apportionment,
+  invoice/credit-note issue and the ledger queries (all local, 0 Dotb calls);
+* :mod:`app.services.vinted.invoice_pdf` — the reportlab invoice / credit-note document.
 """
 
 from __future__ import annotations

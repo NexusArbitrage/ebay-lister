@@ -2,8 +2,9 @@
  * The Vinted status strip: is Dotb configured, what the last sync did, and the Sync button.
  *
  * Everything here is a local read (0 Dotb calls) except the button, which triggers
- * `POST /vinted/sync` and reports exactly how many Dotb calls the run spent. The write gates
- * are shown read-only on purpose: Phase 1A cannot write to Vinted.
+ * `POST /vinted/sync` and reports exactly how many Dotb calls the run spent. The invoicing
+ * counters are local too (Phase 1B): issuing an invoice never touches Dotb. The write gates
+ * stay shown read-only on purpose: nothing writes back to Vinted.
  */
 
 import type { VintedSyncStatusResponse } from "../../api/types";
@@ -62,6 +63,16 @@ export function VintedSyncBar({ status, syncing, onSync }: VintedSyncBarProps) {
                 {status.events_pending} pending event(s)
               </span>
             ) : null}
+            <span
+              className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                status.invoicing_enabled
+                  ? "bg-emerald-50 text-emerald-700"
+                  : "bg-slate-100 text-slate-500"
+              }`}
+              title="accounting.vinted_invoicing → enabled (local invoices only, 0 Dotb calls)"
+            >
+              {status.invoicing_enabled ? "invoicing on" : "invoicing off"}
+            </span>
           </div>
           <p className="text-[11px] text-slate-500">
             {status.base_url}
@@ -91,7 +102,7 @@ export function VintedSyncBar({ status, syncing, onSync }: VintedSyncBarProps) {
         </div>
       </div>
 
-      <div className="mt-3 grid gap-2 text-[11px] text-slate-600 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="mt-3 grid gap-2 text-[11px] text-slate-600 sm:grid-cols-2 lg:grid-cols-5">
         <div className="rounded-lg border border-slate-200 px-3 py-2">
           <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
             Accounts
@@ -117,6 +128,17 @@ export function VintedSyncBar({ status, syncing, onSync }: VintedSyncBarProps) {
         </div>
         <div className="rounded-lg border border-slate-200 px-3 py-2">
           <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+            Invoices
+          </div>
+          <div className="text-sm font-semibold text-slate-900">
+            {status.invoices}
+            <span className="ml-1 text-[10px] font-normal text-slate-500">
+              ({status.credit_notes} credit note(s))
+            </span>
+          </div>
+        </div>
+        <div className="rounded-lg border border-slate-200 px-3 py-2">
+          <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
             Last sync
           </div>
           <div className="text-sm font-semibold text-slate-900">
@@ -125,6 +147,10 @@ export function VintedSyncBar({ status, syncing, onSync }: VintedSyncBarProps) {
           {run ? (
             <div className="text-[10px] text-slate-500">
               {run.status} · {run.orders_fetched} order(s) · {run.dotb_calls} Dotb call(s)
+              {run.invoices_issued > 0 ? ` · ${run.invoices_issued} invoice(s)` : ""}
+              {run.credit_notes_issued > 0
+                ? ` · ${run.credit_notes_issued} credit note(s)`
+                : ""}
             </div>
           ) : null}
         </div>

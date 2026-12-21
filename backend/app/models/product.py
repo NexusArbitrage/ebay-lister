@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, utcnow
-from app.db.enums import ProductStatus, StatusActor, enum_type
+from app.db.enums import ProductStatus, StatusActor, VintedVatTreatment, enum_type
 
 if TYPE_CHECKING:
     from app.models.ai import AiGeneration
@@ -76,6 +76,12 @@ class Product(Base):
     #: ``NULL`` inherits the account default (``pricing.margin_defaults.ad_rate_percent``),
     #: ``0`` is an explicit opt-out (no ad, no ad fee) and ``2.0..100.0`` promotes at that rate.
     ad_rate_pct: Mapped[float | None] = mapped_column(sa.Float)
+    #: VAT treatment printed on a Vinted invoice when this product is the linked item
+    #: (migration 0019): ``STANDARD`` / ``ZERO`` or ``NULL`` = inherit (zero-rated catalog
+    #: ids, then standard). Local only — never sent to eBay — and editable in any status.
+    vat_treatment: Mapped[VintedVatTreatment | None] = mapped_column(
+        enum_type(VintedVatTreatment, "ck_products_vat_treatment"), nullable=True
+    )
     currency: Mapped[str] = mapped_column(
         sa.String(3), nullable=False, default="GBP", server_default="GBP"
     )

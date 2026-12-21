@@ -7,7 +7,12 @@
  * clear.
  */
 
-import type { Product, ProductDetail, ProductUpdatePayload } from "../../api/types";
+import type {
+  Product,
+  ProductDetail,
+  ProductUpdatePayload,
+  VintedVatTreatment,
+} from "../../api/types";
 
 import { cleanSpecifics, emptyToNull } from "./reviewOptions";
 
@@ -35,6 +40,11 @@ export interface ListingForm {
    * item out, "2.0"–"100.0" (one decimal) promotes at that rate. Local only (0 eBay calls).
    */
   adRatePct: string;
+  /**
+   * VAT treatment printed on a Vinted invoice: "" inherits (zero-rated catalog list, then
+   * standard), "STANDARD" / "ZERO" pin it. Local only (0 eBay calls), editable any status.
+   */
+  vatTreatment: VintedVatTreatment | "";
   storageBin: string;
   notes: string;
   itemSpecifics: Record<string, string>;
@@ -73,6 +83,7 @@ export function formFromProduct(product: ProductDetail): ListingForm {
     postagePreset: product.postage_preset ?? "",
     fulfillmentPolicyId: product.fulfillment_policy_id ?? "",
     adRatePct: product.ad_rate_pct === null ? "" : String(product.ad_rate_pct),
+    vatTreatment: product.vat_treatment ?? "",
     storageBin: product.storage_bin ?? "",
     notes: product.notes ?? "",
     itemSpecifics: specificStrings(product.item_specifics),
@@ -100,6 +111,8 @@ export function payloadFromForm(form: ListingForm): ProductUpdatePayload {
     postage_preset: emptyToNull(form.postagePreset),
     fulfillment_policy_id: emptyToNull(form.fulfillmentPolicyId),
     ad_rate_pct: adRateFromInput(form.adRatePct),
+    // A cleared choice is `null` (inherit), not "" — the API's two-state field.
+    vat_treatment: form.vatTreatment === "" ? null : form.vatTreatment,
     storage_bin: emptyToNull(form.storageBin),
     notes: emptyToNull(form.notes),
     item_specifics: cleanSpecifics(form.itemSpecifics),
@@ -146,6 +159,7 @@ export function isDirty(product: ProductDetail, form: ListingForm): boolean {
   if (saved.postagePreset !== form.postagePreset) return true;
   if (saved.fulfillmentPolicyId !== form.fulfillmentPolicyId) return true;
   if (saved.adRatePct !== form.adRatePct) return true;
+  if (saved.vatTreatment !== form.vatTreatment) return true;
   if (saved.storageBin !== form.storageBin) return true;
   if (saved.notes !== form.notes) return true;
   return (

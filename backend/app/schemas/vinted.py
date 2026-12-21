@@ -1,8 +1,10 @@
-"""Vinted (via Dotb) schemas — the read-only mirror views and the sync/webhook payloads.
+"""Vinted (via Dotb) schemas — the mirror views, the invoicing ledger and the sync payloads.
 
 Money is integer cents in the order's own ``currency`` (``payout_cents`` may be negative);
-timestamps are UTC and serialise with an explicit offset (``UtcDatetime``). Phase 1A is
-read-only: there is no request schema for any write to Vinted.
+timestamps are UTC and serialise with an explicit offset (``UtcDatetime``). Nothing here is
+a write to Vinted: the Phase 1B request schemas (``VintedInvoiceGenerateRequest``,
+``VintedOrderItemVatUpdate``) only touch the local mirror and the local ledger (0 Dotb
+calls), and the provider's write methods still refuse while ``VINTED_WRITE_ENABLED=false``.
 """
 
 from __future__ import annotations
@@ -11,7 +13,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.db.enums import VintedEventStatus, VintedOrderLifecycle
+from app.db.enums import (
+    VintedEventStatus,
+    VintedInvoiceDocType,
+    VintedOrderLifecycle,
+    VintedVatTreatment,
+)
 from app.schemas.common import UtcDatetime
 
 SyncRunStatus = Literal["RUNNING", "COMPLETED", "COMPLETED_WITH_ERRORS", "FAILED"]
@@ -96,7 +103,12 @@ class VintedOrderRead(BaseModel):
 
 
 class VintedOrderItemRead(BaseModel):
-    """One line item of a mirrored order, linked to the local product by SKU."""
+    """One line item of a mirrored order, linked to the local product by SKU.
+
+    ``vat_treatment_override`` is the per-order correction (``None`` = inherit);
+    ``resolved_vat_treatment`` is what an invoice would print right now — the three-tier
+    resolution: override → product → zero-rated catalog ids → ``STANDARD``.
+    """
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -114,8 +126,143 @@ class VintedOrderItemRead(BaseModel):
     selling_price_cents: int | None = None
     purchase_price_cents: int | None = None
     currency: str | None = None
+    vat_treatment_override: VintedVatTreatment | None = None
+    resolved_vat_treatment: VintedVatTreatment | None = None
     first_seen_at: UtcDatetime
     last_synced_at: UtcDatetime
+
+
+class VintedInvoiceLineRead(BaseModel):
+    """One snapshot line of an issued invoice: identity, treatment, rate and amounts."""
+
+    dotb_order_item_id: str | None = None
+    sku: str | None = None
+    title: str = ""
+    catalog_id: int | None = None
+    product_id: int | None = None
+    quantity: int = 1
+    vat_treatment: VintedVatTreatment = VintedVatTreatment.STANDARD
+    vat_rate: str = "0"
+    vat_rate_pct: float = 0.0
+    item_price_cents: int = 0
+    apportioned_delta_cents: int = 0
+    net_cents: int = 0
+    vat_cents: int = 0
+    gross_cents: int = 0
+
+
+class VintedVatBreakdownRead(BaseModel):
+    """One row of the invoice's per-rate VAT breakdown."""
+
+    vat_rate: str = "0"
+    vat_rate_pct: float = 0.0
+    vat_treatment: VintedVatTreatment = VintedVatTreatment.STANDARD
+    net_cents: int = 0
+    vat_cents: int = 0
+    gross_cents: int = 0
+
+
+class VintedInvoiceRead(BaseModel):
+    """One issued document (invoice or credit note) with its frozen line snapshot."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    order_id: int | None = None
+    invoice_number: str
+    doc_type: VintedInvoiceDocType
+    sequence_number: int | None = None
+    issued_at: UtcDatetime | None = None
+    tax_point_date: UtcDatetime | None = None
+    currency: str = "GBP"
+    net_cents: int = 0
+    vat_cents: int = 0
+    gross_cents: int = 0
+    #: ``"20"``, ``"0"`` or ``"MIXED"`` — decided by the treatments present.
+    vat_rate: str | None = None
+    related_invoice_id: int | None = None
+    lines: list[VintedInvoiceLineRead] = Field(default_factory=list)
+    vat_breakdown: list[VintedVatBreakdownRead] = Field(default_factory=list)
+    #: The footer note frozen at issue time (``None`` when the invoice had none).
+    notes: str | None = None
+    seller_snapshot: dict[str, object] | None = None
+    buyer_snapshot: dict[str, object] | None = None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+
+    @field_validator("lines", "vat_breakdown", mode="before")
+    @classmethod
+    def _null_snapshot_to_empty(cls, value: object) -> object:
+        """A pre-0019 row (or an empty snapshot) is "no lines", not a validation error."""
+        return [] if value is None else value
+
+
+class VintedInvoiceListResponse(BaseModel):
+    """``GET /vinted/invoices`` — one page of issued documents plus the total."""
+
+    items: list[VintedInvoiceRead] = Field(default_factory=list)
+    total: int = 0
+    limit: int = 50
+    offset: int = 0
+
+
+class VintedInvoiceGenerateRequest(BaseModel):
+    """Body for ``POST /vinted/invoices/generate`` (0 Dotb calls).
+
+    ``dotb_order_ids`` narrows the run to specific orders (the drawer's "Issue invoice"
+    button sends one id); omitting it considers every mirrored order. ``include_unlinked``
+    lets an order with **zero** items through the VAT-review hold — an order with unlinked
+    items still waits for a treatment.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    include_unlinked: bool = False
+    dotb_order_ids: list[str] | None = Field(default=None, max_length=500)
+
+    @field_validator("dotb_order_ids")
+    @classmethod
+    def _clean_ids(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for entry in value:
+            text = str(entry).strip()
+            if text and text not in cleaned:
+                cleaned.append(text)
+        return cleaned
+
+
+class VintedGenerateSkipRead(BaseModel):
+    """One order a generate run left alone, and the machine reason why."""
+
+    dotb_order_id: str
+    reason: str
+
+
+class VintedInvoiceGenerateResponse(BaseModel):
+    """``POST /vinted/invoices/generate`` — what was issued and what was skipped.
+
+    ``credit_notes`` holds the credit notes the same run auto-issued for invoiced orders
+    that are now refunded or cancelled (0 Dotb calls, at most one per invoice).
+    """
+
+    issued: list[VintedInvoiceRead] = Field(default_factory=list)
+    credit_notes: list[VintedInvoiceRead] = Field(default_factory=list)
+    skipped: list[VintedGenerateSkipRead] = Field(default_factory=list)
+
+
+class VintedOrderItemVatUpdate(BaseModel):
+    """Body for ``PATCH /vinted/orders/{id}/items/{item_id}`` (0 Dotb calls).
+
+    ``vat_treatment_override`` is required but nullable: ``"STANDARD"`` / ``"ZERO"`` sets
+    the per-order override and ``null`` clears it back to "inherit". Omit the key entirely
+    and the request is a 422 — a PATCH must say what it wants, never clear by accident.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    vat_treatment_override: VintedVatTreatment | None
 
 
 class VintedEventRead(BaseModel):
@@ -157,6 +304,8 @@ class VintedSyncRunRead(BaseModel):
     events_ignored: int = 0
     events_failed: int = 0
     orders_cleared: int = 0
+    invoices_issued: int = 0
+    credit_notes_issued: int = 0
     dotb_calls: int = 0
     errors: list[str] = Field(default_factory=list)
     started_at: UtcDatetime
@@ -185,11 +334,16 @@ class VintedOrderListResponse(BaseModel):
 
 
 class VintedOrderDetailResponse(BaseModel):
-    """``GET /vinted/orders/{dotb_order_id}`` — the order, its items and its events."""
+    """``GET /vinted/orders/{dotb_order_id}`` — the order, its items, events and documents."""
 
     order: VintedOrderRead
     items: list[VintedOrderItemRead] = Field(default_factory=list)
     events: list[VintedEventRead] = Field(default_factory=list)
+    #: The order's invoice (and the credit note that cancels it, when issued).
+    invoice: VintedInvoiceRead | None = None
+    credit_note: VintedInvoiceRead | None = None
+    #: ``True`` while the order waits for a VAT treatment (see ``hold_unlinked_for_vat_review``).
+    vat_review_hold: bool = False
 
 
 class VintedEventListResponse(BaseModel):
@@ -216,6 +370,9 @@ class VintedSyncStatusResponse(BaseModel):
     events: int = 0
     events_pending: int = 0
     last_run: VintedSyncRunRead | None = None
+    invoices: int = 0
+    credit_notes: int = 0
+    invoicing_enabled: bool = False
 
 
 class VintedSyncRequest(BaseModel):
@@ -247,6 +404,8 @@ class VintedSyncResponse(BaseModel):
     events_ignored: int = 0
     events_failed: int = 0
     orders_cleared: int = 0
+    invoices_issued: int = 0
+    credit_notes_issued: int = 0
     errors: list[str] = Field(default_factory=list)
     started_at: UtcDatetime | None = None
     finished_at: UtcDatetime | None = None
@@ -267,14 +426,22 @@ __all__ = [
     "VintedAccountRead",
     "VintedEventListResponse",
     "VintedEventRead",
+    "VintedGenerateSkipRead",
+    "VintedInvoiceGenerateRequest",
+    "VintedInvoiceGenerateResponse",
+    "VintedInvoiceLineRead",
+    "VintedInvoiceListResponse",
+    "VintedInvoiceRead",
     "VintedOrderDetailResponse",
     "VintedOrderItemRead",
+    "VintedOrderItemVatUpdate",
     "VintedOrderListResponse",
     "VintedOrderRead",
     "VintedSyncRequest",
     "VintedSyncResponse",
     "VintedSyncRunRead",
     "VintedSyncStatusResponse",
+    "VintedVatBreakdownRead",
     "VintedWebhookAck",
 ]
 

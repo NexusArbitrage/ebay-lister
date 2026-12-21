@@ -20,14 +20,16 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.exceptions import NotFoundError
-from app.db.enums import VintedEventStatus, VintedOrderLifecycle
+from app.db.enums import VintedEventStatus, VintedInvoiceDocType, VintedOrderLifecycle
 from app.models.vinted import (
     VintedAccount,
     VintedEvent,
+    VintedInvoice,
     VintedOrder,
     VintedOrderItem,
     VintedSyncRun,
 )
+from app.services import settings_service
 
 #: ``app_settings`` key holding the seller identity printed on Vinted invoices (migration 0018).
 SELLER_IDENTITY_KEY = "accounting.seller_identity"
@@ -50,7 +52,11 @@ MAX_ORDER_EVENTS = 200
 
 
 def default_seller_identity() -> dict[str, Any]:
-    """A fresh copy of the seeded ``accounting.seller_identity`` document (all blank)."""
+    """A fresh copy of the seeded ``accounting.seller_identity`` document (all blank).
+
+    ``place_of_registration`` (the country the VAT number is registered in) arrived with
+    migration 0019; the 0018 columns are unchanged.
+    """
     return {
         "legal_name": "",
         "trading_name": "",
@@ -64,11 +70,18 @@ def default_seller_identity() -> dict[str, Any]:
         "vat_registered": False,
         "vat_number": "",
         "company_number": "",
+        "place_of_registration": "",
     }
 
 
 def default_vinted_invoicing() -> dict[str, Any]:
-    """A fresh copy of the seeded ``accounting.vinted_invoicing`` document (off by default)."""
+    """A fresh copy of the seeded ``accounting.vinted_invoicing`` document (off by default).
+
+    The three Phase 1B keys (migration 0019) are: ``zero_rated_catalog_ids`` (Vinted catalog
+    ids that are zero-rated when nothing more specific says otherwise),
+    ``auto_issue_on_sync`` (issue due invoices at the end of a sync, 0 Dotb calls) and
+    ``hold_unlinked_for_vat_review`` (hold an order whose lines cannot be classified yet).
+    """
     return {
         "enabled": False,
         "invoice_prefix": "VIN",
@@ -78,6 +91,9 @@ def default_vinted_invoicing() -> dict[str, Any]:
         "vat_rate_pct": 0.0,
         "issue_on": "CLEARED_AVAILABLE",
         "notes": "",
+        "zero_rated_catalog_ids": [],
+        "auto_issue_on_sync": False,
+        "hold_unlinked_for_vat_review": True,
     }
 
 
@@ -126,6 +142,9 @@ class VintedOverview:
     events: int
     events_pending: int
     last_run: VintedSyncRun | None
+    invoices: int = 0
+    credit_notes: int = 0
+    invoicing_enabled: bool = False
 
 
 def list_accounts(db: Session) -> list[VintedAccount]:
@@ -280,6 +299,26 @@ def overview(db: Session, settings: Settings) -> VintedOverview:
         )
         or 0
     )
+    invoices = int(
+        db.scalar(
+            select(func.count())
+            .select_from(VintedInvoice)
+            .where(VintedInvoice.doc_type == VintedInvoiceDocType.INVOICE)
+        )
+        or 0
+    )
+    credit_notes = int(
+        db.scalar(
+            select(func.count())
+            .select_from(VintedInvoice)
+            .where(VintedInvoice.doc_type == VintedInvoiceDocType.CREDIT_NOTE)
+        )
+        or 0
+    )
+    stored_invoicing = settings_service.get_value(db, VINTED_INVOICING_KEY, {})
+    invoicing_enabled = bool(
+        stored_invoicing.get("enabled") if isinstance(stored_invoicing, dict) else False
+    )
     return VintedOverview(
         configured=settings.dotb_configured,
         webhook_configured=settings.dotb_webhook_configured,
@@ -293,6 +332,9 @@ def overview(db: Session, settings: Settings) -> VintedOverview:
         events=events,
         events_pending=events_pending,
         last_run=latest_run(db),
+        invoices=invoices,
+        credit_notes=credit_notes,
+        invoicing_enabled=invoicing_enabled,
     )
 
 

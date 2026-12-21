@@ -408,6 +408,11 @@ export interface Product {
    * `0` opts the item out and `2.0–100.0` promotes at that rate. Saved locally (0 eBay calls).
    */
   ad_rate_pct: number | null;
+  /**
+   * VAT treatment printed on a Vinted invoice for this product (`null` = inherit the
+   * zero-rated catalog list, then the standard rate). Local only, never sent to eBay.
+   */
+  vat_treatment: VintedVatTreatment | null;
   currency: string;
   quantity: number;
 
@@ -480,6 +485,8 @@ export interface ProductUpdatePayload {
   postage_cost_cents?: number | null;
   /** Promoted Listings ad rate override (percent); `null` inherits the account default. */
   ad_rate_pct?: number | null;
+  /** VAT treatment for the Vinted invoice; `null` clears it back to "inherit". */
+  vat_treatment?: VintedVatTreatment | null;
   currency?: string;
   quantity?: number;
   storage_bin?: string | null;
@@ -1803,6 +1810,43 @@ export interface VatSettings {
   ebay_fees_include_vat: boolean;
 }
 
+/**
+ * The `accounting.vinted_invoicing` document (migration 0018, backfilled by 0019).
+ * The two counters are owned by the issuer — the Settings card preserves them verbatim.
+ */
+export interface VintedInvoicingSettings {
+  enabled: boolean;
+  invoice_prefix: string;
+  next_invoice_number: number;
+  credit_note_prefix: string;
+  next_credit_note_number: number;
+  /** 0 means "not configured": a VAT-registered seller falls back to the UK 20% standard. */
+  vat_rate_pct: number;
+  issue_on: "DELIVERED_HOLD" | "CLEARED_AVAILABLE";
+  notes: string;
+  /** Vinted catalog ids zero-rated when neither the product nor an override decides. */
+  zero_rated_catalog_ids: number[];
+  auto_issue_on_sync: boolean;
+  hold_unlinked_for_vat_review: boolean;
+}
+
+/** The `accounting.seller_identity` document printed on every Vinted invoice. */
+export interface VintedSellerIdentity {
+  legal_name: string;
+  trading_name: string;
+  address_line1: string;
+  address_line2: string;
+  city: string;
+  postal_code: string;
+  country_code: string;
+  email: string;
+  phone: string;
+  vat_registered: boolean;
+  vat_number: string;
+  company_number: string;
+  place_of_registration: string;
+}
+
 /** `POST /finances/sync` and `/sync/estimate` body. */
 export interface FinancesSyncRequest {
   days?: number | null;
@@ -2143,10 +2187,12 @@ export interface XeroAccountsResponse {
 
 
 /* ------------------------------------------------------------------------- *
- * Vinted via Dotb (P2-12) — READ-ONLY in Phase 1A
+ * Vinted via Dotb (P2-12) — the read-only mirror and the local invoicing ledger
  *
  * Every read below is a **0 Dotb call** local read of the mirror. `POST /vinted/sync`
- * is the only route that talks to Dotb and reports `dotb_calls`. Writes stay disabled:
+ * is the only route that talks to Dotb and reports `dotb_calls`. Phase 1B adds the
+ * local invoicing ledger (`/vinted/invoices…` and the VAT override PATCH) — those routes
+ * also make **0 Dotb calls**. Writes back to Vinted stay disabled:
  * `VINTED_WRITE_ENABLED=false`, `VINTED_DIRECT_PUBLISH_ENABLED=false`.
  * ------------------------------------------------------------------------- */
 
@@ -2157,6 +2203,11 @@ export type VintedOrderLifecycle =
   | "WITHDRAWN"
   | "RETURNED_REFUNDED"
   | "CANCELLED";
+
+/** How a Vinted invoice line is treated for VAT (Phase 1B, migration 0019). */
+export type VintedVatTreatment = "STANDARD" | "ZERO";
+
+export type VintedInvoiceDocType = "INVOICE" | "CREDIT_NOTE";
 
 export type VintedEventStatus = "PENDING" | "PROCESSED" | "IGNORED" | "FAILED";
 
@@ -2248,8 +2299,92 @@ export interface VintedOrderItem {
   selling_price_cents: number | null;
   purchase_price_cents: number | null;
   currency: string | null;
+  /** Per-order VAT override (`null` = inherit the product / catalog rule / standard). */
+  vat_treatment_override: VintedVatTreatment | null;
+  /** What an invoice would print right now (override → product → catalog → standard). */
+  resolved_vat_treatment: VintedVatTreatment | null;
   first_seen_at: string;
   last_synced_at: string;
+}
+
+export interface VintedInvoiceLine {
+  dotb_order_item_id: string | null;
+  sku: string | null;
+  title: string;
+  catalog_id: number | null;
+  product_id: number | null;
+  quantity: number;
+  vat_treatment: VintedVatTreatment;
+  /** Printed rate label: `"20"`, `"0"`, … */
+  vat_rate: string;
+  vat_rate_pct: number;
+  item_price_cents: number;
+  /** `gross_cents - item_price_cents`: the apportioned share of payout minus price. */
+  apportioned_delta_cents: number;
+  net_cents: number;
+  vat_cents: number;
+  gross_cents: number;
+}
+
+export interface VintedVatBreakdownRow {
+  vat_rate: string;
+  vat_rate_pct: number;
+  vat_treatment: VintedVatTreatment;
+  net_cents: number;
+  vat_cents: number;
+  gross_cents: number;
+}
+
+/** One issued document (invoice or credit note) with its frozen line snapshot. */
+export interface VintedInvoice {
+  id: number;
+  order_id: number | null;
+  invoice_number: string;
+  doc_type: VintedInvoiceDocType;
+  sequence_number: number | null;
+  issued_at: string | null;
+  tax_point_date: string | null;
+  currency: string;
+  net_cents: number;
+  vat_cents: number;
+  gross_cents: number;
+  /** `"20"`, `"0"` or `"MIXED"`. */
+  vat_rate: string | null;
+  related_invoice_id: number | null;
+  lines: VintedInvoiceLine[];
+  vat_breakdown: VintedVatBreakdownRow[];
+  /** Footer note frozen at issue time (`null` when the invoice had none). */
+  notes: string | null;
+  seller_snapshot: Record<string, unknown> | null;
+  buyer_snapshot: Record<string, unknown> | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VintedInvoiceListResponse {
+  items: VintedInvoice[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface VintedInvoiceGenerateRequest {
+  /** Let an order with **zero** items through the VAT-review hold. */
+  include_unlinked?: boolean;
+  /** Narrow the run to specific orders (the drawer's "Issue invoice" sends one id). */
+  dotb_order_ids?: string[] | null;
+}
+
+export interface VintedGenerateSkip {
+  dotb_order_id: string;
+  reason: string;
+}
+
+export interface VintedInvoiceGenerateResponse {
+  issued: VintedInvoice[];
+  /** Credit notes the same run auto-issued for refunded/cancelled invoiced orders. */
+  credit_notes: VintedInvoice[];
+  skipped: VintedGenerateSkip[];
 }
 
 export interface VintedEvent {
@@ -2283,6 +2418,8 @@ export interface VintedSyncRun {
   events_ignored: number;
   events_failed: number;
   orders_cleared: number;
+  invoices_issued: number;
+  credit_notes_issued: number;
   dotb_calls: number;
   errors: string[];
   started_at: string;
@@ -2304,6 +2441,11 @@ export interface VintedOrderDetail {
   order: VintedOrder;
   items: VintedOrderItem[];
   events: VintedEvent[];
+  /** The order's invoice and the credit note that cancels it, when issued. */
+  invoice: VintedInvoice | null;
+  credit_note: VintedInvoice | null;
+  /** `true` while the order waits for a VAT treatment (hold_unlinked_for_vat_review). */
+  vat_review_hold: boolean;
 }
 
 export interface VintedEventPage {
@@ -2326,6 +2468,9 @@ export interface VintedSyncStatusResponse {
   events: number;
   events_pending: number;
   last_run: VintedSyncRun | null;
+  invoices: number;
+  credit_notes: number;
+  invoicing_enabled: boolean;
 }
 
 export interface VintedSyncRequest {
@@ -2351,6 +2496,8 @@ export interface VintedSyncResult {
   events_ignored: number;
   events_failed: number;
   orders_cleared: number;
+  invoices_issued: number;
+  credit_notes_issued: number;
   errors: string[];
   started_at: string | null;
   finished_at: string | null;
