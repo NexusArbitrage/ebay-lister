@@ -595,12 +595,24 @@ def _remote_duplicates(
     return found
 
 
+def _commit_for_xero(db: Session) -> None:
+    """Commit pending writes before an outbound ``client.*`` call.
+
+    SQLite has a single writer: a ``client.*`` call may refresh the Xero token in its own
+    ``session_scope()`` (an UPDATE of ``xero_connections``), which fails with
+    "database is locked" while this session still holds an uncommitted write transaction.
+    A commit with nothing pending is a no-op.
+    """
+    db.commit()
+
+
 def _upload_csv(db: Session, payout_id: str, row: XeroDocument, client: XeroClient) -> None:
     """Attach the reconciled CSV to an invoice/bill Xero already holds (1 Xero call)."""
     if row.attachment_uploaded_at is not None or not row.xero_document_id:
         return
     csv_text = finances_service.export_csv(db, payout_id)
     filename = xero_payload.attachment_filename(payout_id)
+    _commit_for_xero(db)
     client.upload_attachment(
         row.xero_document_id,
         filename,
@@ -644,6 +656,8 @@ def push(
     if plan.blocked:
         raise _blocked_error(payout_id, plan)
     pairs = _sync_documents(db, payout_id, plan, allow_pushed=True)
+    # Persist the staged rows and release SQLite's write lock before the remote duplicate check.
+    _commit_for_xero(db)
     pending = [(doc, row) for doc, row in pairs if row.status != DOC_STATUS_PUSHED]
     calls_before = len(client.requests)
     warnings = list(plan.warnings)
@@ -693,9 +707,11 @@ def push(
             if doc.doc_type in INVOICE_DOC_TYPES:
                 if not row.xero_document_id:
                     if contact_id is None:
+                        _commit_for_xero(db)
                         contact_id = client.ensure_contact(xero_payload.CONTACT_NAME)
                     body = dict(doc.payload)
                     body["Contact"] = {"ContactID": contact_id}
+                    _commit_for_xero(db)
                     created = client.create_invoice(
                         body, idempotency_key=row.idempotency_key or doc.idempotency_key
                     )
@@ -711,6 +727,7 @@ def push(
                 attachment_attempt = True
                 _upload_csv(db, payout_id, row, client)
             elif not row.xero_document_id:
+                _commit_for_xero(db)
                 journal = client.create_manual_journal(
                     doc.payload, idempotency_key=row.idempotency_key or doc.idempotency_key
                 )
@@ -728,7 +745,7 @@ def push(
             row.error = None
             row.updated_at = utcnow()
             pushed += 1
-            db.flush()
+            _commit_for_xero(db)
         except XeroError as exc:
             failed_attachment = (
                 attachment_attempt
@@ -784,7 +801,7 @@ def attach_csv(
         row.pushed_at = row.pushed_at or utcnow()
         row.updated_at = utcnow()
         uploaded += 1
-        db.flush()
+        _commit_for_xero(db)
     warnings = () if uploaded else ("Every invoice already carries its CSV attachment.",)
     return PushResult(
         payout_id=payout_id,

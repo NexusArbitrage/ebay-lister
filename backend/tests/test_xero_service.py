@@ -6,7 +6,9 @@ reconciled payout, a pushable plan); it posts the exact invoice body with a dete
 ``Idempotency-Key`` and uploads the reconciled CSV; duplicates (ours and LinkMyBooks') block
 it while VOIDED/DELETED invoices and bills do not; an attachment failure retries without a second
 invoice; the split-month pair retries partially; COGS is an opt-in manual journal; and no
-request ever reads ``GET /Journals``.
+request ever reads ``GET /Journals``. SQLite has a single writer, so no ``client.*`` call may
+run while this session holds an uncommitted write: an expired token refreshes
+``xero_connections`` from the auth manager's own session and would fail "database is locked".
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
+import httpx
 import pytest
 from app.core.exceptions import ConflictError, ValidationAppError
 from app.db.enums import ProductStatus, SkuStatus
@@ -24,6 +27,7 @@ from app.models.sku import Sku
 from app.models.xero import XeroDocument
 from app.services import xero_service
 from app.services.xero import auth as xero_auth
+from app.services.xero import client as xero_client_module
 from app.services.xero.errors import (
     XeroApiError,
     XeroMappingNotVerifiedError,
@@ -998,3 +1002,176 @@ def test_unlink_forgets_the_connection_and_payout_state_lists_documents(
     assert xero_service.unlink(db_session) == 1
     db_session.commit()
     assert xero_service.status(db_session, settings).connected is False
+
+
+# --------------------------------------------------------------------------- #
+# SQLite write lock: an expired token refreshes ``xero_connections`` mid-push
+# --------------------------------------------------------------------------- #
+def _expire_token_after(fake: FakeXero, *, marker: str, refresh_token: str) -> None:
+    """Age the connection's token out right after the first request whose path has ``marker``.
+
+    The next ``client.*`` call then has to refresh the token — an UPDATE of ``xero_connections``
+    from the auth manager's own ``session_scope()`` — while the caller's session carries the
+    push's writes. On SQLite that write fails with "database is locked" unless the caller has
+    committed first.
+    """
+    original = fake.handler
+    expired = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal expired
+        response = original(request)
+        if not expired and marker in request.url.path:
+            expired = True
+            seed_connection(
+                access_token="stale-access",
+                refresh_token=refresh_token,
+                expires_in_seconds=-10,
+            )
+        return response
+
+    fake.handler = handler
+
+
+def _refresh_requests(fake: FakeXero) -> list[str]:
+    return [
+        r["refresh_token"] for r in fake.token_requests if r["grant_type"] == "refresh_token"
+    ]
+
+
+def test_push_refreshes_an_expired_token_while_the_session_holds_uncommitted_writes(
+    db_session: Session,
+) -> None:
+    # The route's shape: payout, verified mapping and staged rows are written on ``db_session``
+    # with no commit, and the stored access token is already expired. The staged-row flush must
+    # be committed before ``search_invoices`` triggers the refresh on its own session.
+    # ``seed_connection`` writes through its own session, so it goes first (before the flush).
+    seed_connection(
+        access_token="expired-access",
+        refresh_token="refresh-token-1",
+        expires_in_seconds=-10,
+    )
+    _seed_production(db_session)
+    _verified(db_session)
+    settings = _settings()
+    fake = FakeXero()
+    client = make_xero_client(fake, settings)
+
+    result = xero_service.push(db_session, PRODUCTION_PAYOUT_ID, settings, client)
+
+    assert result.pushed == 1
+    assert result.xero_calls == 4
+    assert _refresh_requests(fake) == ["refresh-token-1"]
+    search = fake.find("GET", "/api.xro/2.0/Invoices")[0]
+    assert search.header("authorization") == "Bearer access-1"
+    posted = fake.find("POST", "/api.xro/2.0/Invoices")[0]
+    assert posted.header("authorization") == "Bearer access-1"
+    assert fake.attachments[0]["invoice_id"] == FIRST_INVOICE_ID
+
+    # The rotated token was persisted by the refresh: the next call reuses access-1, no refresh.
+    token_requests_before = len(fake.token_requests)
+    assert client.get_accounts()
+    assert len(fake.token_requests) == token_requests_before
+    accounts = fake.find("GET", "/api.xro/2.0/Accounts")[0]
+    assert accounts.header("authorization") == "Bearer access-1"
+
+    row = _rows(db_session, PRODUCTION_PAYOUT_ID)[("ACCREC", "single")]
+    assert row.status == "PUSHED"
+    assert row.xero_document_id == FIRST_INVOICE_ID
+    assert row.attachment_uploaded_at is not None
+
+
+def test_split_month_push_refreshes_a_token_that_expires_between_documents(
+    db_session: Session,
+) -> None:
+    # The token ages out after the first CSV attachment, so the second refresh lands on the
+    # second document's ``create_invoice`` — right after iteration 1's rows were written.
+    seed_connection(
+        access_token="expired-access",
+        refresh_token="refresh-token-1",
+        expires_in_seconds=-10,
+    )
+    _seed_return(db_session, mode="two")
+    _verified(db_session)
+    settings = _settings()
+    fake = FakeXero()
+    _expire_token_after(fake, marker="/Attachments/", refresh_token="refresh-2")
+    client = make_xero_client(fake, settings)
+
+    result = xero_service.push(db_session, RETURN_PAYOUT_ID, settings, client)
+    db_session.commit()
+
+    assert result.pushed == 2
+    # 1 remote duplicate check + 1 contact lookup + 2 POST /Invoices + 2 CSV attachments.
+    assert result.xero_calls == 6
+    assert _refresh_requests(fake) == ["refresh-token-1", "refresh-2"]
+    posts = fake.find("POST", "/api.xro/2.0/Invoices")
+    assert [r.header("authorization") for r in posts] == ["Bearer access-1", "Bearer access-2"]
+    assert [a["invoice_id"] for a in fake.attachments] == [FIRST_INVOICE_ID, SECOND_INVOICE_ID]
+    rows = _rows(db_session, RETURN_PAYOUT_ID)
+    assert {row.status for row in rows.values()} == {"PUSHED"}
+    assert all(row.attachment_uploaded_at is not None for row in rows.values())
+
+
+def test_attach_csv_refreshes_an_expired_token_between_two_attachments(
+    db_session: Session,
+) -> None:
+    _seed_return(db_session, mode="two")
+    _verified(db_session)
+    settings = _settings()
+    xero_service.stage(db_session, RETURN_PAYOUT_ID, settings)
+    rows = _rows(db_session, RETURN_PAYOUT_ID)
+    rows[("ACCREC", "rollover_prev")].xero_document_id = FIRST_INVOICE_ID
+    rows[("ACCREC", "payout")].xero_document_id = SECOND_INVOICE_ID
+    db_session.commit()
+    seed_connection(
+        access_token="expired-access",
+        refresh_token="refresh-token-1",
+        expires_in_seconds=-10,
+    )
+    fake = FakeXero()
+    _expire_token_after(fake, marker="/Attachments/", refresh_token="refresh-2")
+    client = make_xero_client(fake, settings)
+
+    result = xero_service.attach_csv(db_session, RETURN_PAYOUT_ID, settings, client)
+
+    assert result.pushed == 2
+    assert result.xero_calls == 2
+    assert _refresh_requests(fake) == ["refresh-token-1", "refresh-2"]
+    assert [a["invoice_id"] for a in fake.attachments] == [FIRST_INVOICE_ID, SECOND_INVOICE_ID]
+    rows = _rows(db_session, RETURN_PAYOUT_ID)
+    assert {row.status for row in rows.values()} == {"PUSHED"}
+    assert all(row.attachment_uploaded_at is not None for row in rows.values())
+
+
+def test_push_never_calls_xero_while_the_session_holds_an_open_transaction(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_connection(
+        access_token="expired-access",
+        refresh_token="refresh-token-1",
+        expires_in_seconds=-10,
+    )
+    _seed_return(db_session, mode="two")
+    _verified(db_session)
+    settings = _settings()
+    fake = FakeXero()
+    _expire_token_after(fake, marker="/Attachments/", refresh_token="refresh-2")
+    client = make_xero_client(fake, settings)
+    original = xero_client_module.XeroClient._request
+    open_calls: list[str] = []
+
+    def spy(self, method, path, **kwargs):
+        if db_session.in_transaction():
+            open_calls.append(f"{method} {path}")
+        return original(self, method, path, **kwargs)
+
+    monkeypatch.setattr(xero_client_module.XeroClient, "_request", spy)
+
+    result = xero_service.push(db_session, RETURN_PAYOUT_ID, settings, client)
+    db_session.commit()
+
+    assert result.pushed == 2
+    assert len(fake.api_requests()) == 6
+    assert open_calls == []
+

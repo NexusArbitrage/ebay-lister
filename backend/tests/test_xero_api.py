@@ -315,6 +315,41 @@ def test_preview_and_stage_are_zero_call_and_push_is_gated(client, xero_api) -> 
     assert duplicate.json()["error"]["code"] == "XERO_DOCUMENT_ALREADY_PUSHED"
 
 
+def test_push_refreshes_an_expired_token_without_hitting_the_sqlite_write_lock(
+    client, xero_api
+) -> None:
+    # The request session stages the XeroDocument rows; the first client.* call then refreshes
+    # ``xero_connections`` on its own session. Without a commit first, SQLite answers the
+    # refresh with "database is locked" and the route returns 500 instead of 200.
+    _seed_production_payout()
+    seed_connection(
+        access_token="expired-access",
+        refresh_token="refresh-token-1",
+        expires_in_seconds=-10,
+    )
+    _verify_mapping(client)
+
+    response = client.post(f"{FINANCES}/payouts/{PRODUCTION_PAYOUT_ID}/xero/push", json={})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["pushed"] == 1
+    assert body["xero_calls"] == 4
+    assert body["documents"][0]["status"] == "PUSHED"
+    refreshes = [r for r in xero_api.token_requests if r["grant_type"] == "refresh_token"]
+    assert [r["refresh_token"] for r in refreshes] == ["refresh-token-1"]
+    assert xero_api.find("POST", "/api.xro/2.0/Invoices")[0].header("authorization") == (
+        "Bearer access-1"
+    )
+    assert len(xero_api.attachments) == 1
+
+    # The rotated token is persisted: a follow-up push is a 0-call no-op with no second refresh.
+    token_requests_before = len(xero_api.token_requests)
+    again = client.post(f"{FINANCES}/payouts/{PRODUCTION_PAYOUT_ID}/xero/push", json={})
+    assert again.status_code == 200
+    assert again.json()["xero_calls"] == 0
+    assert len(xero_api.token_requests) == token_requests_before
+
+
 def test_push_is_409_while_the_master_gate_is_closed(client, xero_api) -> None:
     _seed_production_payout()
     _ready(client)
