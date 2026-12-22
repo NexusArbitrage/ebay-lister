@@ -18,7 +18,10 @@ Modules:
 * :mod:`app.services.vinted.bank_csv` — Phase 2A: the tolerant bank-statement CSV reader;
 * :mod:`app.services.vinted.payouts` — Phase 2A: the cash-basis withdrawal ledger, the match
   proposer and the per-currency balance buckets (0 Dotb calls);
-* :mod:`app.services.vinted.vat_summary` — Phase 2A: the cash-basis VAT summary by rate.
+* :mod:`app.services.vinted.vat_summary` — Phase 2A: the cash-basis VAT summary by rate;
+* :mod:`app.services.vinted.dispatch` — Phase 2B: the Vinted pick rows derived from the mirror
+  (``dispatch_units`` on the ``VINTED`` channel) and the unlinked-item warning lines (0 Dotb
+  calls).
 """
 
 from __future__ import annotations

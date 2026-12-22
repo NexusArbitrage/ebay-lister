@@ -264,8 +264,17 @@ data/
 | POST | `/api/v1/inventory/{product_id}/sync` | reconcile one listing (2 calls without the orders feed); a protected row returns `skipped[]` with **0 calls** instead of `409` | 2, or 3 with orders |
 | GET | `/api/v1/inventory/{product_id}/changes` | the product's change ledger, oldest first, plus `open_count` (resolution `CONFLICT`) | 0 |
 | POST | `/api/v1/inventory/changes/{change_id}/resolve` | `{action}` = `ACKNOWLEDGE` / `PULL_LOCALLY` / `PUSH_LOCAL` / `MARK_ENDED` → updated change + refreshed item + calls spent; `409 SYNC_CHANGE_NOT_OPEN` when already resolved | 0 (pull/ack/end), 1 (price/qty push), 2 (copy push) |
-| GET | `/api/v1/inventory/dispatch` | the open picks (one row per order and SKU, shelf-walk order: natural bin order, unassigned last, oldest parcel first inside a bin) + `total`/`units`/`orders`/`short` | 0 |
-| POST | `/api/v1/inventory/dispatch/{unit_id}/pick` | stamp `picked_at`; idempotent (`already_picked`) and reports `remaining` | 0 |
+| GET | `/api/v1/inventory/dispatch` | the open picks (one row per order and SKU, shelf-walk order: natural bin order, unassigned last, oldest parcel first inside a bin) + `total`/`units`/`orders`/`short`; **eBay-only** since Phase 2B | 0 |
+| POST | `/api/v1/inventory/dispatch/{unit_id}/pick` | stamp `picked_at`; idempotent (`already_picked`) and reports `remaining`; **eBay-scoped** since Phase 2B (`404` on a Vinted id) | 0 |
+
+**Unified dispatch queue (Phase 2B) — eBay + Vinted, 0 outbound calls, no money fields**
+
+| Method | Path | Purpose | Calls |
+|---|---|---|---|
+| GET | `/api/v1/dispatch` | one shelf-walk pick list across `EBAY` + `VINTED` (`channel`, `include_picked` = last 7 days, `limit` ≤ 500): `total`/`open_total`/`units`/`orders`/`short`/`picked`/`by_channel`/`truncated`, each row with `order_ref`, `storage_bin`, `to_pick`, `available` and the locally-joined fulfillment basics (`thumbnail_url`, `buyer_name`, `account_login`, `shipping_deadline_date`, `carrier_name`, `tracking_code`, `shipping_label_url`), plus `unlinked_vinted_count`/`unlinked_vinted_items` (pickable Vinted lines with no catalogue SKU, capped at 50) | 0 |
+| POST | `/api/v1/dispatch/vinted/refresh` | re-derive the `VINTED` rows from the **local mirror** → `{written, open_total, unlinked_vinted_count, unlinked_vinted_items}`; never calls Dotb (the mirror sync stays `POST /vinted/sync`) | 0 |
+| POST | `/api/v1/dispatch/{unit_id}/pick` | stamp `picked_at` on either channel; idempotent (`already_picked`), reports `remaining`; never touches stock | 0 |
+| POST | `/api/v1/dispatch/{unit_id}/unpick` | clear `picked_at` (the undo of a mis-tap); idempotent (`already_open`), reports `remaining` | 0 |
 
 **Settings (Step 6)**
 
@@ -704,6 +713,41 @@ idempotent (a double tap on a phone with no signal keeps the first moment). `pic
 not a delete, so a later sync can never put a pulled unit back on the list, and `available` is read
 from the product's current quantity at request time — never stored — so this table and the stock
 table can never disagree. A red `available` means the shelf cannot cover the pick.
+
+### Unified dispatch queue — eBay + Vinted (Phase 2B)
+
+`/api/v1/dispatch` is the warehouse's one pick list across both channels (route `/dispatch`,
+"Dispatch" in the side nav). `dispatch_units` keeps one table, keyed `(channel, order_ref, sku_code)`;
+the legacy `/inventory/dispatch` routes stay eBay-only and their JSON contract is unchanged.
+
+- **0 outbound calls.** `GET /dispatch`, `POST /dispatch/{id}/pick`, `POST /dispatch/{id}/unpick` and
+  `POST /dispatch/vinted/refresh` only read/write SQLite. Vinted rows are derived from the local
+  mirror — by `POST /vinted/sync` (reported as `dispatch_units_recorded`) and, on demand, by
+  `POST /dispatch/vinted/refresh` — and the Dotb sync remains the only route that calls Dotb.
+- **Picked is a stamp.** Picking never touches `products.quantity`, is idempotent, and a re-derive
+  (or a re-sync) never reopens a picked row. `unpick` is the deliberate undo, and
+  `GET /dispatch?include_picked=true` lists the pick stamps of the last 7 days behind the open rows
+  so a mis-tap on a phone can be corrected after a reload.
+- **Vinted eligibility is an exclude-list.** A Vinted order is pickable when it is `IN_TRANSIT`
+  **and** its `normalized_status` is not `shipped`; `packed`, an unknown status and a missing one all
+  stay pickable, so a new Dotb status can never silently hide work. One Vinted item row is one unit
+  (the mirror has no quantity column); two lines of the same SKU on one order are two units of one
+  row. The shelf position is always `products.storage_bin` — never the Vinted item's own `location`.
+- **Unlinked Vinted lines are surfaced.** A pickable Vinted item whose SKU resolves to no catalogue
+  product cannot become a pick row (there is no bin to walk to). It is reported instead as
+  `unlinked_vinted_count` / `unlinked_vinted_items` (capped at 50, non-financial) and shown in a
+  collapsible warning panel on the page. A product linked by id whose mirror row carried a blank SKU
+  falls back to `products.sku_code` before a line counts as unlinked.
+- **The staff boundary is strict.** No dispatch response carries a money field — the tests assert
+  the exact key set of every row and recurse through every payload refusing any key that names
+  money — and the dispatch surface imports no `finances`, `xero`, `invoicing`, payout or invoice
+  module (`tests/test_dispatch_api.py` guards both). Fulfillment details (`thumbnail_url`,
+  `buyer_name`, `account_login`, `shipping_deadline_date`, `carrier_name`, `tracking_code`,
+  `shipping_label_url`) are a read-only local join: the product's primary photo (falling back to the
+  Vinted item thumbnail) and the Vinted mirror's own columns. There is no local eBay orders mirror,
+  so an eBay row carries `null` there, and reading a label link never orders one.
+- **Print.** The page has a Print button and `@media print` hides the app chrome, the toolbar and the
+  action column, so the shelf walk can go on paper.
 
 **Polling is opt-in.** `EBAY_BACKGROUND_SYNC_MINUTES=0` (the default) starts nothing: eBay is read
 when the operator asks, so an idle app makes **zero** metered calls. Any positive value starts one

@@ -15,3 +15,27 @@
     @apply min-h-full;
   }
 }
+
+/*
+ * Printed dispatch pick list: the sheet is the shelf walk, not the app chrome.
+ *
+ * `data-print="hide"` marks the controls and messages that mean nothing on paper (toolbar
+ * buttons, the picked/unpicked action column, banners). The header/footer/nav are hidden by
+ * their landmark roles, so a printout starts at the page title.
+ */
+@media print {
+  header,
+  footer,
+  nav,
+  [data-print="hide"] {
+    display: none !important;
+  }
+
+  body {
+    background: #ffffff;
+  }
+
+  main {
+    padding: 0 !important;
+  }
+}

@@ -503,8 +503,11 @@ def list_dispatch(db: DbSession) -> DispatchPickList:
     Built entirely from rows the last sync wrote, so opening the tab costs nothing. ``available``
     comes from the product's current quantity at read time — never a stored copy — so this list
     and the stock table always agree.
+
+    Phase 2B: this legacy list is **eBay-only** (``channels=("EBAY",)``); Vinted rows live in the
+    unified ``/api/v1/dispatch`` queue and can never leak into this JSON contract.
     """
-    return _pick_list(dispatch_service.open_picks(db))
+    return _pick_list(dispatch_service.open_picks(db, channels=dispatch_service.EBAY_CHANNELS))
 
 
 @router.post(
@@ -518,11 +521,12 @@ def pick_dispatch_unit(unit_id: int, db: DbSession) -> DispatchPickResponse:
 
     Idempotent by design: marking a row twice keeps the first moment and returns
     ``already_picked=True``, because the operator may be tapping on a phone with no signal.
+    Phase 2B: the lookup is scoped to the eBay channel, so a Vinted unit id is a 404 here.
     """
-    picked = dispatch_service.mark_picked(db, unit_id)
+    picked = dispatch_service.mark_picked(db, unit_id, channel="EBAY")
     item = _pick(picked.row)
     db.commit()
-    remaining = dispatch_service.open_picks(db).total
+    remaining = dispatch_service.open_count(db, channels=dispatch_service.EBAY_CHANNELS)
     return DispatchPickResponse(
         item=item, already_picked=picked.already_picked, remaining=remaining
     )

@@ -14,8 +14,12 @@
 
 At the end, any local ``DELIVERED_HOLD`` row whose ``estimated_clear_at`` has passed is
 swept to ``CLEARED_AVAILABLE`` (``cleared_at = estimated_clear_at``) so orders that are no
-longer inside the lookback window still clear. Then, **only** when the invoicing switch and
-``auto_issue_on_sync`` are both on, the Phase 1B auto-issue runs locally
+longer inside the lookback window still clear. Then the Vinted dispatch rows are derived
+(:func:`app.services.vinted.dispatch.record_vinted_units` — 0 Dotb calls): every pickable
+``(order, SKU)`` becomes one ``dispatch_units`` row on the ``VINTED`` channel, and the count is
+reported as ``dispatch_units_recorded`` (it is not stored on the run row — no migration).
+Finally, **only** when the invoicing switch and ``auto_issue_on_sync`` are both on, the Phase 1B
+auto-issue runs locally
 (:func:`app.services.vinted.invoicing.generate_invoices` — 0 Dotb calls): it issues the due
 invoices plus the linked credit notes for invoiced orders that have since been refunded or
 cancelled, and records the counts in ``vinted_sync_runs.invoices_issued`` and
@@ -58,6 +62,7 @@ from app.models.vinted import (
     VintedOrderItem,
     VintedSyncRun,
 )
+from app.services.vinted import dispatch as vinted_dispatch
 from app.services.vinted import invoicing as vinted_invoicing
 from app.services.vinted.base import ORDER_EVENT_TYPES, ORDERS_INCLUDE, VintedProvider
 from app.services.vinted.errors import VintedApiError, VintedNotConfiguredError
@@ -114,6 +119,8 @@ class SyncOutcome:
     orders_cleared: int = 0
     invoices_issued: int = 0
     credit_notes_issued: int = 0
+    #: Dispatch pick rows written by this run's Vinted derivation (Phase 2B, 0 Dotb calls).
+    dispatch_units_recorded: int = 0
     errors: tuple[str, ...] = ()
     started_at: datetime | None = None
     finished_at: datetime | None = None
@@ -152,6 +159,7 @@ class _VintedSyncer:
         self.orders_cleared = 0
         self.invoices_issued = 0
         self.credit_notes_issued = 0
+        self.dispatch_units_recorded = 0
 
         self._touched_orders: set[str] = set()
         self._product_cache: dict[str, int | None] = {}
@@ -535,6 +543,26 @@ class _VintedSyncer:
         self.orders_cleared = cleared
         return cleared
 
+    # -- dispatch (Phase 2B, local only) --------------------------------- #
+    def record_dispatch(self) -> int:
+        """Derive the Vinted pick list from the mirror after the sweep (0 Dotb calls).
+
+        Every pickable ``(order, SKU)`` becomes one ``dispatch_units`` row on the ``VINTED``
+        channel; rows already stamped ``picked_at`` are left alone. A failure is recorded on the
+        run row and rolled back rather than failing the sync — the mirror work is already
+        committed, and a missing pick row is fixable with ``POST /dispatch/vinted/refresh``.
+        """
+        try:
+            outcome = vinted_dispatch.record_vinted_units(self.db, now=self.now)
+            self.db.commit()
+        except Exception as exc:  # noqa: BLE001 - a dispatch derivation must never abort the sync
+            self.db.rollback()
+            self.dispatch_units_recorded = 0
+            self._error(f"dispatch: {exc}")
+            return 0
+        self.dispatch_units_recorded = outcome.written
+        return self.dispatch_units_recorded
+
     # -- invoicing (Phase 1B, local only) -------------------------------- #
     def issue_due_invoices(self) -> int:
         """Issue due invoices and credit notes after the sweep when auto-issue is on (0 calls).
@@ -655,6 +683,7 @@ def sync_vinted(
         syncer.sync_events(since=query_start)
         syncer.process_pending_events()
         syncer.sweep_delivered_holds()
+        syncer.record_dispatch()
         syncer.issue_due_invoices()
     except Exception as exc:
         db.rollback()
@@ -686,13 +715,14 @@ def sync_vinted(
     )
     logger.info(
         "Vinted sync %s: %d order(s) (%d new), %d item(s), %d event(s), %d cleared, "
-        "%d invoice(s), %d credit note(s), %d Dotb call(s)",
+        "%d pick row(s), %d invoice(s), %d credit note(s), %d Dotb call(s)",
         status.value,
         syncer.orders_fetched,
         syncer.orders_created,
         syncer.items_upserted,
         syncer.events_fetched,
         syncer.orders_cleared,
+        syncer.dispatch_units_recorded,
         syncer.invoices_issued,
         syncer.credit_notes_issued,
         dotb_calls,
@@ -718,6 +748,7 @@ def sync_vinted(
         orders_cleared=syncer.orders_cleared,
         invoices_issued=syncer.invoices_issued,
         credit_notes_issued=syncer.credit_notes_issued,
+        dispatch_units_recorded=syncer.dispatch_units_recorded,
         errors=tuple(syncer.errors),
         started_at=moment,
         finished_at=finished_at,

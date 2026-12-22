@@ -19,8 +19,13 @@ import type {
   BinAssignResponse,
   CampaignEnsureRequest,
   CampaignMutationResponse,
+  DispatchChannel,
   DispatchPickList,
   DispatchPickResponse,
+  DispatchPickResult,
+  DispatchQueue,
+  DispatchUnpickResult,
+  DispatchVintedRefreshResult,
   FinancesPayoutDetail,
   FinancesPayoutPage,
   FinancesSummary,
@@ -674,6 +679,47 @@ export const inventoryApi = {
   /** Stamp one pick as done (idempotent, local); the row stays for the audit trail. */
   markPicked: (unitId: number): Promise<DispatchPickResponse> =>
     request<DispatchPickResponse>(`/inventory/dispatch/${unitId}/pick`, { method: "POST" }),
+};
+
+/**
+ * Unified dispatch queue (Phase 2B) — one pick list across eBay and Vinted.
+ *
+ * Every helper here is a 0-call local read or write: `refreshVinted` re-derives the Vinted rows
+ * from the local mirror and never triggers a Dotb sync (that stays `vintedApi.sync`).
+ */
+export const dispatchApi = {
+  /** `GET /dispatch` — the queue, its counts and the unlinked Vinted warning lines. */
+  list: ({
+    channel,
+    includePicked = false,
+    limit,
+    signal,
+  }: {
+    channel?: DispatchChannel;
+    includePicked?: boolean;
+    limit?: number;
+    signal?: AbortSignal;
+  } = {}): Promise<DispatchQueue> =>
+    request<DispatchQueue>(
+      `/dispatch${queryString({
+        channel,
+        include_picked: includePicked ? "true" : undefined,
+        limit,
+      })}`,
+      { signal },
+    ),
+
+  /** Stamp one pick as pulled (idempotent, local, never touches stock). */
+  pick: (unitId: number): Promise<DispatchPickResult> =>
+    request<DispatchPickResult>(`/dispatch/${unitId}/pick`, { method: "POST" }),
+
+  /** Undo a mis-tap: put the row back on the list (idempotent, local). */
+  unpick: (unitId: number): Promise<DispatchUnpickResult> =>
+    request<DispatchUnpickResult>(`/dispatch/${unitId}/unpick`, { method: "POST" }),
+
+  /** Re-derive the Vinted pick rows from the local mirror — 0 Dotb calls. */
+  refreshVinted: (): Promise<DispatchVintedRefreshResult> =>
+    request<DispatchVintedRefreshResult>("/dispatch/vinted/refresh", { method: "POST" }),
 };
 
 /** Publishing (Module 5). Estimates and run reads are local; a run is what spends calls. */

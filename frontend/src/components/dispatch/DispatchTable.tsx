@@ -1,0 +1,268 @@
+/**
+ * The unified dispatch table — one shelf-walk list across eBay and Vinted.
+ *
+ * Rows arrive in the server's shelf-walk order (natural bin order, unassigned last, oldest
+ * parcel first inside a bin); this only adds a bin heading where the bin changes and never
+ * re-sorts, so the paper printout can never disagree with the screen. Each row shows what to
+ * pull, which parcel it is for and the fulfillment basics the backend joined locally: the
+ * queue carries no price, no fee and no payout anywhere.
+ */
+
+import { Fragment } from "react";
+
+import { absoluteMediaUrl } from "../../api/endpoints";
+import type { DispatchItem } from "../../api/types";
+
+interface PickGroup {
+  key: string;
+  /** `null` is the unassigned group, which the backend puts last. */
+  bin: string | null;
+  rows: DispatchItem[];
+}
+
+/** Consecutive rows sharing a bin, for the shelf-walk headings (never re-sorts). */
+function groupByBin(rows: DispatchItem[]): PickGroup[] {
+  const groups: PickGroup[] = [];
+  for (const row of rows) {
+    const bin = row.storage_bin;
+    const last = groups[groups.length - 1];
+    if (last && last.bin === bin) {
+      last.rows.push(row);
+      continue;
+    }
+    groups.push({ key: `${bin ?? "unassigned"}-${row.unit_id}`, bin, rows: [row] });
+  }
+  return groups;
+}
+
+/** `2026-12-10T14:03:00Z` → `10 Dec 14:03`, or `—` when the feed omitted the date. */
+function formatDateTime(value: string | null): string {
+  if (!value) return "—";
+  return new Date(value).toLocaleString(undefined, {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+/** `2026-12-15T09:30:00Z` → `15 Dec 2026` — a shipping deadline is a day, not a minute. */
+function formatDate(value: string | null): string {
+  if (!value) return "—";
+  return new Date(value).toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+const CHANNEL_LABELS: Record<DispatchItem["channel"], string> = {
+  EBAY: "eBay",
+  VINTED: "Vinted",
+};
+
+const CHANNEL_STYLES: Record<DispatchItem["channel"], string> = {
+  EBAY: "bg-sky-50 text-sky-700 ring-sky-100",
+  VINTED: "bg-teal-50 text-teal-700 ring-teal-100",
+};
+
+interface DispatchTableProps {
+  items: DispatchItem[];
+  loading: boolean;
+  busyUnitId: number | null;
+  onPick: (row: DispatchItem) => void;
+  onUnpick: (row: DispatchItem) => void;
+}
+
+export function DispatchTable({
+  items,
+  loading,
+  busyUnitId,
+  onPick,
+  onUnpick,
+}: DispatchTableProps) {
+  if (items.length === 0) {
+    return (
+      <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+        <p className="px-4 py-6 text-sm text-slate-500">
+          {loading
+            ? "Loading the pick list…"
+            : "No open picks. Sync eBay from the Inventory page or Vinted from the Vinted page and every sold SKU appears here with its bin."}
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[960px] text-sm">
+          <thead className="bg-slate-50 text-left text-[11px] uppercase tracking-wide text-slate-500">
+            <tr>
+              <th className="px-4 py-2 font-medium">Parcel</th>
+              <th className="px-3 py-2 font-medium">Pull</th>
+              <th className="px-3 py-2 font-medium">Ship to</th>
+              <th className="px-3 py-2 text-right font-medium">To pick</th>
+              <th className="px-3 py-2 text-right font-medium">Available</th>
+              <th className="px-3 py-2" data-print="hide" />
+            </tr>
+          </thead>
+          <tbody>
+            {groupByBin(items).map((group) => (
+              <Fragment key={group.key}>
+                <tr className="border-t border-slate-200 bg-slate-50/80">
+                  <td
+                    colSpan={6}
+                    className="px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-600"
+                  >
+                    {group.bin ? `Bin ${group.bin}` : "No bin — not put away yet"}
+                    <span className="ml-2 font-normal normal-case tracking-normal text-slate-400">
+                      {group.rows.length} row(s) ·{" "}
+                      {group.rows.reduce(
+                        (sum, row) => sum + (row.picked_at ? 0 : row.to_pick),
+                        0,
+                      )}{" "}
+                      unit(s) to pull
+                    </span>
+                  </td>
+                </tr>
+                {group.rows.map((row) => (
+                  <DispatchRow
+                    key={row.unit_id}
+                    row={row}
+                    busy={busyUnitId === row.unit_id}
+                    onPick={() => onPick(row)}
+                    onUnpick={() => onUnpick(row)}
+                  />
+                ))}
+              </Fragment>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="border-t border-slate-100 px-4 py-2 text-[11px] text-slate-400">
+        One row per order and SKU, in shelf-walk order: natural bin order (A-2 before A-10),
+        unassigned last, oldest parcel first inside a bin. Available is the product&rsquo;s current
+        quantity, so a red number means the shelf cannot cover the pick. Picking never changes
+        stock, and this screen never shows a price, a fee or a payout.
+      </p>
+    </section>
+  );
+}
+
+interface DispatchRowProps {
+  row: DispatchItem;
+  busy: boolean;
+  onPick: () => void;
+  onUnpick: () => void;
+}
+
+function DispatchRow({ row, busy, onPick, onUnpick }: DispatchRowProps) {
+  const picked = row.picked_at !== null;
+  const short = !picked && row.available < row.to_pick;
+  return (
+    <tr
+      className={`border-t border-slate-100 ${
+        busy ? "opacity-60" : picked ? "bg-slate-50/60" : "hover:bg-slate-50"
+      }`}
+    >
+      <td className="px-4 py-2">
+        <div className="flex items-center gap-2">
+          <span className="grid h-9 w-9 shrink-0 place-items-center overflow-hidden rounded-md bg-slate-100 text-[10px] text-slate-400">
+            {row.thumbnail_url ? (
+              <img
+                src={absoluteMediaUrl(row.thumbnail_url)}
+                alt={row.title ?? row.sku_code}
+                loading="lazy"
+                className="h-full w-full object-cover"
+              />
+            ) : (
+              row.channel.slice(0, 2)
+            )}
+          </span>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ring-1 ring-inset ${CHANNEL_STYLES[row.channel]}`}
+              >
+                {CHANNEL_LABELS[row.channel]}
+              </span>
+              {picked ? (
+                <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-100">
+                  Picked
+                </span>
+              ) : null}
+            </div>
+            <p className="mt-0.5 max-w-[180px] truncate font-mono text-[11px] text-slate-600">
+              {row.order_ref}
+            </p>
+            <p className="text-[11px] text-slate-400">{formatDateTime(row.ordered_at)}</p>
+          </div>
+        </div>
+      </td>
+      <td className="max-w-[260px] px-3 py-2">
+        <p className="truncate text-slate-800" title={row.title ?? row.sku_code}>
+          {row.title || "Untitled item"}
+        </p>
+        <p className="truncate font-mono text-[11px] text-slate-400">{row.sku_code}</p>
+      </td>
+      <td className="max-w-[240px] px-3 py-2">
+        <p className="truncate text-[12px] text-slate-700" title={row.buyer_name ?? undefined}>
+          {row.buyer_name || "—"}
+        </p>
+        <p className="truncate text-[11px] text-slate-400">
+          {[row.carrier_name, row.tracking_code].filter(Boolean).join(" · ") || "No carrier yet"}
+        </p>
+        <p className="text-[11px] text-slate-400">
+          Ship by {formatDate(row.shipping_deadline_date)}
+          {row.shipping_label_url ? (
+            <>
+              {" · "}
+              <a
+                href={row.shipping_label_url}
+                target="_blank"
+                rel="noreferrer"
+                className="font-medium text-brand-700 underline decoration-dotted hover:text-brand-600"
+              >
+                Label
+              </a>
+            </>
+          ) : null}
+        </p>
+      </td>
+      <td className="px-3 py-2 text-right text-base font-semibold tabular-nums text-slate-800">
+        {row.to_pick}
+      </td>
+      <td
+        className={`px-3 py-2 text-right text-base font-semibold tabular-nums ${
+          short ? "text-rose-600" : "text-slate-600"
+        }`}
+        title={short ? `Only ${row.available} on the shelf for ${row.to_pick} to pull` : undefined}
+      >
+        {row.available}
+      </td>
+      <td className="px-3 py-2 text-right" data-print="hide">
+        {picked ? (
+          <button
+            type="button"
+            onClick={onUnpick}
+            disabled={busy}
+            className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+          >
+            {busy ? "Saving…" : "Unpick"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={onPick}
+            disabled={busy}
+            className="rounded-md border border-emerald-300 px-2 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
+          >
+            {busy ? "Saving…" : "Picked"}
+          </button>
+        )}
+      </td>
+    </tr>
+  );
+}
+

@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from app.core.exceptions import NotFoundError
 from app.db.enums import ProductStatus, SkuStatus
-from app.models.dispatch import DispatchUnit
+from app.models.dispatch import DISPATCH_CHANNELS, DispatchUnit
 from app.models.product import Product
 from app.models.sku import Sku
 from app.services import dispatch_service
@@ -326,3 +326,177 @@ def test_a_later_sync_never_reopens_a_picked_row(db_session) -> None:
 def test_mark_picked_rejects_an_unknown_unit(db_session) -> None:
     with pytest.raises(NotFoundError):
         dispatch_service.mark_picked(db_session, 424_242)
+
+
+# --------------------------------------------------------------------------- #
+# Phase 2B — channels, unpick, the recent-picked window and the cap
+# --------------------------------------------------------------------------- #
+NOW = datetime(2026, 12, 20, 12, 0)
+
+
+def _vinted_unit(
+    db: Session,
+    product: Product,
+    *,
+    order_ref: str = "V-1",
+    sku: str = "SKU-0001",
+    quantity: int = 1,
+    ordered_at: datetime | None = ORDERED_AT,
+) -> DispatchUnit:
+    """One Vinted pick row, written the way the Vinted derivation writes it."""
+    unit = DispatchUnit(
+        product_id=product.id,
+        sku_code=sku,
+        channel="VINTED",
+        ebay_order_id=order_ref,
+        marketplace_id="VINTED",
+        quantity=quantity,
+        ordered_at=ordered_at,
+    )
+    db.add(unit)
+    db.flush()
+    return unit
+
+
+def test_the_same_order_and_sku_can_exist_on_both_channels(db_session) -> None:
+    product = _product(db_session, sku="SKU-0001", quantity=5)
+    dispatch_service.record_units(
+        db_session, [_order("O-1", ("SKU-0001", 1))], marketplace_id=MARKETPLACE
+    )
+    _vinted_unit(db_session, product, order_ref="O-1")
+
+    # The legacy list is eBay-only, so a Vinted row never leaks into that contract.
+    ebay_only = dispatch_service.open_picks(db_session)
+    assert [row.channel for row in ebay_only.rows] == ["EBAY"]
+    assert dispatch_service.open_count(db_session) == 1
+
+    # The unified queue reads both channels, and the two rows are distinct picks.
+    both = dispatch_service.open_picks(db_session, channels=DISPATCH_CHANNELS)
+    assert both.total == 2
+    assert both.by_channel == {"EBAY": 1, "VINTED": 1}
+    assert {row.order_ref for row in both.rows} == {"O-1"}
+    assert both.units == 2
+    assert both.orders == 2  # one parcel per channel, same order id
+    assert dispatch_service.open_count(db_session, channels=DISPATCH_CHANNELS) == 2
+
+
+def test_a_channel_scoped_pick_does_not_see_the_other_channel(db_session) -> None:
+    product = _product(db_session, sku="SKU-0001", quantity=5)
+    unit = _vinted_unit(db_session, product)
+
+    # The legacy eBay route passes channel="EBAY": a Vinted id reads as "no such unit".
+    with pytest.raises(NotFoundError):
+        dispatch_service.mark_picked(db_session, unit.id, channel="EBAY")
+    with pytest.raises(NotFoundError):
+        dispatch_service.unpick(db_session, unit.id, channel="EBAY")
+
+    # The unified queue leaves the channel open and stamps it.
+    picked = dispatch_service.mark_picked(db_session, unit.id)
+    assert picked.already_picked is False
+    assert unit.picked_at is not None
+    # Picking never touches stock.
+    assert product.quantity == 5
+
+
+def test_unpick_puts_a_picked_row_back_and_is_idempotent(db_session) -> None:
+    product = _product(db_session, sku="SKU-0001", quantity=2)
+    unit = _vinted_unit(db_session, product, order_ref="V-1")
+    dispatch_service.mark_picked(db_session, unit.id)
+    assert dispatch_service.open_count(db_session, channels=DISPATCH_CHANNELS) == 0
+
+    undone = dispatch_service.unpick(db_session, unit.id)
+
+    assert undone.already_open is False
+    assert undone.row.unit.picked_at is None
+    assert dispatch_service.open_count(db_session, channels=DISPATCH_CHANNELS) == 1
+
+    # Unpicking an open row is a no-op that says so.
+    again = dispatch_service.unpick(db_session, unit.id)
+    assert again.already_open is True
+    assert again.row.unit.picked_at is None
+
+
+def test_unpick_rejects_an_unknown_unit(db_session) -> None:
+    with pytest.raises(NotFoundError):
+        dispatch_service.unpick(db_session, 424_242)
+
+
+def test_include_picked_keeps_only_the_last_week_and_sorts_them_last(db_session) -> None:
+    product = _product(db_session, sku="SKU-0001", quantity=10)
+    _vinted_unit(db_session, product, order_ref="V-OPEN")
+    recent = _vinted_unit(db_session, product, order_ref="V-RECENT")
+    stale = _vinted_unit(db_session, product, order_ref="V-STALE")
+    dispatch_service.mark_picked(db_session, recent.id, now=NOW - timedelta(days=1))
+    dispatch_service.mark_picked(db_session, stale.id, now=NOW - timedelta(days=8))
+
+    default = dispatch_service.open_picks(db_session, channels=DISPATCH_CHANNELS, now=NOW)
+    assert [row.order_ref for row in default.rows] == ["V-OPEN"]
+    assert default.picked_rows == 0
+    assert default.open_total == 1
+
+    with_picked = dispatch_service.open_picks(
+        db_session, channels=DISPATCH_CHANNELS, include_picked=True, now=NOW
+    )
+    # The open row leads, the recent pick trails it, the stale pick has aged out.
+    assert [row.order_ref for row in with_picked.rows] == ["V-OPEN", "V-RECENT"]
+    assert with_picked.picked_rows == 1
+    # The work totals describe open rows only, and open_total ignores the toggle.
+    assert with_picked.units == 1
+    assert with_picked.orders == 1
+    assert with_picked.open_total == 1
+
+
+def test_limit_caps_after_the_walk_and_reports_the_cap(db_session) -> None:
+    _product(db_session, sku="SKU-0001", quantity=50)
+    dispatch_service.record_units(
+        db_session,
+        [_order(f"O-{index}", ("SKU-0001", 1)) for index in range(5)],
+        marketplace_id=MARKETPLACE,
+    )
+
+    picks = dispatch_service.open_picks(db_session, limit=3)
+
+    assert picks.total == 3
+    assert picks.excluded == 2
+    assert picks.truncated is True
+    # The cap never hides how much work is actually waiting.
+    assert picks.open_total == 5
+    assert dispatch_service.open_picks(db_session).truncated is False
+
+
+def test_record_units_writes_the_named_channel_without_touching_ebay_rows(db_session) -> None:
+    _product(db_session, sku="SKU-0001", quantity=5)
+
+    assert (
+        dispatch_service.record_units(
+            db_session, [_order("O-1", ("SKU-0001", 1))], marketplace_id=MARKETPLACE
+        )
+        == 1
+    )
+    assert (
+        dispatch_service.record_units(
+            db_session,
+            [_order("O-1", ("SKU-0001", 2))],
+            marketplace_id="VINTED",
+            channel="VINTED",
+        )
+        == 1
+    )
+
+    units = _units(db_session)
+    assert [(unit.channel, unit.quantity, unit.marketplace_id) for unit in units] == [
+        ("EBAY", 1, MARKETPLACE),
+        ("VINTED", 2, "VINTED"),
+    ]
+
+    # Re-reading the Vinted feed refreshes its own row and leaves the eBay row alone.
+    assert (
+        dispatch_service.record_units(
+            db_session,
+            [_order("O-1", ("SKU-0001", 2))],
+            marketplace_id="VINTED",
+            channel="VINTED",
+        )
+        == 0
+    )
+

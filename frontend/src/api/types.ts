@@ -1715,6 +1715,101 @@ export interface DispatchPickResponse {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Unified dispatch queue (Phase 2B) — `GET /dispatch`, `/dispatch/vinted/refresh`
+ *
+ * One pick list across eBay and Vinted. Every route is a local read or a local write (0
+ * network calls) and **no field here is money**: identity, quantity, timestamps, fulfillment.
+ * ------------------------------------------------------------------------- */
+
+/** Which marketplace the parcel was sold on. */
+export type DispatchChannel = "EBAY" | "VINTED";
+
+/** One pick row: what to pull, where the shelf is, and the parcel's fulfillment basics. */
+export interface DispatchItem {
+  unit_id: number;
+  channel: DispatchChannel;
+  product_id: number;
+  sku_code: string;
+  title: string | null;
+  storage_bin: string | null;
+  /** The channel's own order id (eBay order id, Dotb order uuid). */
+  order_ref: string;
+  marketplace_id: string;
+  to_pick: number;
+  /** Units still on the shelf — `available < to_pick` is a short pick. */
+  available: number;
+  ordered_at: string | null;
+  picked_at: string | null;
+  /** The product's primary photo, else the Vinted item's own thumbnail. */
+  thumbnail_url: string | null;
+  buyer_name: string | null;
+  account_login: string | null;
+  shipping_deadline_date: string | null;
+  carrier_name: string | null;
+  tracking_code: string | null;
+  /** A label that already exists on the mirror; linking to it never orders one. */
+  shipping_label_url: string | null;
+}
+
+/** A pickable Vinted item with no catalogue link: a warning line, not a pick row. */
+export interface DispatchUnlinkedItem {
+  order_ref: string;
+  title: string | null;
+  sku_code: string | null;
+  buyer_name: string | null;
+  shipping_deadline_date: string | null;
+  carrier_name: string | null;
+  shipping_label_url: string | null;
+  thumbnail_url: string | null;
+}
+
+/** `GET /dispatch` — the queue, its header numbers and the unlinked Vinted warning lines. */
+export interface DispatchQueue {
+  items: DispatchItem[];
+  /** Rows returned (one per order and SKU). */
+  total: number;
+  /** Every open row on the requested channels, capped by nothing. */
+  open_total: number;
+  /** Physical units to pull across the open rows returned. */
+  units: number;
+  /** Distinct parcels across the open rows returned. */
+  orders: number;
+  /** Open rows the shelf cannot cover (`available < to_pick`). */
+  short: number;
+  /** Returned rows already picked (only with `include_picked=true`). */
+  picked: number;
+  /** Returned rows per channel. */
+  by_channel: Partial<Record<DispatchChannel, number>>;
+  /** `true` when `limit` dropped rows from this response. */
+  truncated: boolean;
+  /** Pickable Vinted items with no catalogue link (always the exact count). */
+  unlinked_vinted_count: number;
+  unlinked_vinted_items: DispatchUnlinkedItem[];
+}
+
+/** `POST /dispatch/{unit_id}/pick` — idempotent; `remaining` counts every channel. */
+export interface DispatchPickResult {
+  item: DispatchItem;
+  already_picked: boolean;
+  remaining: number;
+}
+
+/** `POST /dispatch/{unit_id}/unpick` — the deliberate undo of a mis-tap. */
+export interface DispatchUnpickResult {
+  item: DispatchItem;
+  already_open: boolean;
+  remaining: number;
+}
+
+/** `POST /dispatch/vinted/refresh` — a local re-derive of the Vinted rows, 0 Dotb calls. */
+export interface DispatchVintedRefreshResult {
+  written: number;
+  open_total: number;
+  unlinked_vinted_count: number;
+  unlinked_vinted_items: DispatchUnlinkedItem[];
+}
+
+/* ------------------------------------------------------------------------- *
  * Promoted Listings Standard (P6) — `/marketing/*` and the inventory ad actions
  *
  * Reads of the campaign link are 0 eBay calls; verify is 1, ensure 1–3, and every ad action
@@ -2498,6 +2593,8 @@ export interface VintedSyncResult {
   orders_cleared: number;
   invoices_issued: number;
   credit_notes_issued: number;
+  /** Dispatch pick rows derived from the mirror by this run (0 extra Dotb calls). */
+  dispatch_units_recorded: number;
   errors: string[];
   started_at: string | null;
   finished_at: string | null;

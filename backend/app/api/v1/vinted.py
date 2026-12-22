@@ -131,6 +131,7 @@ def _sync_response(outcome: SyncOutcome) -> VintedSyncResponse:
         orders_cleared=outcome.orders_cleared,
         invoices_issued=outcome.invoices_issued,
         credit_notes_issued=outcome.credit_notes_issued,
+        dispatch_units_recorded=outcome.dispatch_units_recorded,
         errors=list(outcome.errors),
         started_at=outcome.started_at,
         finished_at=outcome.finished_at,

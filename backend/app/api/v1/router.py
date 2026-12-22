@@ -7,6 +7,7 @@ from fastapi import APIRouter
 from app.api.v1 import (
     ai,
     backups,
+    dispatch,
     ebay,
     finances,
     health,
@@ -36,6 +37,7 @@ api_router.include_router(ai.router)
 api_router.include_router(ebay.router)
 api_router.include_router(publish.router)
 api_router.include_router(inventory.router)
+api_router.include_router(dispatch.router)
 api_router.include_router(settings.router)
 api_router.include_router(pricing.router)
 api_router.include_router(marketing.router)

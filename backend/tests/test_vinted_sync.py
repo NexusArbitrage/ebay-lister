@@ -13,6 +13,7 @@ from app.db.enums import (
     VintedEventStatus,
     VintedOrderLifecycle,
 )
+from app.models.dispatch import DispatchUnit
 from app.models.vinted import (
     VintedAccount,
     VintedEvent,
@@ -579,3 +580,35 @@ def test_a_cancelled_order_lands_in_the_cancelled_lifecycle(db_session) -> None:
     assert order.lifecycle_state is VintedOrderLifecycle.CANCELLED
     assert order.cancelled_at == NOW
     assert order.cleared_at is None
+
+
+def test_a_sync_derives_the_vinted_pick_rows_for_free(db_session) -> None:
+    """Phase 2B: the sync is the Dotb caller; deriving the pick rows costs 0 extra calls."""
+    seed_product("SKU-0001")
+    packed = order_payload(
+        normalized_status="packed", status="Packed", transaction_user_status="packed"
+    )
+    shipped = order_payload(
+        order_id=ORDER_ID_2,
+        items=[order_item_payload(id=ORDER_ITEM_ID_2, sku="SKU-0001")],
+        order_date="2026-12-14T09:30:00Z",
+        status_updated_at="2026-12-19T09:30:00Z",
+    )
+    fake = FakeDotb(orders=[packed, shipped])
+
+    outcome = _sync(db_session, fake)
+
+    # Only the packed order is work; the shipped one has already left the seller.
+    assert outcome.dispatch_units_recorded == 1
+    units = list(db_session.scalars(select(DispatchUnit)))
+    assert [(unit.channel, unit.marketplace_id, unit.ebay_order_id) for unit in units] == [
+        ("VINTED", "VINTED", ORDER_ID)
+    ]
+    assert units[0].quantity == 1
+    assert units[0].picked_at is None
+
+    # A second sync re-derives the same rows and reports nothing new (still 0 extra calls).
+    again = _sync(db_session, fake)
+    assert again.dispatch_units_recorded == 0
+    assert _count(db_session, DispatchUnit) == 1
+

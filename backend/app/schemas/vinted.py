@@ -410,6 +410,8 @@ class VintedSyncResponse(BaseModel):
     orders_cleared: int = 0
     invoices_issued: int = 0
     credit_notes_issued: int = 0
+    #: Dispatch pick rows the run's Vinted derivation wrote (Phase 2B, 0 Dotb calls).
+    dispatch_units_recorded: int = 0
     errors: list[str] = Field(default_factory=list)
     started_at: UtcDatetime | None = None
     finished_at: UtcDatetime | None = None
