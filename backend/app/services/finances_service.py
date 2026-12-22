@@ -961,7 +961,9 @@ def cogs_by_order(db: Session, order_ids: Iterable[str]) -> dict[str, int | None
     """``order_id -> cost_cents`` from the dispatch units' products, ``None`` when unknown.
 
     One query for every order in the payout; an order that is not on the pick list, or whose
-    product has no ``cost_cents``, maps to ``None`` so the profit refuses to guess.
+    product has no ``cost_cents``, maps to ``None`` so the profit refuses to guess. Only
+    ``EBAY`` dispatch rows count (migration 0020): a Vinted order id can never collide with an
+    eBay one, but the channel scope keeps the join honest either way.
     """
     wanted = {str(order).strip() for order in order_ids if str(order or "").strip()}
     if not wanted:
@@ -969,7 +971,10 @@ def cogs_by_order(db: Session, order_ids: Iterable[str]) -> dict[str, int | None
     rows = db.execute(
         select(DispatchUnit.ebay_order_id, DispatchUnit.quantity, Product.cost_cents)
         .join(Product, Product.id == DispatchUnit.product_id)
-        .where(DispatchUnit.ebay_order_id.in_(wanted))
+        .where(
+            DispatchUnit.channel == "EBAY",
+            DispatchUnit.ebay_order_id.in_(wanted),
+        )
     ).all()
     totals: dict[str, int | None] = {}
     for order_id, quantity, cost_cents in rows:

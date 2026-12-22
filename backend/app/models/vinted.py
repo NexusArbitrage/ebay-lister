@@ -24,7 +24,17 @@ write back to Vinted. Six tables:
   CHECK that ``gross_cents = net_cents + vat_cents`` (no non-negative CHECK — a credit note's
   amounts are negated). Migration ``0019`` adds ``tax_point_date``, ``related_invoice_id``,
   the ``lines`` / ``vat_breakdown`` snapshots, the frozen ``notes`` footer and the unique
-  ``(order_id, doc_type)`` index.
+  ``(order_id, doc_type)`` index. Migration ``0020`` adds ``tax_point_source``
+  (``PAYOUT`` / ``REFUND`` / ``ISSUED``).
+* :class:`VintedPayout` — the Phase 2A cash-basis withdrawal ledger (migration ``0020``): one
+  row per bank withdrawal, unique on the deterministic ``row_hash`` so a re-imported statement
+  is a no-op. A payout is reconciled exactly when
+  ``difference_cents = amount_cents − (allocated_orders_cents + adjustments_cents) == 0``.
+  ``vinted_orders.vinted_payout_id`` links the orders it batched (and ``withdrawn_at`` is
+  stamped from its ``payout_date``); ``vinted_invoices.tax_point_date`` is the cash-basis tax
+  point, so the invoice is dated by the withdrawal and not by the issue moment.
+* :class:`VintedPayoutAdjustment` — the signed non-order lines of a withdrawal (``PROMO_FEE``,
+  ``BUMP``, ``WARDROBE_SPOTLIGHT``, ``BALANCE_SPEND``, ``OTHER``), cascaded with the payout.
 """
 
 from __future__ import annotations
@@ -91,6 +101,10 @@ class VintedOrder(Base):
     dotb_order_id: Mapped[str] = mapped_column(sa.String(64), nullable=False)
     account_id: Mapped[int | None] = mapped_column(
         sa.ForeignKey("vinted_accounts.id", ondelete="SET NULL")
+    )
+    #: The withdrawal that batched this order (migration 0020); ``None`` = not yet batched.
+    vinted_payout_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("vinted_payouts.id", ondelete="SET NULL")
     )
     account_login: Mapped[str | None] = mapped_column(sa.String(128))
     #: Buyer display fields (the full buyer block lives in ``raw``).
@@ -161,6 +175,7 @@ class VintedOrder(Base):
     raw: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
 
     account: Mapped[VintedAccount | None] = relationship(back_populates="orders")
+    payout: Mapped[VintedPayout | None] = relationship(back_populates="orders")
     items: Mapped[list[VintedOrderItem]] = relationship(
         back_populates="order",
         cascade="all, delete-orphan",
@@ -174,6 +189,7 @@ class VintedOrder(Base):
         sa.Index("ix_vinted_orders_lifecycle_state", "lifecycle_state"),
         sa.Index("ix_vinted_orders_order_date", "order_date"),
         sa.Index("ix_vinted_orders_estimated_clear_at", "estimated_clear_at"),
+        sa.Index("ix_vinted_orders_payout", "vinted_payout_id"),
     )
 
 
@@ -369,6 +385,9 @@ class VintedInvoice(Base):
     #: payment/refund settlement — under UK VAT Cash Accounting it is the payment date, and
     #: the PDF prints the cash-accounting wording while this is empty.
     tax_point_date: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    #: Where ``tax_point_date`` came from (migration 0020): ``PAYOUT``, ``REFUND`` or
+    #: ``ISSUED`` (a credit-note fallback dated by its issue moment).
+    tax_point_source: Mapped[str | None] = mapped_column(sa.String(16))
     currency: Mapped[str] = mapped_column(
         sa.String(8), nullable=False, default="GBP", server_default="GBP"
     )
@@ -424,11 +443,100 @@ class VintedInvoice(Base):
     )
 
 
+class VintedPayout(Base):
+    """One bank withdrawal from Vinted (Phase 2A, migration 0020) — the cash-basis ledger."""
+
+    __tablename__ = "vinted_payouts"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    #: The date the money left Vinted / landed in the bank, stored at 00:00 UTC.
+    payout_date: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False)
+    #: Signed integer cents in ``currency`` (a payout is positive; a clawback may not be).
+    amount_cents: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(
+        sa.String(8), nullable=False, default="GBP", server_default="GBP"
+    )
+    #: ``CSV`` (a bank statement import) or ``MANUAL`` (the one-click Record withdrawal flow).
+    source: Mapped[str] = mapped_column(
+        sa.String(16), nullable=False, default="CSV", server_default="CSV"
+    )
+    bank_reference: Mapped[str | None] = mapped_column(sa.String(255))
+    description: Mapped[str | None] = mapped_column(sa.String(512))
+    #: The Dotb account the owner attributed the withdrawal to, when they picked one.
+    dotb_account_id: Mapped[str | None] = mapped_column(sa.String(64))
+    #: Deterministic fingerprint of the row, UNIQUE — a re-imported statement changes nothing.
+    row_hash: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    #: The three totals the CHECK locks together:
+    #: ``difference_cents = amount_cents - (allocated_orders_cents + adjustments_cents)``.
+    allocated_orders_cents: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    adjustments_cents: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    difference_cents: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+
+    adjustments: Mapped[list[VintedPayoutAdjustment]] = relationship(
+        back_populates="payout",
+        cascade="all, delete-orphan",
+        order_by="VintedPayoutAdjustment.id",
+    )
+    orders: Mapped[list[VintedOrder]] = relationship(
+        back_populates="payout", order_by="VintedOrder.id"
+    )
+
+    @property
+    def reconciled(self) -> bool:
+        """``True`` when the orders plus the adjustments add up to the banked amount."""
+        return int(self.difference_cents or 0) == 0
+
+    __table_args__ = (
+        sa.UniqueConstraint("row_hash", name="uq_vinted_payouts_row_hash"),
+        sa.CheckConstraint(
+            "difference_cents = amount_cents - (allocated_orders_cents + adjustments_cents)",
+            name="ck_vinted_payouts_difference",
+        ),
+        sa.Index("ix_vinted_payouts_payout_date", "payout_date"),
+        sa.Index("ix_vinted_payouts_source", "source"),
+    )
+
+
+class VintedPayoutAdjustment(Base):
+    """One signed non-order line of a withdrawal (a promo fee, a bump, a balance spend…)."""
+
+    __tablename__ = "vinted_payout_adjustments"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    vinted_payout_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("vinted_payouts.id", ondelete="CASCADE"), nullable=False
+    )
+    #: ``PROMO_FEE`` / ``BUMP`` / ``WARDROBE_SPOTLIGHT`` / ``BALANCE_SPEND`` / ``OTHER`` —
+    #: plain ``String(32)`` on purpose, so an unknown type never aborts an import.
+    adjustment_type: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    description: Mapped[str] = mapped_column(
+        sa.String(255), nullable=False, default="", server_default=""
+    )
+    #: Signed integer cents: an addition to the withdrawal is positive, a deduction negative.
+    amount_cents: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+
+    payout: Mapped[VintedPayout] = relationship(back_populates="adjustments")
+
+    __table_args__ = (
+        sa.Index("ix_vinted_payout_adjustments_payout", "vinted_payout_id"),
+    )
+
+
 __all__ = [
     "VintedAccount",
     "VintedEvent",
     "VintedInvoice",
     "VintedOrder",
     "VintedOrderItem",
+    "VintedPayout",
+    "VintedPayoutAdjustment",
     "VintedSyncRun",
 ]

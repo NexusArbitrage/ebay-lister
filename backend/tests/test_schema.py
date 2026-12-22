@@ -1,4 +1,4 @@
-"""Schema-level guarantees: 34 tables, WAL, foreign keys and the seeded defaults."""
+"""Schema-level guarantees: 36 tables, WAL, foreign keys and the seeded defaults."""
 
 from __future__ import annotations
 
@@ -39,6 +39,8 @@ EXPECTED_TABLES = {
     "vinted_invoices",
     "vinted_order_items",
     "vinted_orders",
+    "vinted_payout_adjustments",
+    "vinted_payouts",
     "vinted_sync_runs",
     "xero_connections",
     "xero_documents",
@@ -64,8 +66,8 @@ EXPECTED_SETTING_KEYS = {
 }
 
 
-def test_model_registry_declares_thirty_four_tables() -> None:
-    assert len(MODEL_TABLES) == 34
+def test_model_registry_declares_thirty_six_tables() -> None:
+    assert len(MODEL_TABLES) == 36
     assert set(MODEL_TABLES) == EXPECTED_TABLES
 
 
@@ -1379,4 +1381,208 @@ def test_vinted_0019_guards_vat_treatments_and_allows_negative_credit_notes(engi
         connection.execute(text("DELETE FROM vinted_orders WHERE dotb_order_id = 'order-0019'"))
         connection.execute(text("DELETE FROM products WHERE sku_code = 'SKU-9998'"))
         connection.execute(text("DELETE FROM skus WHERE code = 'SKU-9998'"))
+
+
+def test_vinted_payouts_0020_migration_round_trips(tmp_path) -> None:
+    """``0020`` adds the payout ledger and the dispatch channel, and downgrades cleanly."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "payouts.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    def describe() -> tuple[set[str], set[str], str]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                tables = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                indexes = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                    )
+                }
+                dispatch_sql = str(
+                    connection.exec_driver_sql(
+                        "SELECT sql FROM sqlite_master "
+                        "WHERE type='table' AND name='dispatch_units'"
+                    ).scalar_one()
+                )
+        finally:
+            local.dispose()
+        return tables, indexes, dispatch_sql
+
+    def columns(table: str) -> set[str]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                return {
+                    row[1]
+                    for row in connection.exec_driver_sql(f"PRAGMA table_info({table})")
+                }
+        finally:
+            local.dispose()
+
+    command.upgrade(config, "head")
+    tables, indexes, dispatch_sql = describe()
+    assert {"vinted_payouts", "vinted_payout_adjustments"} <= tables
+    assert {
+        "payout_date",
+        "amount_cents",
+        "currency",
+        "source",
+        "bank_reference",
+        "row_hash",
+        "allocated_orders_cents",
+        "adjustments_cents",
+        "difference_cents",
+    } <= columns("vinted_payouts")
+    assert {
+        "vinted_payout_id",
+        "adjustment_type",
+        "description",
+        "amount_cents",
+        "created_at",
+    } <= columns("vinted_payout_adjustments")
+    assert "vinted_payout_id" in columns("vinted_orders")
+    assert "tax_point_source" in columns("vinted_invoices")
+    assert "channel" in columns("dispatch_units")
+    assert "uq_dispatch_units_channel_order_sku" in dispatch_sql
+    assert "uq_dispatch_units_order_sku" not in dispatch_sql
+    assert "ck_dispatch_units_channel" in dispatch_sql
+    assert "ix_dispatch_units_channel_picked" in indexes
+    assert "ix_vinted_orders_payout" in indexes
+    assert "ix_vinted_payout_adjustments_payout" in indexes
+
+    command.downgrade(config, "0019")
+    tables, indexes, dispatch_sql = describe()
+    assert not ({"vinted_payouts", "vinted_payout_adjustments"} & tables)
+    assert "vinted_payout_id" not in columns("vinted_orders")
+    assert "tax_point_source" not in columns("vinted_invoices")
+    assert "channel" not in columns("dispatch_units")
+    assert "uq_dispatch_units_order_sku" in dispatch_sql
+    assert "uq_dispatch_units_channel_order_sku" not in dispatch_sql
+    assert "ix_dispatch_units_channel_picked" not in indexes
+
+    command.upgrade(config, "head")
+    tables, indexes, dispatch_sql = describe()
+    assert {"vinted_payouts", "vinted_payout_adjustments"} <= tables
+    assert "tax_point_source" in columns("vinted_invoices")
+    assert "uq_dispatch_units_channel_order_sku" in dispatch_sql
+
+
+def test_vinted_0020_guards_the_payout_arithmetic_and_the_dispatch_channel(engine) -> None:
+    """The difference CHECK, the row_hash unique key and the channel CHECK all bite."""
+    payout_insert = text(
+        "INSERT INTO vinted_payouts "
+        "(payout_date, amount_cents, currency, source, row_hash, allocated_orders_cents, "
+        "adjustments_cents, difference_cents, created_at) VALUES "
+        "('2026-12-21 00:00:00', :amount, 'GBP', 'MANUAL', :hash, :allocated, :adjustments, "
+        ":difference, '2026-12-21 00:00:00')"
+    )
+    valid = {
+        "amount": 3500,
+        "hash": "hash-valid",
+        "allocated": 3800,
+        "adjustments": -300,
+        "difference": 0,
+    }
+    with engine.begin() as connection:
+        connection.execute(payout_insert, valid)
+
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(payout_insert, {**valid, "hash": "hash-bad", "difference": 1})
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(payout_insert, {**valid, "allocated": 3000, "difference": 800})
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(payout_insert, valid)
+
+    with engine.begin() as connection:
+        payout_id = int(
+            connection.execute(
+                text("SELECT id FROM vinted_payouts WHERE row_hash = 'hash-valid'")
+            ).scalar_one()
+        )
+        connection.execute(
+            text(
+                "INSERT INTO vinted_payout_adjustments (vinted_payout_id, adjustment_type, "
+                "description, amount_cents, created_at) VALUES "
+                f"({payout_id}, 'PROMO_FEE', '', -300, '2026-12-21 00:00:00')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO skus (code, prefix, sequence_number, status, created_at) "
+                "VALUES ('SKU-0020', 'SKU', 990020, 'ASSIGNED', '2026-12-21 00:00:00')"
+            )
+        )
+        sku_id = int(
+            connection.execute(text("SELECT id FROM skus WHERE code = 'SKU-0020'")).scalar_one()
+        )
+        connection.execute(
+            text(
+                "INSERT INTO products (sku_id, sku_code, created_at, updated_at) "
+                "VALUES (:sku, 'SKU-0020', '2026-12-21 00:00:00', '2026-12-21 00:00:00')"
+            ),
+            {"sku": sku_id},
+        )
+        product_id = int(
+            connection.execute(
+                text("SELECT id FROM products WHERE sku_code = 'SKU-0020'")
+            ).scalar_one()
+        )
+
+    dispatch_insert = text(
+        "INSERT INTO dispatch_units (product_id, sku_code, channel, ebay_order_id, "
+        "marketplace_id, quantity, created_at, updated_at) VALUES "
+        "(:product, 'SKU-0020', :channel, :order_id, 'EBAY_GB', 1, '2026-12-21 00:00:00', "
+        "'2026-12-21 00:00:00')"
+    )
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                dispatch_insert,
+                {"product": product_id, "channel": "AMAZON", "order_id": "order-x"},
+            )
+
+    # The same order id fits once per channel (the new unique key carries the channel).
+    with engine.begin() as connection:
+        connection.execute(
+            dispatch_insert,
+            {"product": product_id, "channel": "EBAY", "order_id": "order-shared"},
+        )
+        connection.execute(
+            dispatch_insert,
+            {"product": product_id, "channel": "VINTED", "order_id": "order-shared"},
+        )
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                dispatch_insert,
+                {"product": product_id, "channel": "VINTED", "order_id": "order-shared"},
+            )
+
+    with engine.begin() as connection:
+        connection.execute(text("DELETE FROM dispatch_units WHERE sku_code = 'SKU-0020'"))
+        connection.execute(text("DELETE FROM products WHERE sku_code = 'SKU-0020'"))
+        connection.execute(text("DELETE FROM skus WHERE code = 'SKU-0020'"))
+        connection.execute(
+            text("DELETE FROM vinted_payout_adjustments WHERE vinted_payout_id = :id"),
+            {"id": payout_id},
+        )
+        connection.execute(text("DELETE FROM vinted_payouts WHERE row_hash = 'hash-valid'"))
 

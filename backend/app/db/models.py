@@ -36,6 +36,8 @@ from app.models.vinted import (
     VintedInvoice,
     VintedOrder,
     VintedOrderItem,
+    VintedPayout,
+    VintedPayoutAdjustment,
     VintedSyncRun,
 )
 from app.models.xero import XeroConnection, XeroDocument
@@ -76,6 +78,8 @@ MODEL_TABLES: tuple[str, ...] = (
     VintedEvent.__tablename__,
     VintedSyncRun.__tablename__,
     VintedInvoice.__tablename__,
+    VintedPayout.__tablename__,
+    VintedPayoutAdjustment.__tablename__,
 )
 
 __all__ = [
@@ -112,6 +116,8 @@ __all__ = [
     "VintedInvoice",
     "VintedOrder",
     "VintedOrderItem",
+    "VintedPayout",
+    "VintedPayoutAdjustment",
     "VintedSyncRun",
     "XeroConnection",
     "XeroDocument",

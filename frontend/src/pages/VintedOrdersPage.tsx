@@ -1,11 +1,13 @@
 /**
- * Vinted — mirrored orders, their money-cycle state, the Dotb sync and the invoices (`/vinted`).
+ * Vinted — mirrored orders, their money-cycle state, the Dotb sync, the invoices, the
+ * cash-basis payouts and the VAT summary (`/vinted`).
  *
  * Call budget is the contract:
  *
- * 1. **Everything on screen is free.** The status strip, the orders table, the filters, the
- *    order drawer and everything in it — including issuing an invoice, a credit note or a VAT
- *    override — are local reads/writes of SQLite (0 Dotb calls).
+ * 1. **Everything on screen is free.** The status strip, the balance KPI bar, the orders
+ *    table, the filters, the order drawer, the Payouts tab (record a withdrawal, import a
+ *    bank CSV, export a payout) and the VAT tab are local reads/writes of SQLite (0 Dotb
+ *    calls).
  * 2. **Sync is the one button that reads Dotb.** It mirrors accounts, orders, items and events
  *    and reports exactly how many Dotb calls it spent.
  * 3. **Nothing is written to Vinted.** `VINTED_WRITE_ENABLED=false` and
@@ -17,18 +19,30 @@ import { useEffect, useState } from "react";
 import { ApiError } from "../api/client";
 import { vintedApi } from "../api/endpoints";
 import type {
+  VintedBalanceResponse,
   VintedOrder,
   VintedOrderLifecycle,
   VintedSyncStatusResponse,
 } from "../api/types";
 import { EmptyState } from "../components/EmptyState";
 import { PageHeader } from "../components/PageHeader";
+import { PayoutsTab } from "../components/vinted/PayoutsTab";
+import { VatSummaryTab } from "../components/vinted/VatSummaryTab";
+import { VintedKpiBar } from "../components/vinted/VintedKpiBar";
 import { VintedOrderDrawer } from "../components/vinted/VintedOrderDrawer";
 import { VintedOrdersTable } from "../components/vinted/VintedOrdersTable";
 import { VintedSyncBar } from "../components/vinted/VintedSyncBar";
 import { LIFECYCLE_LABELS, LIFECYCLE_ORDER } from "../components/vinted/lifecycleStyles";
 
 const PAGE_SIZE = 50;
+
+type Tab = "orders" | "payouts" | "vat";
+
+const TABS: { id: Tab; label: string }[] = [
+  { id: "orders", label: "Orders" },
+  { id: "payouts", label: "Payouts" },
+  { id: "vat", label: "VAT" },
+];
 
 function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return error.message;
@@ -37,6 +51,8 @@ function errorMessage(error: unknown): string {
 
 export function VintedOrdersPage() {
   const [status, setStatus] = useState<VintedSyncStatusResponse | null>(null);
+  const [balance, setBalance] = useState<VintedBalanceResponse | null>(null);
+  const [tab, setTab] = useState<Tab>("orders");
   const [rows, setRows] = useState<VintedOrder[]>([]);
   const [total, setTotal] = useState(0);
   const [lifecycle, setLifecycle] = useState<VintedOrderLifecycle | "ALL">("ALL");
@@ -62,6 +78,7 @@ export function VintedOrdersPage() {
     setLoading(true);
     Promise.all([
       vintedApi.status(controller.signal),
+      vintedApi.balance(controller.signal),
       vintedApi.orders({
         lifecycle: lifecycle === "ALL" ? undefined : lifecycle,
         q: appliedQuery || undefined,
@@ -69,9 +86,10 @@ export function VintedOrdersPage() {
         signal: controller.signal,
       }),
     ])
-      .then(([nextStatus, page]) => {
+      .then(([nextStatus, nextBalance, page]) => {
         if (!active) return;
         setStatus(nextStatus);
+        setBalance(nextBalance);
         setRows(page.items);
         setTotal(page.total);
         setError(null);
@@ -185,88 +203,120 @@ export function VintedOrdersPage() {
 
       <VintedSyncBar status={status} syncing={syncing} onSync={() => void syncNow()} />
 
-      <section className="mb-3 flex flex-wrap items-center gap-2">
-        <div
-          className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-white p-1"
-          role="group"
-          aria-label="Lifecycle filter"
-        >
+      <VintedKpiBar balance={balance} />
+
+      <div
+        className="mb-4 flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-1"
+        role="tablist"
+        aria-label="Vinted views"
+      >
+        {TABS.map((item) => (
           <button
+            key={item.id}
             type="button"
-            onClick={() => setLifecycle("ALL")}
-            className={`rounded-md px-2 py-1 text-xs font-medium ${
-              lifecycle === "ALL"
+            role="tab"
+            aria-selected={tab === item.id}
+            onClick={() => setTab(item.id)}
+            className={`rounded-md px-3 py-1 text-xs font-medium ${
+              tab === item.id
                 ? "bg-brand-600 text-white"
                 : "text-slate-600 hover:bg-slate-100"
             }`}
           >
-            All
+            {item.label}
           </button>
-          {LIFECYCLE_ORDER.map((state) => (
-            <button
-              key={state}
-              type="button"
-              onClick={() => setLifecycle(state)}
-              className={`rounded-md px-2 py-1 text-xs font-medium ${
-                lifecycle === state
-                  ? "bg-brand-600 text-white"
-                  : "text-slate-600 hover:bg-slate-100"
-              }`}
-            >
-              {LIFECYCLE_LABELS[state]}
-            </button>
-          ))}
-        </div>
-        <input
-          type="search"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="Buyer, title, SKU or order id"
-          aria-label="Search Vinted orders"
-          className="w-64 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-700 placeholder:text-slate-400 focus:border-brand-500 focus:outline-none"
-        />
-        <span className="text-[11px] text-slate-500">
-          {total > rows.length
-            ? `Showing the newest ${rows.length} of ${total} orders — narrow the filter to see the rest.`
-            : `${total} order(s)`}
-        </span>
-      </section>
-
-      {message ? (
-        <p
-          className={`mb-3 rounded-lg px-3 py-2 text-xs ${
-            message.tone === "ok"
-              ? "bg-emerald-50 text-emerald-700"
-              : "bg-amber-50 text-amber-800"
-          }`}
-        >
-          {message.text}
-        </p>
-      ) : null}
-
-      {error ? (
-        <p className="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-          {error}
-        </p>
-      ) : null}
-
-      <div className="mt-4">
-        {rows.length > 0 ? (
-          <VintedOrdersTable rows={rows} onOpen={setOpenOrderId} />
-        ) : (
-          <EmptyState
-            title={loading ? "Loading Vinted orders…" : "No Vinted orders mirrored yet"}
-            description="Press Sync Vinted to read your accounts, orders and events from Dotb. The sync is read-only: nothing is ever written back to Vinted."
-            points={[
-              "Orders with their buyer, items and integer-cent money in the order's own currency",
-              "The money-cycle state: in transit → delivered hold → cleared available",
-              "The Dotb event timeline (polled and webhook deliveries dedupe on one key)",
-            ]}
-          />
-        )}
+        ))}
       </div>
 
-      <VintedOrderDrawer orderId={openOrderId} onClose={() => setOpenOrderId(null)} />
+      {tab === "payouts" ? <PayoutsTab onChanged={reload} /> : null}
+      {tab === "vat" ? <VatSummaryTab /> : null}
+
+      {tab === "orders" ? (
+        <>
+          <section className="mb-3 flex flex-wrap items-center gap-2">
+            <div
+              className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-white p-1"
+              role="group"
+              aria-label="Lifecycle filter"
+            >
+              <button
+                type="button"
+                onClick={() => setLifecycle("ALL")}
+                className={`rounded-md px-2 py-1 text-xs font-medium ${
+                  lifecycle === "ALL"
+                    ? "bg-brand-600 text-white"
+                    : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                All
+              </button>
+              {LIFECYCLE_ORDER.map((state) => (
+                <button
+                  key={state}
+                  type="button"
+                  onClick={() => setLifecycle(state)}
+                  className={`rounded-md px-2 py-1 text-xs font-medium ${
+                    lifecycle === state
+                      ? "bg-brand-600 text-white"
+                      : "text-slate-600 hover:bg-slate-100"
+                  }`}
+                >
+                  {LIFECYCLE_LABELS[state]}
+                </button>
+              ))}
+            </div>
+            <input
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Buyer, title, SKU or order id"
+              aria-label="Search Vinted orders"
+              className="w-64 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-700 placeholder:text-slate-400 focus:border-brand-500 focus:outline-none"
+            />
+            <span className="text-[11px] text-slate-500">
+              {total > rows.length
+                ? `Showing the newest ${rows.length} of ${total} orders — narrow the filter to see the rest.`
+                : `${total} order(s)`}
+            </span>
+          </section>
+
+          {message ? (
+            <p
+              className={`mb-3 rounded-lg px-3 py-2 text-xs ${
+                message.tone === "ok"
+                  ? "bg-emerald-50 text-emerald-700"
+                  : "bg-amber-50 text-amber-800"
+              }`}
+            >
+              {message.text}
+            </p>
+          ) : null}
+
+          {error ? (
+            <p className="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+              {error}
+            </p>
+          ) : null}
+
+          <div className="mt-4">
+            {rows.length > 0 ? (
+              <VintedOrdersTable rows={rows} onOpen={setOpenOrderId} />
+            ) : (
+              <EmptyState
+                title={loading ? "Loading Vinted orders…" : "No Vinted orders mirrored yet"}
+                description="Press Sync Vinted to read your accounts, orders and events from Dotb. The sync is read-only: nothing is ever written back to Vinted."
+                points={[
+                  "Orders with their buyer, items and integer-cent money in the order's own currency",
+                  "The money-cycle state: in transit → delivered hold → cleared available",
+                  "The Dotb event timeline (polled and webhook deliveries dedupe on one key)",
+                ]}
+              />
+            )}
+          </div>
+
+          <VintedOrderDrawer orderId={openOrderId} onClose={() => setOpenOrderId(null)} />
+        </>
+      ) : null}
     </>
   );
 }

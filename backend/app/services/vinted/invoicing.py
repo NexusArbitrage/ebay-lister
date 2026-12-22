@@ -40,7 +40,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, time
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
@@ -60,6 +60,11 @@ from app.services.vinted.errors import (
     VintedOrderInvoicedError,
     VintedOrderNotIssuableError,
     VintedVatReviewHoldError,
+)
+from app.services.vinted.payouts import (
+    TAX_POINT_SOURCE_ISSUED,
+    TAX_POINT_SOURCE_PAYOUT,
+    TAX_POINT_SOURCE_REFUND,
 )
 
 #: The UK standard rate, used when a VAT-registered seller has left ``vat_rate_pct`` at 0.
@@ -766,6 +771,41 @@ def _currency_of(order: VintedOrder | None) -> str:
     return value[:8] or "GBP"
 
 
+def _midnight(moment: datetime) -> datetime:
+    """``2026-12-21 14:03`` → ``2026-12-21 00:00`` — a tax point is a date, stored at midnight."""
+    return datetime.combine(moment.date(), time.min)
+
+
+def invoice_tax_point(order: VintedOrder) -> tuple[datetime | None, str | None]:
+    """The cash-basis tax point an invoice takes at issue (Phase 2A).
+
+    Under UK VAT Cash Accounting the tax point is the **withdrawal**, so an invoice issued for
+    an order that is already batched (``withdrawn_at`` stamped by the payout ledger) is dated by
+    that withdrawal. An order no payout has matched yet keeps ``NULL`` — the PDF prints the
+    cash-accounting wording and the payout stamps the date when the money lands.
+    """
+    if order.withdrawn_at is None:
+        return None, None
+    return _midnight(order.withdrawn_at), TAX_POINT_SOURCE_PAYOUT
+
+
+def credit_note_tax_point(
+    order: VintedOrder | None, moment: datetime
+) -> tuple[datetime, str]:
+    """The tax point of a credit note: the refund date, else the issue date as a fallback.
+
+    ``REFUND`` when the mirrored order carries ``refunded_at`` or ``cancelled_at`` (the day the
+    money went back); otherwise ``ISSUED`` — the credit note is dated by the moment it was
+    issued and the VAT summary flags it as an estimated tax point.
+    """
+    refund_moment = (
+        (order.refunded_at or order.cancelled_at) if order is not None else None
+    )
+    if refund_moment is not None:
+        return _midnight(refund_moment), TAX_POINT_SOURCE_REFUND
+    return _midnight(moment), TAX_POINT_SOURCE_ISSUED
+
+
 def _build_invoice(
     db: Session,
     order: VintedOrder,
@@ -781,15 +821,17 @@ def _build_invoice(
         order=order, items=items, products=products, seller=seller, config=config
     )
     number, sequence = _allocate_number(db, VintedInvoiceDocType.INVOICE)
+    tax_point_date, tax_point_source = invoice_tax_point(order)
     invoice = VintedInvoice(
         order_id=order.id,
         invoice_number=number,
         doc_type=VintedInvoiceDocType.INVOICE,
         sequence_number=sequence,
         issued_at=now,
-        # NULL in Phase 1B: the tax point is the payment date under cash accounting and
-        # Phase 2 fills it from the settlement, never from the issue moment.
-        tax_point_date=None,
+        # Under UK VAT Cash Accounting the tax point is the withdrawal, never the issue
+        # moment: NULL until a payout batches the order (Phase 2A stamps PAYOUT here).
+        tax_point_date=tax_point_date,
+        tax_point_source=tax_point_source,
         currency=_currency_of(order),
         net_cents=document.net_cents,
         vat_cents=document.vat_cents,
@@ -975,14 +1017,18 @@ def issue_credit_note(
         raise VintedCreditNoteExistsError()
     moment = now or utcnow()
     number, sequence = _allocate_number(db, VintedInvoiceDocType.CREDIT_NOTE)
+    order = db.get(VintedOrder, invoice.order_id) if invoice.order_id is not None else None
+    # Phase 2A: a credit note is dated by the refund itself (REFUND), or by its issue moment
+    # (ISSUED) when the mirror carried no refund date — the VAT summary flags those.
+    tax_point_date, tax_point_source = credit_note_tax_point(order, moment)
     credit_note = VintedInvoice(
         order_id=invoice.order_id,
         invoice_number=number,
         doc_type=VintedInvoiceDocType.CREDIT_NOTE,
         sequence_number=sequence,
         issued_at=moment,
-        # NULL in Phase 1B, like the invoice — Phase 2 fills it from the refund settlement.
-        tax_point_date=None,
+        tax_point_date=tax_point_date,
+        tax_point_source=tax_point_source,
         currency=invoice.currency,
         net_cents=-int(invoice.net_cents),
         vat_cents=-int(invoice.vat_cents),
@@ -1131,6 +1177,7 @@ __all__ = [
     "build_invoice_document",
     "buyer_snapshot",
     "credit_note_for_invoice",
+    "credit_note_tax_point",
     "effective_vat_rate_pct",
     "format_rate_pct",
     "generate_invoices",
@@ -1138,6 +1185,7 @@ __all__ = [
     "header_vat_rate",
     "invoice_for_order",
     "issue_credit_note",
+    "invoice_tax_point",
     "issue_invoice",
     "item_held_for_vat_review",
     "item_resolutions",

@@ -14,7 +14,11 @@ Modules:
 * :mod:`app.services.vinted.sync` — ``sync_vinted``: accounts, orders, items, events, sweep;
 * :mod:`app.services.vinted.invoicing` — Phase 1B: VAT resolution, payout apportionment,
   invoice/credit-note issue and the ledger queries (all local, 0 Dotb calls);
-* :mod:`app.services.vinted.invoice_pdf` — the reportlab invoice / credit-note document.
+* :mod:`app.services.vinted.invoice_pdf` — the reportlab invoice / credit-note document;
+* :mod:`app.services.vinted.bank_csv` — Phase 2A: the tolerant bank-statement CSV reader;
+* :mod:`app.services.vinted.payouts` — Phase 2A: the cash-basis withdrawal ledger, the match
+  proposer and the per-currency balance buckets (0 Dotb calls);
+* :mod:`app.services.vinted.vat_summary` — Phase 2A: the cash-basis VAT summary by rate.
 """
 
 from __future__ import annotations

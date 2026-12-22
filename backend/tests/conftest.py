@@ -200,6 +200,8 @@ _MUTABLE_TABLES = (
     "vinted_order_items",
     "vinted_events",
     "vinted_orders",
+    "vinted_payout_adjustments",
+    "vinted_payouts",
     "vinted_accounts",
     "vinted_sync_runs",
     "photos",

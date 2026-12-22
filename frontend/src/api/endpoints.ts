@@ -119,6 +119,10 @@ import type {
   XeroStatusResponse,
   XeroUnlinkResponse,
   VintedAccountListResponse,
+  VintedBalanceResponse,
+  VintedBankCsvImportPayload,
+  VintedBankCsvImportResult,
+  VintedBankCsvPreview,
   VintedEventPage,
   VintedEventStatus,
   VintedInvoice,
@@ -126,13 +130,19 @@ import type {
   VintedInvoiceGenerateRequest,
   VintedInvoiceGenerateResponse,
   VintedInvoiceListResponse,
+  VintedMatchPreviewRequest,
+  VintedMatchPreviewResponse,
   VintedOrderDetail,
   VintedOrderItem,
   VintedOrderLifecycle,
   VintedOrderPage,
+  VintedPayout,
+  VintedPayoutCreatePayload,
+  VintedPayoutPage,
   VintedSyncRequest,
   VintedSyncResult,
   VintedSyncStatusResponse,
+  VintedVatSummary,
   VintedVatTreatment,
 } from "./types";
 
@@ -1077,13 +1087,15 @@ export const xeroApi = {
 };
 
 /**
- * Vinted via Dotb (P2-12) — the read-only mirror and the Phase 1B local invoicing ledger.
+ * Vinted via Dotb (P2-12) — the read-only mirror, the local invoicing ledger and the
+ * Phase 2A cash-basis payout ledger.
  *
- * `accounts`, `status`, `orders`, `order`, `events` and every `invoices…` helper are
- * **0 Dotb calls** local reads/writes of SQLite. `sync` is the one route that reads Dotb
- * (accounts, orders, one refresh per new/changed order, events) and reports `dotb_calls`.
- * There is still no write back to Vinted: every write method on the provider refuses while
- * `VINTED_WRITE_ENABLED=false`.
+ * `accounts`, `status`, `orders`, `order`, `events`, every `invoices…` helper and every
+ * Phase 2A helper (`balance`, `payouts`, `payout`, `matchPreview`, `recordPayout`,
+ * `previewBankCsv`, `importBankCsv`, `vatSummary`) are **0 Dotb calls** local reads/writes of
+ * SQLite. `sync` is the one route that reads Dotb (accounts, orders, one refresh per
+ * new/changed order, events) and reports `dotb_calls`. There is still no write back to Vinted:
+ * every write method on the provider refuses while `VINTED_WRITE_ENABLED=false`.
  */
 export const vintedApi = {
   /** `GET /vinted/accounts` — mirrored Vinted accounts (0 calls). */
@@ -1234,5 +1246,61 @@ export const vintedApi = {
     request<VintedOrderItem>(
       `/vinted/orders/${encodeURIComponent(orderId)}/items/${encodeURIComponent(itemId)}`,
       { method: "PATCH", body: { vat_treatment_override: treatment } },
+    ),
+
+  /** `GET /vinted/balance` — per-currency in-transit / hold / unbatched-cleared (0 calls). */
+  balance: (signal?: AbortSignal): Promise<VintedBalanceResponse> =>
+    request<VintedBalanceResponse>("/vinted/balance", { signal }),
+
+  /** `GET /vinted/payouts` — recorded withdrawals, newest first (0 calls). */
+  payouts: (
+    { limit, offset, signal }: { limit?: number; offset?: number; signal?: AbortSignal } = {},
+  ): Promise<VintedPayoutPage> =>
+    request<VintedPayoutPage>(`/vinted/payouts${queryString({ limit, offset })}`, { signal }),
+
+  /** `GET /vinted/payouts/{id}` — one withdrawal with its orders and adjustments (0 calls). */
+  payout: (payoutId: number, signal?: AbortSignal): Promise<VintedPayout> =>
+    request<VintedPayout>(`/vinted/payouts/${payoutId}`, { signal }),
+
+  /** Absolute URL of `GET /vinted/payouts/{id}/export.csv` (0 calls, direct download). */
+  payoutCsvUrl: (payoutId: number): string => `${API_BASE_URL}/vinted/payouts/${payoutId}/export.csv`,
+
+  /** `POST /vinted/payouts/match-preview` — the proposal for a withdrawal (0 writes). */
+  matchPreview: (payload: VintedMatchPreviewRequest): Promise<VintedMatchPreviewResponse> =>
+    request<VintedMatchPreviewResponse>("/vinted/payouts/match-preview", {
+      method: "POST",
+      body: payload,
+    }),
+
+  /** `POST /vinted/payouts` — record a manual withdrawal (local ledger, 0 Dotb calls). */
+  recordPayout: (payload: VintedPayoutCreatePayload): Promise<VintedPayout> =>
+    request<VintedPayout>("/vinted/payouts", { method: "POST", body: payload }),
+
+  /** `POST /vinted/payouts/import/preview` — parse a bank CSV against the orders (0 writes). */
+  previewBankCsv: (csv: string): Promise<VintedBankCsvPreview> =>
+    request<VintedBankCsvPreview>("/vinted/payouts/import/preview", {
+      method: "POST",
+      body: { csv },
+    }),
+
+  /** `POST /vinted/payouts/import` — record the confirmed statement lines (0 Dotb calls). */
+  importBankCsv: (payload: VintedBankCsvImportPayload): Promise<VintedBankCsvImportResult> =>
+    request<VintedBankCsvImportResult>("/vinted/payouts/import", {
+      method: "POST",
+      body: payload,
+    }),
+
+  /** `GET /vinted/vat-summary` — cash-basis VAT by rate for one currency and window (0 calls). */
+  vatSummary: (
+    {
+      from,
+      to,
+      currency,
+      signal,
+    }: { from?: string; to?: string; currency?: string; signal?: AbortSignal } = {},
+  ): Promise<VintedVatSummary> =>
+    request<VintedVatSummary>(
+      `/vinted/vat-summary${queryString({ from, to, currency })}`,
+      { signal },
     ),
 };

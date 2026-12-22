@@ -21,6 +21,13 @@ including every Phase 1B invoicing write — makes **0 Dotb calls** and never to
   ``POST /vinted/invoices/{invoice_number}/credit-note`` and
   ``PATCH /vinted/orders/{dotb_order_id}/items/{dotb_order_item_id}`` (the per-order VAT
   override, 409 once the order has an invoice).
+* **Phase 2A (cash-basis payout ledger, 0 Dotb calls):** ``GET /vinted/payouts``,
+  ``GET /vinted/payouts/{payout_id}``, ``GET /vinted/payouts/{payout_id}/export.csv``,
+  ``POST /vinted/payouts/import/preview`` (0 writes), ``POST /vinted/payouts/import``
+  (the confirmed bank CSV), ``POST /vinted/payouts/match-preview`` (0 writes) and
+  ``POST /vinted/payouts`` (the manual Record-withdrawal confirm), plus
+  ``GET /vinted/vat-summary`` (tax-point VAT by rate) and ``GET /vinted/balance`` (the
+  per-currency in-transit / delivered-hold / unbatched-cleared buckets).
 
 There is deliberately **no** write route back to Vinted: every write method on the provider
 raises :class:`~app.services.vinted.errors.VintedWriteDisabledError`.
@@ -43,11 +50,19 @@ from app.db.enums import (
     VintedEventStatus,
     VintedInvoiceDocType,
     VintedOrderLifecycle,
+    VintedVatTreatment,
 )
 from app.models.vinted import VintedEvent
 from app.schemas.vinted import (
     VintedAccountListResponse,
     VintedAccountRead,
+    VintedBalanceResponse,
+    VintedBalanceRowRead,
+    VintedBankCsvImportRequest,
+    VintedBankCsvImportResponse,
+    VintedBankCsvPreviewRequest,
+    VintedBankCsvPreviewResponse,
+    VintedBankCsvPreviewRowRead,
     VintedEventListResponse,
     VintedEventRead,
     VintedGenerateSkipRead,
@@ -55,19 +70,31 @@ from app.schemas.vinted import (
     VintedInvoiceGenerateResponse,
     VintedInvoiceListResponse,
     VintedInvoiceRead,
+    VintedMatchOrderRead,
     VintedOrderDetailResponse,
     VintedOrderItemRead,
     VintedOrderItemVatUpdate,
     VintedOrderListResponse,
     VintedOrderRead,
+    VintedPayoutAdjustmentInput,
+    VintedPayoutAdjustmentRead,
+    VintedPayoutCreateRequest,
+    VintedPayoutListResponse,
+    VintedPayoutMatchPreviewRequest,
+    VintedPayoutMatchPreviewResponse,
+    VintedPayoutOrderRead,
+    VintedPayoutProposalRead,
+    VintedPayoutRead,
     VintedSyncRequest,
     VintedSyncResponse,
     VintedSyncRunRead,
     VintedSyncStatusResponse,
+    VintedVatRateRowRead,
+    VintedVatSummaryResponse,
     VintedWebhookAck,
 )
 from app.services import vinted_service
-from app.services.vinted import invoicing
+from app.services.vinted import invoicing, payouts, vat_summary
 from app.services.vinted.errors import VintedWebhookNotConfiguredError
 from app.services.vinted.invoice_pdf import invoice_filename, render_invoice_pdf
 from app.services.vinted.mapper import clean_text, extract_order_id_from_event, parse_datetime
@@ -479,4 +506,321 @@ def update_vinted_order_item(
     )
 
 
+# --------------------------------------------------------------------------- #
+# Phase 2A — cash-basis payout reconciliation, VAT summary and the balance bar
+# (every route below makes 0 Dotb calls and writes only the local ledger)
+# --------------------------------------------------------------------------- #
+def _match_order(order: payouts.EligibleOrder) -> VintedMatchOrderRead:
+    return VintedMatchOrderRead(
+        dotb_order_id=order.dotb_order_id,
+        order_date=order.order_date,
+        cleared_at=order.cleared_at,
+        payout_cents=order.payout_cents,
+        currency=order.currency,
+        lifecycle_state=VintedOrderLifecycle(order.lifecycle_state),
+    )
+
+
+def _proposal_read(proposal: payouts.Proposal) -> VintedPayoutProposalRead:
+    return VintedPayoutProposalRead(
+        strategy=proposal.strategy,  # type: ignore[arg-type]
+        matched=[_match_order(order) for order in proposal.matched],
+        amount_cents=proposal.amount_cents,
+        currency=proposal.currency,
+        allocated_orders_cents=proposal.allocated_orders_cents,
+        adjustments_cents=proposal.adjustments_cents,
+        difference_cents=proposal.difference_cents,
+        reconciled=proposal.reconciled,
+        eligible_count=proposal.eligible_count,
+        eligible_total_cents=proposal.eligible_total_cents,
+    )
+
+
+def _payout_order(view: payouts.PayoutOrderView) -> VintedPayoutOrderRead:
+    order = view.order
+    invoice = view.invoice
+    return VintedPayoutOrderRead(
+        dotb_order_id=order.dotb_order_id,
+        order_date=order.order_date,
+        cleared_at=order.cleared_at,
+        withdrawn_at=order.withdrawn_at,
+        payout_cents=int(order.payout_cents or 0),
+        currency=order.currency,
+        lifecycle_state=order.lifecycle_state,
+        invoice_number=invoice.invoice_number if invoice is not None else None,
+        tax_point_date=invoice.tax_point_date if invoice is not None else None,
+        tax_point_source=invoice.tax_point_source if invoice is not None else None,
+    )
+
+
+def _payout_read(view: payouts.PayoutDetailView) -> VintedPayoutRead:
+    payout = view.payout
+    return VintedPayoutRead(
+        id=int(payout.id),
+        payout_date=payout.payout_date,
+        amount_cents=int(payout.amount_cents),
+        currency=payout.currency,
+        source=payout.source,
+        bank_reference=payout.bank_reference,
+        description=payout.description,
+        dotb_account_id=payout.dotb_account_id,
+        row_hash=payout.row_hash,
+        allocated_orders_cents=int(payout.allocated_orders_cents),
+        adjustments_cents=int(payout.adjustments_cents),
+        difference_cents=int(payout.difference_cents),
+        reconciled=payout.reconciled,
+        created_at=payout.created_at,
+        adjustments=[
+            VintedPayoutAdjustmentRead.model_validate(adjustment)
+            for adjustment in view.adjustments
+        ],
+        orders=[_payout_order(order) for order in view.orders],
+    )
+
+
+def _adjustment_spec(payload: VintedPayoutAdjustmentInput) -> payouts.AdjustmentSpec:
+    return payouts.AdjustmentSpec(
+        adjustment_type=payload.adjustment_type,
+        description=payload.description,
+        amount_cents=payload.amount_cents,
+    )
+
+
+@router.get(
+    "/vinted/balance",
+    response_model=VintedBalanceResponse,
+    summary="Vinted cash-basis balance buckets per currency (0 Dotb calls)",
+)
+def vinted_balance(db: DbSession) -> VintedBalanceResponse:
+    """The VintedKpiBar's sanity check: in transit / delivered hold / unbatched cleared."""
+    return VintedBalanceResponse(
+        currencies=[
+            VintedBalanceRowRead(
+                currency=row.currency,
+                pending_in_transit_cents=row.pending_in_transit_cents,
+                pending_delivered_hold_cents=row.pending_delivered_hold_cents,
+                unbatched_cleared_cents=row.unbatched_cleared_cents,
+                withdrawn_cents=row.withdrawn_cents,
+                in_transit_orders=row.in_transit_orders,
+                delivered_hold_orders=row.delivered_hold_orders,
+                unbatched_cleared_orders=row.unbatched_cleared_orders,
+            )
+            for row in payouts.balance_rows(db)
+        ]
+    )
+
+
+@router.get(
+    "/vinted/vat-summary",
+    response_model=VintedVatSummaryResponse,
+    summary="Cash-basis Vinted VAT summary by rate (0 Dotb calls)",
+    responses={409: {"description": "The window spans several currencies — pick one"}},
+)
+def vinted_vat_summary(
+    db: DbSession,
+    from_date: Annotated[date | None, Query(alias="from")] = None,
+    to_date: Annotated[date | None, Query(alias="to")] = None,
+    currency: str | None = Query(default=None, description="GBP, EUR …"),
+) -> VintedVatSummaryResponse:
+    summary = vat_summary.summarise_vat(
+        db, from_date=from_date, to_date=to_date, currency=currency
+    )
+    return VintedVatSummaryResponse(
+        from_date=summary.from_date,
+        to_date=summary.to_date,
+        currency=summary.currency,
+        rows=[
+            VintedVatRateRowRead(
+                vat_rate=row.vat_rate,
+                vat_rate_pct=row.vat_rate_pct,
+                vat_treatment=VintedVatTreatment(row.vat_treatment),
+                document_count=row.document_count,
+                net_cents=row.net_cents,
+                vat_cents=row.vat_cents,
+                gross_cents=row.gross_cents,
+            )
+            for row in summary.rows
+        ],
+        document_count=summary.document_count,
+        invoice_count=summary.invoice_count,
+        credit_note_count=summary.credit_note_count,
+        net_cents=summary.net_cents,
+        vat_cents=summary.vat_cents,
+        gross_cents=summary.gross_cents,
+        pending_tax_point=summary.pending_tax_point,
+        estimated_tax_points=summary.estimated_tax_points,
+        uninvoiced_cleared=summary.uninvoiced_cleared,
+        currencies_available=list(summary.currencies_available),
+    )
+
+
+@router.get(
+    "/vinted/payouts",
+    response_model=VintedPayoutListResponse,
+    summary="Recorded Vinted withdrawals, newest first (0 Dotb calls)",
+)
+def list_vinted_payouts(
+    db: DbSession,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> VintedPayoutListResponse:
+    page = payouts.list_payouts(db, limit=limit, offset=offset)
+    return VintedPayoutListResponse(
+        items=[_payout_read(payouts.get_payout(db, int(payout.id))) for payout in page.items],
+        total=page.total,
+        limit=page.limit,
+        offset=page.offset,
+    )
+
+@router.post(
+    "/vinted/payouts/import/preview",
+    response_model=VintedBankCsvPreviewResponse,
+    summary="Preview a bank CSV against the cleared orders (0 writes, 0 Dotb calls)",
+    responses={422: {"description": "The CSV could not be parsed"}},
+)
+def preview_vinted_payout_csv(
+    payload: VintedBankCsvPreviewRequest, db: DbSession
+) -> VintedBankCsvPreviewResponse:
+    view = payouts.preview_bank_csv(db, payload.csv)
+    return VintedBankCsvPreviewResponse(
+        rows=[
+            VintedBankCsvPreviewRowRead(
+                row_index=item.row.row_index,
+                payout_date=item.row.payout_date,
+                amount_cents=item.row.amount_cents,
+                currency=item.row.currency,
+                reference=item.row.reference,
+                description=item.row.description,
+                is_vinted_candidate=item.row.is_vinted_candidate,
+                already_recorded=item.already_recorded,
+                selected_by_default=item.selected_by_default,
+                proposal=_proposal_read(item.proposal),
+            )
+            for item in view.rows
+        ],
+        total_rows=view.total_rows,
+        vinted_candidates=view.vinted_candidates,
+        selected_count=view.selected_count,
+    )
+
+
+@router.post(
+    "/vinted/payouts/import",
+    response_model=VintedBankCsvImportResponse,
+    summary="Record the confirmed bank CSV lines (local ledger, 0 Dotb calls)",
+    responses={
+        404: {"description": "A named order is not in the mirror"},
+        409: {"description": "An order cannot join the withdrawal, or the line is a duplicate"},
+        422: {"description": "The CSV or the confirmation body is invalid"},
+    },
+)
+def import_vinted_payout_csv(
+    payload: VintedBankCsvImportRequest, db: DbSession
+) -> VintedBankCsvImportResponse:
+    selections = None
+    if payload.rows is not None:
+        selections = [
+            payouts.CsvImportSelection(
+                row_index=row.row_index,
+                dotb_order_ids=(
+                    tuple(row.dotb_order_ids) if row.dotb_order_ids is not None else None
+                ),
+                adjustments=tuple(_adjustment_spec(item) for item in row.adjustments),
+            )
+            for row in payload.rows
+        ]
+    outcome = payouts.import_bank_csv(db, payload.csv, selections)
+    db.commit()
+    return VintedBankCsvImportResponse(
+        imported=[
+            _payout_read(payouts.get_payout(db, int(payout.id))) for payout in outcome.imported
+        ],
+        skipped_existing=outcome.skipped_existing,
+        skipped_unmatched=list(outcome.skipped_unmatched),
+        skipped_rows=list(outcome.skipped_rows),
+    )
+
+
+@router.post(
+    "/vinted/payouts/match-preview",
+    response_model=VintedPayoutMatchPreviewResponse,
+    summary="Propose the orders a withdrawal would batch (0 writes, 0 Dotb calls)",
+)
+def preview_vinted_payout_match(
+    payload: VintedPayoutMatchPreviewRequest, db: DbSession
+) -> VintedPayoutMatchPreviewResponse:
+    view = payouts.match_preview(
+        db,
+        payout_date=payload.payout_date,
+        amount_cents=payload.amount_cents,
+        currency=payload.currency,
+        account_id=payload.account_id,
+    )
+    return VintedPayoutMatchPreviewResponse(
+        payout_date=view.payout_date,
+        currency=view.currency,
+        proposal=_proposal_read(view.proposal),
+        eligible=[_match_order(order) for order in view.eligible],
+    )
+
+
+@router.post(
+    "/vinted/payouts",
+    response_model=VintedPayoutRead,
+    summary="Record a manual Vinted withdrawal (local ledger, 0 Dotb calls)",
+    responses={
+        404: {"description": "A named order is not in the mirror"},
+        409: {"description": "Unreconciled, already batched or already recorded"},
+    },
+)
+def create_vinted_payout(payload: VintedPayoutCreateRequest, db: DbSession) -> VintedPayoutRead:
+    """Batch the chosen cleared orders, stamp the cash-basis tax point and record the payout."""
+    payout = payouts.record_payout(
+        db,
+        payout_date=payload.payout_date,
+        amount_cents=payload.amount_cents,
+        currency=payload.currency,
+        dotb_order_ids=payload.dotb_order_ids,
+        adjustments=[_adjustment_spec(item) for item in payload.adjustments],
+        source=payouts.PAYOUT_SOURCE_MANUAL,
+        bank_reference=payload.bank_reference,
+        description=payload.description,
+        dotb_account_id=payload.account_id,
+        require_reconciled=True,
+    )
+    db.commit()
+    return _payout_read(payouts.get_payout(db, int(payout.id)))
+
+
+@router.get(
+    "/vinted/payouts/{payout_id}",
+    response_model=VintedPayoutRead,
+    summary="One recorded withdrawal with its orders and adjustments (0 Dotb calls)",
+    responses={404: {"description": "Unknown payout id"}},
+)
+def vinted_payout_detail(payout_id: int, db: DbSession) -> VintedPayoutRead:
+    return _payout_read(payouts.get_payout(db, payout_id))
+
+
+@router.get(
+    "/vinted/payouts/{payout_id}/export.csv",
+    response_class=Response,
+    summary="Download one withdrawal as CSV with its RECONCILIATION trailer (0 Dotb calls)",
+    responses={
+        200: {"content": {"text/csv": {}}},
+        404: {"description": "Unknown payout id"},
+    },
+)
+def export_vinted_payout_csv(payout_id: int, db: DbSession) -> Response:
+    content = payouts.export_payout_csv(db, payout_id)
+    return Response(
+        content=content,
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="vinted-payout-{payout_id}.csv"'
+        },
+    )
+
+
 __all__ = ["router"]
+

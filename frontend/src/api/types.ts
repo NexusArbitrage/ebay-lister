@@ -2502,3 +2502,205 @@ export interface VintedSyncResult {
   started_at: string | null;
   finished_at: string | null;
 }
+
+
+/* ------------------------------------------------------------------------- *
+ * Vinted Phase 2A — cash-basis payout reconciliation, VAT summary and balance
+ *
+ * Every route is a **0 Dotb call** local read/write of SQLite: the bank CSV preview and the
+ * match preview write nothing; `recordPayout` and `importBankCsv` only write the local ledger.
+ * ------------------------------------------------------------------------- */
+
+/** How a match proposal picked its orders (`EXACT` → `FIFO` → `SUBSET_SUM` → `UNMATCHED`). */
+export type VintedPayoutStrategy = "EXACT" | "FIFO" | "SUBSET_SUM" | "UNMATCHED";
+
+/** The adjustment types the Record-withdrawal and CSV-import dialogs offer. */
+export type VintedAdjustmentType =
+  | "PROMO_FEE"
+  | "BUMP"
+  | "WARDROBE_SPOTLIGHT"
+  | "BALANCE_SPEND"
+  | "OTHER";
+
+/** Where an invoice's `tax_point_date` came from. */
+export type VintedTaxPointSource = "PAYOUT" | "REFUND" | "ISSUED";
+
+export interface VintedPayoutAdjustment {
+  adjustment_type: string;
+  description: string;
+  /** Signed cents: positive adds to the withdrawal, negative deducts. */
+  amount_cents: number;
+  created_at: string;
+}
+
+export interface VintedPayoutAdjustmentInput {
+  adjustment_type: VintedAdjustmentType;
+  description?: string;
+  amount_cents: number;
+}
+
+export interface VintedPayoutOrder {
+  dotb_order_id: string;
+  order_date: string | null;
+  cleared_at: string | null;
+  withdrawn_at: string | null;
+  payout_cents: number;
+  currency: string | null;
+  lifecycle_state: VintedOrderLifecycle;
+  invoice_number: string | null;
+  tax_point_date: string | null;
+  tax_point_source: string | null;
+}
+
+export interface VintedPayout {
+  id: number;
+  payout_date: string;
+  amount_cents: number;
+  currency: string;
+  source: "CSV" | "MANUAL" | string;
+  bank_reference: string | null;
+  description: string | null;
+  dotb_account_id: string | null;
+  row_hash: string;
+  allocated_orders_cents: number;
+  adjustments_cents: number;
+  difference_cents: number;
+  reconciled: boolean;
+  created_at: string;
+  adjustments: VintedPayoutAdjustment[];
+  orders: VintedPayoutOrder[];
+}
+
+export interface VintedPayoutPage {
+  items: VintedPayout[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface VintedMatchOrder {
+  dotb_order_id: string;
+  order_date: string | null;
+  cleared_at: string | null;
+  payout_cents: number;
+  currency: string;
+  lifecycle_state: VintedOrderLifecycle;
+}
+
+export interface VintedPayoutProposal {
+  strategy: VintedPayoutStrategy;
+  matched: VintedMatchOrder[];
+  amount_cents: number;
+  currency: string;
+  allocated_orders_cents: number;
+  adjustments_cents: number;
+  difference_cents: number;
+  reconciled: boolean;
+  eligible_count: number;
+  eligible_total_cents: number;
+}
+
+export interface VintedMatchPreviewRequest {
+  payout_date: string;
+  amount_cents: number;
+  currency: string;
+  account_id?: string | null;
+}
+
+export interface VintedMatchPreviewResponse {
+  payout_date: string;
+  currency: string;
+  proposal: VintedPayoutProposal;
+  eligible: VintedMatchOrder[];
+}
+
+export interface VintedPayoutCreatePayload {
+  payout_date: string;
+  amount_cents: number;
+  currency: string;
+  dotb_order_ids: string[];
+  adjustments?: VintedPayoutAdjustmentInput[];
+  account_id?: string | null;
+  bank_reference?: string | null;
+  description?: string | null;
+}
+
+export interface VintedBankCsvPreviewRow {
+  row_index: number;
+  payout_date: string;
+  amount_cents: number;
+  currency: string;
+  reference: string;
+  description: string;
+  is_vinted_candidate: boolean;
+  already_recorded: boolean;
+  selected_by_default: boolean;
+  proposal: VintedPayoutProposal;
+}
+
+export interface VintedBankCsvPreview {
+  rows: VintedBankCsvPreviewRow[];
+  total_rows: number;
+  vinted_candidates: number;
+  selected_count: number;
+}
+
+export interface VintedBankCsvImportRow {
+  row_index: number;
+  dotb_order_ids?: string[] | null;
+  adjustments?: VintedPayoutAdjustmentInput[];
+}
+
+export interface VintedBankCsvImportPayload {
+  csv: string;
+  rows?: VintedBankCsvImportRow[] | null;
+}
+
+export interface VintedBankCsvImportResult {
+  imported: VintedPayout[];
+  skipped_existing: number;
+  skipped_unmatched: number[];
+  skipped_rows: number[];
+}
+
+export interface VintedBalanceRow {
+  currency: string;
+  pending_in_transit_cents: number;
+  pending_delivered_hold_cents: number;
+  unbatched_cleared_cents: number;
+  withdrawn_cents: number;
+  in_transit_orders: number;
+  delivered_hold_orders: number;
+  unbatched_cleared_orders: number;
+}
+
+export interface VintedBalanceResponse {
+  currencies: VintedBalanceRow[];
+}
+
+export interface VintedVatRateRow {
+  vat_rate: string;
+  vat_rate_pct: number;
+  vat_treatment: VintedVatTreatment;
+  document_count: number;
+  net_cents: number;
+  vat_cents: number;
+  gross_cents: number;
+}
+
+export interface VintedVatSummary {
+  from_date: string | null;
+  to_date: string | null;
+  currency: string;
+  rows: VintedVatRateRow[];
+  document_count: number;
+  invoice_count: number;
+  credit_note_count: number;
+  net_cents: number;
+  vat_cents: number;
+  gross_cents: number;
+  pending_tax_point: number;
+  estimated_tax_points: number;
+  uninvoiced_cleared: number;
+  currencies_available: string[];
+}

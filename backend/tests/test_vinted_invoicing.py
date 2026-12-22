@@ -408,19 +408,23 @@ def test_numbers_increment_and_a_credit_note_negates_the_snapshot(db_session) ->
         invoicing.issue_credit_note(db_session, "VCN-0001")
 
 
-def test_a_credit_note_keeps_the_null_tax_point_and_frozen_notes(db_session) -> None:
-    """The footer note is frozen on the row; a credit note copies it, tax point stays NULL."""
+def test_a_credit_note_takes_its_tax_point_and_keeps_the_frozen_notes(db_session) -> None:
+    """Phase 2A: the invoice waits for its payout; the credit note is dated at issue."""
     _invoicing_settings(db_session, enabled=True, notes="  Keep records for 6 years.  ")
     _seller(db_session)
     order = _mixed_bundle_order(db_session)
 
     invoice = invoicing.issue_invoice(db_session, order, now=FIXED_NOW)
     assert invoice.tax_point_date is None
+    assert invoice.tax_point_source is None
     assert invoice.notes == "Keep records for 6 years."
 
+    # No refund date is mirrored on the order, so the credit note's tax point is the issue
+    # moment (ISSUED) — the VAT summary flags it as an estimated tax point.
     credit = invoicing.issue_credit_note(db_session, "VIN-0001", now=FIXED_NOW)
     db_session.commit()
-    assert credit.tax_point_date is None
+    assert credit.tax_point_date == datetime(2026, 12, 21, 0, 0)
+    assert credit.tax_point_source == "ISSUED"
     assert credit.notes == "Keep records for 6 years."
 
     # A later settings edit never rewrites the issued documents' snapshots.
@@ -607,7 +611,8 @@ def test_generate_auto_issues_one_linked_credit_note_for_a_refunded_order(
     assert credit.doc_type is VintedInvoiceDocType.CREDIT_NOTE
     assert credit.order_id == order.id
     assert credit.related_invoice_id == invoice.id
-    assert credit.tax_point_date is None
+    assert credit.tax_point_date == datetime(2026, 12, 21, 0, 0)
+    assert credit.tax_point_source == "ISSUED"
     assert (credit.net_cents, credit.vat_cents, credit.gross_cents) == (-3357, -443, -3800)
     assert invoicing.related_invoice_number(db_session, credit) == "VIN-0001"
 
@@ -878,7 +883,8 @@ def test_invoice_routes_issue_list_pdf_and_credit_end_to_end(client) -> None:
     credit_body = credit.json()
     assert credit_body["invoice_number"] == "VCN-0001"
     assert credit_body["doc_type"] == "CREDIT_NOTE"
-    assert credit_body["tax_point_date"] is None
+    assert credit_body["tax_point_date"] is not None
+    assert credit_body["tax_point_source"] == "ISSUED"
     # The credit note copies the invoice's frozen note, not the edited setting.
     assert credit_body["notes"] == notes
     assert (credit_body["net_cents"], credit_body["vat_cents"], credit_body["gross_cents"]) == (
@@ -891,8 +897,11 @@ def test_invoice_routes_issue_list_pdf_and_credit_end_to_end(client) -> None:
     assert credit_pdf.content.startswith(b"%PDF")
     assert b"CREDIT NOTE" in credit_pdf.content
     assert b"VIN-0001" in credit_pdf.content
+    # Phase 2A: the credit note carries a tax point date, so the PDF prints the date instead
+    # of the cash-accounting wording the un-dated invoice still uses.
     credit_pdf_text = credit_pdf.content.replace(b"\\(", b"(").replace(b"\\)", b")")
-    assert b"On refund / adjustment (UK VAT Cash Accounting)" in credit_pdf_text
+    assert b"On refund / adjustment (UK VAT Cash Accounting)" not in credit_pdf_text
+    assert credit_body["tax_point_date"][:10].encode() in credit_pdf.content
     assert notes.encode() in credit_pdf.content
     assert b"Edited after issue" not in credit_pdf.content
     assert client.get(f"{VINTED}/invoices/VCN-0001/pdf").content == credit_pdf.content

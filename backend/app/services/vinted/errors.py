@@ -154,6 +154,59 @@ class VintedCreditNoteNotAllowedError(VintedError):
     message = "Only an invoice can be credited — this document is already a credit note."
 
 
+class VintedPayoutDuplicateError(VintedError):
+    """A withdrawal with the same fingerprint already exists (409) — 0 Dotb calls."""
+
+    code = "VINTED_PAYOUT_DUPLICATE"
+    status_code = 409
+    message = (
+        "This withdrawal is already recorded (same date, amount, reference and orders). "
+        "Open the existing payout instead of recording it twice."
+    )
+
+
+class VintedPayoutUnreconciledError(VintedError):
+    """A manual withdrawal does not add up, so it is refused (409)."""
+
+    code = "VINTED_PAYOUT_UNRECONCILED"
+    status_code = 409
+    message = (
+        "The withdrawal does not reconcile: the selected orders plus the adjustments do not "
+        "add up to the banked amount. Add an adjustment (or select the missing order) first."
+    )
+
+
+class VintedPayoutOrderConflictError(VintedError):
+    """An order cannot join a withdrawal as asked (409)."""
+
+    code = "VINTED_PAYOUT_ORDER_CONFLICT"
+    status_code = 409
+    message = "This Vinted order cannot be included in the withdrawal."
+
+    def __init__(self, reason: str, *, message: str | None = None) -> None:
+        self.reason = reason
+        super().__init__(message, details={"reason": reason})
+
+
+class VintedBankCsvInvalidError(VintedError):
+    """The pasted/uploaded bank CSV could not be parsed (422)."""
+
+    code = "VINTED_BANK_CSV_INVALID"
+    status_code = 422
+    message = "The bank CSV could not be read: no usable date/amount columns were found."
+
+
+class VintedVatSummaryCurrencyError(VintedError):
+    """The VAT summary window spans several currencies and no currency was chosen (409)."""
+
+    code = "VINTED_VAT_SUMMARY_MULTI_CURRENCY"
+    status_code = 409
+    message = (
+        "The VAT summary window holds documents in more than one currency — pick one currency "
+        "so the totals are never summed across currencies."
+    )
+
+
 class VintedWebhookNotConfiguredError(VintedError):
     """``DOTB_WEBHOOK_SECRET`` is blank — the receiver stays dormant (422)."""
 
@@ -207,6 +260,7 @@ class VintedApiError(VintedError):
 __all__ = [
     "VintedApiError",
     "VintedAuthError",
+    "VintedBankCsvInvalidError",
     "VintedCreditNoteExistsError",
     "VintedCreditNoteNotAllowedError",
     "VintedError",
@@ -214,8 +268,12 @@ __all__ = [
     "VintedNotConfiguredError",
     "VintedOrderInvoicedError",
     "VintedOrderNotIssuableError",
+    "VintedPayoutDuplicateError",
+    "VintedPayoutOrderConflictError",
+    "VintedPayoutUnreconciledError",
     "VintedScopeMissingError",
     "VintedVatReviewHoldError",
+    "VintedVatSummaryCurrencyError",
     "VintedWebhookNotConfiguredError",
     "VintedWebhookSignatureError",
     "VintedWriteDisabledError",
