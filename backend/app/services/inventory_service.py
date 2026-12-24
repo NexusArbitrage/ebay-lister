@@ -20,7 +20,9 @@ Three responsibilities, and nothing else:
   eBay is written **first** and the local rows second: a rejected edit must not leave the
   database claiming something eBay refused.
 * **Ending** — :func:`end_listing` withdraws the offer (one call) and moves the product to
-  ``ENDED`` with an audit row.
+  ``ENDED`` with an audit row. :func:`reopen_listing` is its inverse and spends **no** call: the
+  withdrawn offer is still on eBay, so a reopened product only has to go back through review
+  (``ENDED → DRAFT``) before the normal publish run re-uses that same offer.
 
 The scan is bounded by :data:`MAX_SCAN_ROWS`. That is a deliberate trade: the state is derived
 from two tables (never from SQL arithmetic), and a personal eBay account is far smaller than the
@@ -41,7 +43,7 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import ConflictError, ExternalServiceError, ValidationAppError
 from app.core.logging import get_logger
 from app.db.base import utcnow
-from app.db.enums import OfferStatus, ProductStatus
+from app.db.enums import AdStatus, OfferStatus, ProductStatus, StatusActor
 from app.models.ebay import ProductListing
 from app.models.product import Product
 from app.schemas.inventory import InventoryAdRead, InventoryCounts, InventoryUpdate
@@ -117,6 +119,16 @@ PRICING_FIELDS: Final = ("price_cents", "quantity")
 #: by the explicit counted Apply/Remove actions.
 LOCAL_FIELDS: Final = ("storage_bin", "cost_cents", "postage_cost_cents", "ad_rate_pct")
 
+#: The category pick, cleared together when a reopen asks the AI to re-ground the category.
+#: ``category_source`` goes with it so the next run is allowed to assign one again.
+REOPEN_CATEGORY_FIELDS: Final = (
+    "category_id",
+    "category_name",
+    "category_path",
+    "category_candidates",
+    "category_source",
+)
+
 #: Accepted ``sort`` values for ``GET /api/v1/inventory``.
 SORT_KEYS: Final = (
     "updated",
@@ -140,6 +152,7 @@ REFRESHABLE_RESUME_STATUSES: Final = frozenset({ProductStatus.PUBLISHED, Product
 NO_CHANGES_CODE = "INVENTORY_NO_CHANGES"
 NO_OFFER_CODE = "NO_EBAY_OFFER"
 ALREADY_ENDED_CODE = "LISTING_ALREADY_ENDED"
+NOT_ENDED_CODE = "LISTING_NOT_ENDED"
 LISTING_SOLD_CODE = "LISTING_SOLD"
 PRICE_REQUIRED_CODE = "PRICE_REQUIRED"
 PRICE_QUANTITY_REJECTED_CODE = "EBAY_PRICE_QUANTITY_REJECTED"
@@ -225,6 +238,17 @@ class InventoryEndOutcome:
     row: InventoryRow
     ebay_calls: int = 0
     listing_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class InventoryReopenOutcome:
+    """Result of reopening an ended listing for a fresh publish (0 eBay calls)."""
+
+    row: InventoryRow
+    #: The dead listing id archived into ``previous_listing_id`` (empty when there was none).
+    previous_listing_id: str = ""
+    #: ``True`` when the category pick was cleared so the next AI run can re-ground it.
+    category_reset: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -621,6 +645,14 @@ def update_listing_details(
     content = {key: value for key, value in changes.items() if key in CONTENT_FIELDS}
     pricing = {key: value for key, value in changes.items() if key in PRICING_FIELDS}
     local = {key: value for key, value in changes.items() if key in LOCAL_FIELDS}
+    # A category picked in the drawer is the owner's decision, never an AI guess: record that so
+    # grounding never overwrites it (``assign_category`` refuses a manual pick). Only a *real*
+    # change counts — a stale form re-sending the same id is not a manual re-pick. A cleared
+    # category becomes auto-assignable again, exactly as the review form does it.
+    if "category_id" in content and str(content["category_id"] or "").strip() != str(
+        row.product.category_id or ""
+    ).strip():
+        changes["category_source"] = "manual" if content["category_id"] else None
     warnings: list[str] = []
 
     # A cleared price cannot be sent to eBay (`price.value` is required), so it is treated as
@@ -791,6 +823,97 @@ def end_listing(
     )
 
 
+def reopen_listing(
+    db: Session,
+    product_id: int,
+    *,
+    reason: str | None = None,
+    reset_category: bool = False,
+    settings: Settings | None = None,
+) -> InventoryReopenOutcome:
+    """Reopen an ``ENDED`` listing as a ``DRAFT`` so it can be revised and published again.
+
+    Ending a listing **withdraws** its offer; eBay keeps the offer itself, which is why the
+    revival is a re-publish of that same offer and costs **0 calls** here:
+
+    * the offer id stays on the product, so the next publish run ``PUT``s it instead of
+      spending a create call (a create on a withdrawn SKU answers ``25002``);
+    * the dead listing id is archived into ``previous_listing_id`` and cleared, exactly as a
+      sync-detected end does — the republish will produce a *new* listing id;
+    * the ledger row goes back to ``CREATED`` with its error, drift, "missing on eBay" and ad
+      state cleared, so nothing describes a listing that is about to be replaced;
+    * the product goes ``ENDED → DRAFT`` through :func:`approval_service.record_status`, so the
+      item re-enters the review queue and the publish run accepts it again.
+
+    ``reset_category=True`` also clears the category pick (id, name, path, cached candidates and
+    its ``manual`` source) so the next AI run re-grounds the category from the photos rather
+    than trusting a pick that was made for the previous listing.
+
+    Only ``ENDED`` may be reopened: a live listing has a different path (End & recreate), and a
+    sold one must not be republished. Every other status is a ``409``.
+    """
+    resolved = settings or get_settings()
+    row = get_inventory_row(db, product_id, marketplace_id=resolved.ebay_marketplace_id)
+    product = row.product
+    listing = row.listing
+    if product.status is not ProductStatus.ENDED:
+        raise ConflictError(
+            f"Product {product.id} is {product.status.value}; "
+            "only an ended listing can be reopened.",
+            code=NOT_ENDED_CODE,
+            details={
+                "product_id": product.id,
+                "status": product.status.value,
+                "state": row.state,
+                "expected": ProductStatus.ENDED.value,
+            },
+        )
+
+    now = utcnow()
+    dead_id = str(product.ebay_listing_id or "").strip()
+    if not dead_id and listing is not None:
+        dead_id = str(listing.ebay_listing_id or "").strip()
+    if dead_id:
+        product.previous_listing_id = dead_id
+    product.ebay_listing_id = None
+    # ``product.ebay_offer_id`` is deliberately kept: the withdraw left the offer alive on eBay,
+    # and the publisher re-uses that id (see the docstring above).
+    product.ended_at = None
+
+    if listing is not None:
+        listing.offer_status = OfferStatus.CREATED
+        listing.ebay_listing_id = None
+        listing.last_sync_error = None
+        listing.missing_on_ebay_at = None
+        listing.drift_fields = None
+        listing.drift_detected_at = None
+        # Withdrawing a listing ends the ad behind it; a stale ACTIVE badge must not survive.
+        if listing.ad_id or listing.ad_status in (AdStatus.ACTIVE, AdStatus.PAUSED):
+            listing.ad_id = None
+            listing.ad_status = AdStatus.ENDED
+        # ``listing.ended_at`` is kept on purpose: it is when the *previous* listing ended, and
+        # the publish run clears it once the new listing is live.
+        listing.updated_at = now
+
+    if reset_category:
+        for attribute in REOPEN_CATEGORY_FIELDS:
+            setattr(product, attribute, None)
+
+    product.updated_at = now
+    approval_service.record_status(
+        db,
+        product,
+        ProductStatus.DRAFT,
+        reason=reason or "Reopened from the inventory tab for a fresh publish",
+        actor=StatusActor.USER,
+    )
+    return InventoryReopenOutcome(
+        row=row,
+        previous_listing_id=dead_id,
+        category_reset=reset_category,
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Write helpers
 # --------------------------------------------------------------------------- #
@@ -924,6 +1047,7 @@ __all__ = [
     "InventoryEditOutcome",
     "InventoryEndOutcome",
     "InventoryPageRows",
+    "InventoryReopenOutcome",
     "InventoryRow",
     "InventoryState",
     "LOCAL_FIELDS",
@@ -931,6 +1055,7 @@ __all__ = [
     "MAX_SCAN_ROWS",
     "PRICING_FIELDS",
     "REFRESHABLE_RESUME_STATUSES",
+    "REOPEN_CATEGORY_FIELDS",
     "SORT_KEYS",
     "STATE_ENDED",
     "STATE_LIVE",
@@ -946,6 +1071,7 @@ __all__ = [
     "list_inventory",
     "margin_breakdowns",
     "refresh_pending",
+    "reopen_listing",
     "scan_rows",
     "stale_age_days",
     "stale_since",

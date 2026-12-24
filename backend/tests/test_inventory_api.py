@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from ebay_factory import (
     BULK_PRICE_QUANTITY_PATH,
+    OFFER_PATH,
     ORDERS_PATH,
     FakeEbay,
     make_client,
@@ -780,6 +781,131 @@ def test_end_listing_conflicts_when_there_is_nothing_to_end(client, inbox, ebay)
     twice = client.post(f"{INVENTORY}/{product_id}/end")
     assert twice.status_code == 409
     assert twice.json()["error"]["code"] == "LISTING_ALREADY_ENDED"
+
+
+# --------------------------------------------------------------------------- #
+# Reopening an ended listing
+# --------------------------------------------------------------------------- #
+def test_reopen_archives_the_dead_listing_and_sends_the_product_back_to_review(
+    client, inbox, ebay
+) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    assert client.post(f"{INVENTORY}/{product_id}/end").status_code == 200
+    calls_before = len(fake.requests)
+
+    response = client.post(f"{INVENTORY}/{product_id}/reopen", json={"reason": "Repricing"})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # Purely local: the withdraw left the offer on eBay, so nothing was sent.
+    assert len(fake.requests) == calls_before
+    assert body["previous_listing_id"] == f"LISTING-OFFER-{sku}"
+    assert body["category_reset"] is False
+    item = body["item"]
+    assert item["state"] == "NOT_LISTED"
+    assert item["status"] == "DRAFT"
+    assert item["offer_status"] == "CREATED"
+    # The offer id is what makes the relist a PUT instead of a doomed second create (25002).
+    assert item["ebay_offer_id"] == f"OFFER-{sku}"
+    assert item["ebay_listing_id"] is None
+    assert item["previous_listing_id"] == f"LISTING-OFFER-{sku}"
+    assert item["refresh_pending"] is False
+
+    history = client.get(f"{PRODUCTS}/{product_id}/history").json()
+    assert history[-1]["from_status"] == "ENDED"
+    assert history[-1]["to_status"] == "DRAFT"
+    assert history[-1]["actor"] == "USER"
+    assert history[-1]["reason"] == "Repricing"
+
+
+def test_reopen_can_clear_the_category_pick_for_the_ai(client, inbox, ebay) -> None:
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    before = _item(client, product_id)
+    assert before["category_id"] == "15687"
+    assert before["category_source"] == "manual"
+    assert client.post(f"{INVENTORY}/{product_id}/end").status_code == 200
+
+    response = client.post(f"{INVENTORY}/{product_id}/reopen", json={"reset_category": True})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["category_reset"] is True
+    # Cleared, not deleted: the next AI run is free to ground a category from the photos again.
+    item = body["item"]
+    assert item["category_id"] is None
+    assert item["category_name"] is None
+    assert item["category_path"] is None
+    assert item["category_source"] is None
+
+
+def test_reopen_conflicts_unless_the_listing_is_ended(client, inbox, ebay) -> None:
+    draft = make_product(client, inbox, title="Never listed")
+    never_listed = client.post(f"{INVENTORY}/{draft.product_id}/reopen")
+    assert never_listed.status_code == 409
+    assert never_listed.json()["error"]["code"] == "LISTING_NOT_ENDED"
+
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    live = client.post(f"{INVENTORY}/{product_id}/reopen")
+    assert live.status_code == 409
+    assert live.json()["error"]["code"] == "LISTING_NOT_ENDED"
+    assert live.json()["error"]["details"]["status"] == "PUBLISHED"
+
+    assert client.post(f"{INVENTORY}/{product_id}/end").status_code == 200
+    assert client.post(f"{INVENTORY}/{product_id}/reopen").status_code == 200
+    # A reopened row is a draft again, so a second reopen is a conflict rather than a no-op.
+    twice = client.post(f"{INVENTORY}/{product_id}/reopen")
+    assert twice.status_code == 409
+    assert twice.json()["error"]["code"] == "LISTING_NOT_ENDED"
+    assert twice.json()["error"]["details"]["status"] == "DRAFT"
+
+
+def test_patch_category_records_a_manual_pick(client, inbox) -> None:
+    """A category picked in the drawer is the owner's, so AI grounding must never overwrite it."""
+    draft = make_product(client, inbox, title="Category pick test")
+
+    cleared = client.patch(f"{INVENTORY}/{draft.product_id}", json={"category_id": None})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["item"]["category_id"] is None
+    # A cleared category becomes auto-assignable again.
+    assert cleared.json()["item"]["category_source"] is None
+
+    picked = client.patch(f"{INVENTORY}/{draft.product_id}", json={"category_id": "11210"})
+    assert picked.status_code == 200, picked.text
+    assert picked.json()["item"]["category_id"] == "11210"
+    assert picked.json()["item"]["category_source"] == "manual"
+
+
+def test_reopen_then_approve_and_publish_reuses_the_offer_for_a_new_listing(
+    client, inbox, ebay
+) -> None:
+    """The whole relist loop: ENDED → DRAFT → APPROVED → live, on the *same* offer (25002-safe)."""
+    fake, _ = ebay
+    published = _published(client, inbox, 1)
+    sku, product_id = published[0].sku_code, published[0].product_id
+    old_listing_id = f"LISTING-OFFER-{sku}"
+    assert client.post(f"{INVENTORY}/{product_id}/end").status_code == 200
+    assert client.post(f"{INVENTORY}/{product_id}/reopen").status_code == 200
+
+    approved = client.post(f"{PRODUCTS}/{product_id}/approve")
+    assert approved.status_code == 200, approved.text
+    run = client.post("/api/v1/publish/run", json={"product_ids": [product_id], "wait": True})
+    assert run.status_code == 202, run.text
+    assert run.json()["counts"]["succeeded"] == 1, run.text
+
+    item = _item(client, product_id)
+    assert item["state"] == "LIVE"
+    assert item["status"] == "PUBLISHED"
+    # Same offer, new listing: a second create would have answered 25002 for this SKU.
+    assert item["ebay_offer_id"] == f"OFFER-{sku}"
+    assert fake.count(OFFER_PATH) == 1
+    assert [body["offerId"] for body in fake.updated_offers] == [f"OFFER-{sku}"]
+    assert item["ebay_listing_id"] == f"{old_listing_id}-2"
+    assert item["previous_listing_id"] == old_listing_id
+    assert item["ended_at"] is None
 
 
 # --------------------------------------------------------------------------- #

@@ -346,6 +346,37 @@ def test_unpublished_offer_ends_a_published_listing_without_refresh_pending(
     assert status_rows[-1].ebay_value == "ENDED"
 
 
+def test_an_app_ended_offer_is_not_downgraded_to_created(db_session, fake, sync_client) -> None:
+    """eBay reports a withdrawn offer as ``UNPUBLISHED``; that is ENDED, not "not listed".
+
+    Treating it as a fresh ``CREATED`` offer would relabel an app-ended row as ``NOT_LISTED``
+    and light ``refresh_pending`` — an "End & recreate" prompt that would republish the old copy.
+    """
+    settings, client = sync_client
+    product = _seed(
+        db_session,
+        sku="SKU-0001",
+        status=ProductStatus.ENDED,
+        offer_status=OfferStatus.ENDED,
+        listing_id="",
+        last_synced_at=utcnow(),
+    )
+    fake.inventory_items = [_item(product, quantity=1)]
+    fake.all_offers = [_offer("SKU-0001", status="UNPUBLISHED", listing_id="LISTING-OLD")]
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    listing = _listing_row(db_session, product)
+    assert listing.offer_status is OfferStatus.ENDED
+    assert inventory_service.inventory_state(product, listing) == inventory_service.STATE_ENDED
+    assert product.status is ProductStatus.ENDED
+    assert not inventory_service.refresh_pending(product, listing)
+    assert product.ebay_listing_id is None
+    assert outcome.missing_listings == 0
+    # No status churn: the row was already ENDED and stays there.
+    assert _changes(db_session, product.id, kind=SyncChangeKind.STATUS) == []
+
+
 def test_listing_status_ended_also_ends_the_listing(db_session, fake, sync_client) -> None:
     settings, client = sync_client
     product = _seed(db_session, sku="SKU-0001", last_synced_at=utcnow())

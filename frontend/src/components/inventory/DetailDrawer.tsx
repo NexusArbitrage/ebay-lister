@@ -217,13 +217,14 @@ interface DetailDrawerProps {
   /** `null` closes the drawer. */
   productId: number | null;
   onClose: () => void;
-  onSaved: (item: InventoryDetail, ebayCalls: number) => void;
+  /** `note` overrides the page's "saved in N call(s)" banner for actions with their own wording. */
+  onSaved: (item: InventoryDetail, ebayCalls: number, note?: string) => void;
   onEnd: (item: InventoryItem) => void;
   /** Open the "End & recreate" dialog for this listing (withdraw → reprice → republish). */
   onRefresh: (item: InventoryItem) => void;
 }
 
-type Busy = "save" | "sync" | "ad" | null;
+type Busy = "save" | "sync" | "ad" | "reopen" | null;
 
 const INPUT_CLASS =
   "mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100";
@@ -255,6 +256,8 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd, onRefresh }: 
   const [busy, setBusy] = useState<Busy>(null);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  /** Reopen option: also clear the category pick so the next AI run re-grounds it. */
+  const [resetCategory, setResetCategory] = useState(false);
   const { bins, refresh: refreshBins } = useStorageBins();
 
   const load = useCallback(async (id: number) => {
@@ -276,6 +279,7 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd, onRefresh }: 
 
   useEffect(() => {
     setMessage(null);
+    setResetCategory(false);
     if (productId === null) {
       setDetail(null);
       setForm(EMPTY_FORM);
@@ -348,6 +352,36 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd, onRefresh }: 
       setMessage({ tone: "ok", text: [...parts, ...response.warnings].join(" ") });
       if (patch.storage_bin !== undefined) refreshBins();
       onSaved(response.item, response.ebay_calls);
+    } catch (error) {
+      setMessage({ tone: "error", text: errorMessage(error) });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** Send an ended listing back to review (0 eBay calls); the offer id is kept for the relist. */
+  const reopen = async () => {
+    if (!detail) return;
+    setBusy("reopen");
+    setMessage(null);
+    try {
+      const response = await inventoryApi.reopenListing(detail.product_id, {
+        reset_category: resetCategory,
+      });
+      setDetail(response.item);
+      setForm(toForm(response.item));
+      const parts = ["Reopened as a draft — 0 eBay calls."];
+      if (response.previous_listing_id) {
+        parts.push(`Listing ${response.previous_listing_id} archived; the offer is kept.`);
+      }
+      if (response.category_reset) parts.push("Category cleared for the next AI run.");
+      parts.push("Approve and publish it again to relist.");
+      setMessage({ tone: "ok", text: parts.join(" ") });
+      onSaved(
+        response.item,
+        0,
+        `${response.item.sku_code}: reopened as a draft (0 eBay calls).`,
+      );
     } catch (error) {
       setMessage({ tone: "error", text: errorMessage(error) });
     } finally {
@@ -451,6 +485,8 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd, onRefresh }: 
   const canRefresh =
     Boolean(detail?.ebay_offer_id) &&
     (detail?.state === "LIVE" || Boolean(detail?.refresh_pending));
+  // Only an ended listing can go back to review; the backend refuses every other status (409).
+  const canReopen = detail?.state === "ENDED";
   const titleLength = form.title.trim().length;
 
   return (
@@ -969,6 +1005,29 @@ export function DetailDrawer({ productId, onClose, onSaved, onEnd, onRefresh }: 
             >
               End &amp; recreate
             </button>
+            {canReopen ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void reopen()}
+                  disabled={!detail || busy !== null}
+                  title="Back to DRAFT for review: keeps the eBay offer, archives the dead listing id (0 eBay calls)"
+                  className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:border-slate-200 disabled:text-slate-300 disabled:hover:bg-transparent"
+                >
+                  {busy === "reopen" ? "Reopening…" : "Reopen to draft"}
+                </button>
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={resetCategory}
+                    onChange={(event) => setResetCategory(event.target.checked)}
+                    disabled={busy !== null}
+                    className="h-3.5 w-3.5 rounded border-slate-300"
+                  />
+                  Also reset category for AI re-pick
+                </label>
+              </div>
+            ) : null}
           </div>
           <div className="flex items-center gap-2">
             <button

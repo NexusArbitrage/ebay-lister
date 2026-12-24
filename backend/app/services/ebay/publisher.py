@@ -1410,7 +1410,24 @@ def _upsert_listing(
         listing.listed_at = listed_at
     if raw is not None:
         listing.raw = raw
+    if offer_status is OfferStatus.PUBLISHED:
+        _clear_ended_state(product, listing)
     return listing
+
+
+def _clear_ended_state(product: Product, listing: ProductListing) -> None:
+    """A republished listing is live again: drop the signs of its previous life (0 calls).
+
+    A relist **reuses** the offer id, so it reuses the same ledger row: ``ended_at`` on the
+    product and the listing, the "missing on eBay" stamp and the Seller Hub drift snapshot all
+    describe the listing that just ended. Leaving them set would make a live listing look ended
+    and drifted at once (and keep the inventory row out of its age/drift filters).
+    """
+    product.ended_at = None
+    listing.ended_at = None
+    listing.missing_on_ebay_at = None
+    listing.drift_fields = None
+    listing.drift_detected_at = None
 
 
 def _finish_run(

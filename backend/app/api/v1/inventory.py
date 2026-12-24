@@ -6,8 +6,10 @@ Two halves, and the split is what keeps the eBay bill small:
   the page can be searched, filtered and re-opened as often as the operator likes.
 * **Writes** are explicit and counted. A ``PATCH`` spends one call when only the price and/or
   quantity changed (``bulkUpdatePriceQuantity``) and two when listing copy changed (inventory
-  item + offer). Ending a listing is one ``withdraw`` call. Sync is the only route that walks a
-  feed, and its response reports exactly how many calls it spent.
+  item + offer). Ending a listing is one ``withdraw`` call; reopening one is **0** calls — the
+  withdrawn offer is still on eBay, so the reopen is a local ``ENDED → DRAFT`` that the publish
+  run turns back into a new listing. Sync is the only route that walks a feed, and its response
+  reports exactly how many calls it spent.
 
 Route order matters: ``/inventory/sync`` is declared before ``/inventory/{product_id}`` so the
 literal path is never parsed as a product id. The dispatch routes (the pick list, 0 eBay calls)
@@ -43,6 +45,8 @@ from app.schemas.inventory import (
     InventoryRefreshRequest,
     InventoryRefreshResponse,
     InventoryRefreshRow,
+    InventoryReopenRequest,
+    InventoryReopenResponse,
     InventorySyncResponse,
     InventoryUpdate,
     SyncChangeResolveResponse,
@@ -823,6 +827,43 @@ def end_listing(
         item=_detail(db, product_id, settings),
         ebay_calls=outcome.ebay_calls,
         listing_id=outcome.listing_id or None,
+    )
+
+
+@router.post(
+    "/inventory/{product_id}/reopen",
+    response_model=InventoryReopenResponse,
+    summary="Reopen an ended listing as a draft (0 eBay calls)",
+    responses={
+        404: {"description": "No such product"},
+        409: {"description": "The product is not ENDED"},
+    },
+)
+def reopen_listing(
+    product_id: int,
+    db: DbSession,
+    settings: SettingsDep,
+    payload: InventoryReopenRequest | None = None,
+) -> InventoryReopenResponse:
+    """Send an ended listing back to review so it can be revised and published again.
+
+    No ``client`` dependency on purpose: the withdraw left the offer on eBay, so the reopening
+    is purely local (archive the listing id, keep the offer id, ``ENDED → DRAFT``) and cannot
+    half-fail. The next publish run ``PUT``s the stored offer and returns a *new* listing id.
+    """
+    body = payload or InventoryReopenRequest()
+    outcome = inventory_service.reopen_listing(
+        db,
+        product_id,
+        reason=body.reason,
+        reset_category=body.reset_category,
+        settings=settings,
+    )
+    db.commit()
+    return InventoryReopenResponse(
+        item=_detail(db, product_id, settings),
+        previous_listing_id=outcome.previous_listing_id or None,
+        category_reset=outcome.category_reset,
     )
 
 

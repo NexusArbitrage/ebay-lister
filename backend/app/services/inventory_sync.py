@@ -772,6 +772,19 @@ def _apply_product(
     if external_end:
         status = OfferStatus.ENDED
 
+    # A listing this app ended itself (withdraw → ENDED) comes back from eBay as an UNPUBLISHED
+    # offer, which maps to CREATED. That is the *withdrawn* offer, not a fresh one waiting to be
+    # published: downgrading the row would relabel an ended listing as "not listed" and light
+    # ``refresh_pending`` — an "End & recreate" prompt that would republish the old copy.
+    app_ended = (
+        listing is not None
+        and listing.offer_status is OfferStatus.ENDED
+        and product.status is ProductStatus.ENDED
+        and status is OfferStatus.CREATED
+    )
+    if app_ended:
+        status = OfferStatus.ENDED
+
     product_updated = False
     conflicts = 0
     recorded = 0

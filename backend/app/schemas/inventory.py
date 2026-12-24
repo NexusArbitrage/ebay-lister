@@ -91,6 +91,9 @@ class InventoryItemRead(BaseModel):
     category_id: str | None = None
     category_name: str | None = None
     category_path: str | None = None
+    #: ``"manual"`` when the owner picked it (AI grounding never overwrites it); ``None``/``"ai"``
+    #: otherwise. The drawer shows it so a manual pick is visibly the owner's, not a guess.
+    category_source: str | None = None
     item_specifics: dict[str, Any] = Field(default_factory=dict)
     condition_code: str | None = None
     condition_description: str | None = None
@@ -182,6 +185,7 @@ class InventoryItemRead(BaseModel):
             category_id=product.category_id,
             category_name=product.category_name,
             category_path=product.category_path,
+            category_source=product.category_source,
             item_specifics=dict(product.item_specifics or {}),
             condition_code=product.condition_code,
             condition_description=product.condition_description,
@@ -313,6 +317,31 @@ class InventoryEndResponse(BaseModel):
     item: InventoryDetail
     ebay_calls: int = 0
     listing_id: str | None = None
+
+
+class InventoryReopenRequest(BaseModel):
+    """Body of ``POST /api/v1/inventory/{product_id}/reopen`` — every field is optional.
+
+    A reopen spends no eBay call (the withdrawn offer is still there), so the body only carries
+    the two things that change what happens *after* it: the audit note on the status row and
+    whether the category pick should be cleared for the next AI run to re-ground.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: Audit note recorded on the ``ENDED → DRAFT`` status row.
+    reason: Annotated[str, Field(max_length=500)] | None = None
+    #: Also clear the category pick (id/name/path/candidates/source) so AI can re-pick it.
+    reset_category: bool = False
+
+
+class InventoryReopenResponse(BaseModel):
+    """Result of ``POST /api/v1/inventory/{product_id}/reopen`` (always 0 eBay calls)."""
+
+    item: InventoryDetail
+    #: The dead listing id that was archived into ``previous_listing_id``.
+    previous_listing_id: str | None = None
+    category_reset: bool = False
 
 
 class InventoryAdResponse(BaseModel):

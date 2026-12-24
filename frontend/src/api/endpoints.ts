@@ -75,6 +75,8 @@ import type {
   InventoryRefreshEstimate,
   InventoryRefreshRequest,
   InventoryRefreshResponse,
+  InventoryReopenRequest,
+  InventoryReopenResponse,
   InventorySort,
   InventoryState,
   InventorySyncEstimate,
@@ -617,6 +619,24 @@ export const inventoryApi = {
   endListing: (productId: number): Promise<InventoryEndResponse> =>
     request<InventoryEndResponse>(`/inventory/${productId}/end`, {
       method: "POST",
+      timeoutMs: 60_000,
+    }),
+
+  /**
+   * Reopen an ENDED listing as a draft — **0 eBay calls**.
+   *
+   * The withdraw left the offer on eBay, so the reopen is local: the dead listing id is archived
+   * into `previous_listing_id`, the offer id is kept, and the product goes back to `DRAFT` for
+   * review. The next publish run PUTs that same offer and returns a new listing id.
+   * `reset_category` also clears the category pick so AI can re-ground it.
+   */
+  reopenListing: (
+    productId: number,
+    payload: InventoryReopenRequest = {},
+  ): Promise<InventoryReopenResponse> =>
+    request<InventoryReopenResponse>(`/inventory/${productId}/reopen`, {
+      method: "POST",
+      body: payload,
       timeoutMs: 60_000,
     }),
 

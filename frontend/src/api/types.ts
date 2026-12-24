@@ -1303,6 +1303,8 @@ export interface InventoryItem {
   category_id: string | null;
   category_name: string | null;
   category_path: string | null;
+  /** Who picked the category: `"manual"` (the owner — AI never overwrites it) or `"ai"`. */
+  category_source: "manual" | "ai" | null;
   item_specifics: Record<string, unknown>;
   condition_code: string | null;
   condition_description: string | null;
@@ -1409,6 +1411,21 @@ export interface InventoryEndResponse {
   item: InventoryDetail;
   ebay_calls: number;
   listing_id: string | null;
+}
+
+/** Body of `POST /inventory/{id}/reopen` — every field is optional. */
+export interface InventoryReopenRequest {
+  /** Audit note recorded on the `ENDED → DRAFT` status row. */
+  reason?: string;
+  /** Also clear the category pick so the next AI run can re-ground it from the photos. */
+  reset_category?: boolean;
+}
+
+export interface InventoryReopenResponse {
+  item: InventoryDetail;
+  /** The dead listing id archived into `previous_listing_id`. */
+  previous_listing_id: string | null;
+  category_reset: boolean;
 }
 
 export type SyncScope = "CATALOGUE" | "SELECTED" | "SINGLE";

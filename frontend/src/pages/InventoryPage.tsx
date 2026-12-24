@@ -420,10 +420,10 @@ export function InventoryPage() {
     }
   };
 
-  const onSaved = (item: InventoryDetail, ebayCalls: number) => {
+  const onSaved = (item: InventoryDetail, ebayCalls: number, note?: string) => {
     setMessage({
       tone: "ok",
-      text: `${item.sku_code}: listing saved in ${ebayCalls} eBay call(s).`,
+      text: note ?? `${item.sku_code}: listing saved in ${ebayCalls} eBay call(s).`,
     });
     reload();
   };

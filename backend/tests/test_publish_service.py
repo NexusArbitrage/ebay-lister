@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from app.core.exceptions import ConflictError
-from app.db.base import session_scope
+from app.db.base import session_scope, utcnow
 from app.db.enums import (
     AspectCardinality,
     AspectMode,
@@ -25,7 +25,7 @@ from app.db.enums import (
 from app.models.ebay import EbayCategoryAspect, ProductListing
 from app.models.photo import Photo
 from app.models.product import Product, ProductStatusHistory
-from app.services import settings_service
+from app.services import approval_service, inventory_service, settings_service
 from app.services.ebay import mapper, postage, publisher
 from app.services.storage.base import StorageError
 from sqlalchemy import select
@@ -807,6 +807,71 @@ def test_a_retry_refreshes_the_offer_a_failed_publish_already_created(
     assert {product.id: product for product in _run_products([product_id])}[
         product_id
     ].status is ProductStatus.PUBLISHED
+
+
+def test_a_relist_clears_the_previous_listings_end_and_drift_flags(client, inbox, runtime) -> None:
+    """Reopen → approve → publish re-uses the offer and drops the old end/drift/missing state.
+
+    A relist reuses the offer id, so it also reuses the ledger row: leaving ``ended_at``,
+    ``missing_on_ebay_at`` or ``drift_fields`` set would make a live listing look ended and
+    drifted at the same time.
+    """
+    settings, fake, ebay_client, storage = runtime
+    approved = _products(1, client, inbox)
+    product_id = approved[0].product_id
+    offer_id = f"OFFER-{approved[0].sku_code}"
+
+    with session_scope() as db:
+        first = publisher.run_publish(
+            db, product_ids=[product_id], settings=settings, storage=storage, client=ebay_client
+        )
+        assert first.status is PublishRunStatus.COMPLETED
+        inventory_service.end_listing(db, product_id, client=ebay_client, settings=settings)
+
+        # Leftovers a sync would have stamped on the listing that just ended.
+        listing = db.scalar(
+            select(ProductListing).where(ProductListing.product_id == product_id)
+        )
+        assert listing is not None
+        listing.drift_fields = ["title"]
+        listing.drift_detected_at = utcnow()
+        listing.missing_on_ebay_at = utcnow()
+        db.flush()
+        assert db.get(Product, product_id).ended_at is not None
+
+        inventory_service.reopen_listing(db, product_id, settings=settings)
+        reopened = db.get(Product, product_id)
+        assert reopened.status is ProductStatus.DRAFT
+        assert reopened.ended_at is None
+        assert reopened.ebay_offer_id == offer_id
+        assert reopened.ebay_listing_id is None
+        assert reopened.previous_listing_id == f"LISTING-{offer_id}"
+
+        approval_service.approve_product(db, product_id)
+        relist = publisher.run_publish(
+            db, product_ids=[product_id], settings=settings, storage=storage, client=ebay_client
+        )
+        assert relist.status is PublishRunStatus.COMPLETED
+        published = db.get(Product, product_id)
+        assert published.status is ProductStatus.PUBLISHED
+        assert published.ebay_offer_id == offer_id
+        assert published.ebay_listing_id == f"LISTING-{offer_id}-2"
+        assert published.previous_listing_id == f"LISTING-{offer_id}"
+        assert published.ended_at is None
+
+        relisted = db.scalar(
+            select(ProductListing).where(ProductListing.product_id == product_id)
+        )
+        assert relisted.offer_status is OfferStatus.PUBLISHED
+        assert relisted.ebay_listing_id == f"LISTING-{offer_id}-2"
+        assert relisted.ended_at is None
+        assert relisted.missing_on_ebay_at is None
+        assert relisted.drift_fields is None
+        assert relisted.drift_detected_at is None
+
+    # One create for the first publish; the relist PUT the offer it already had.
+    assert fake.count(OFFER_PATH) == 1
+    assert [body["offerId"] for body in fake.updated_offers] == [offer_id]
 
 
 def test_an_offer_ebay_already_has_is_found_by_sku_and_updated(client, inbox, runtime) -> None:
