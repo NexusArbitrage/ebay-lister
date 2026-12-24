@@ -535,23 +535,28 @@ def reconcile_condition(
 def _condition_options_for(
     category_id: str,
     *,
+    db: Session,
     ebay_client: EbayClient | None,
     settings: Settings,
     warnings: list[str],
 ) -> list[metadata.ConditionOption]:
-    """The category's allowed grades (process-cached by :mod:`metadata`, ≤ 1 call, non-fatal)."""
+    """The category's allowed grades (cached by :mod:`metadata`, ≤ 1 call, non-fatal)."""
     if not category_id:
         return []
     if ebay_client is not None and settings.ebay_configured:
         try:
-            return metadata.get_item_conditions(ebay_client, category_id, settings=settings)
+            return metadata.get_item_conditions(
+                ebay_client, category_id, settings=settings, db=db
+            )
         except (EbayError, ValidationAppError) as exc:
             warnings.append(
                 f"eBay's condition list for category {category_id} is unavailable ({exc}); "
                 "keeping the suggested condition."
             )
             return []
-    cached = metadata.cached_conditions(settings.ebay_marketplace_id, category_id)
+    cached = metadata.load_conditions(db, settings.ebay_marketplace_id, category_id)
+    if cached is None:
+        cached = metadata.cached_conditions(settings.ebay_marketplace_id, category_id)
     return list(cached) if cached else []
 
 
@@ -857,7 +862,7 @@ def generate_for_product(
     condition_code: str | None = None
     if not (product.condition_code or "").strip() and result.suggested_condition_code:
         options = _condition_options_for(
-            category_id, ebay_client=client, settings=settings, warnings=warnings
+            category_id, db=db, ebay_client=client, settings=settings, warnings=warnings
         )
         reconciled, changed = reconcile_condition(
             result.suggested_condition_code, options, category_id=category_id

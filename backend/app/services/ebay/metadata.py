@@ -12,13 +12,18 @@ eBay publishes that per-category list in the Sell Metadata API, so this module r
   numeric ``conditionId`` and eBay's own ``conditionDescription`` (``"Used"`` for ``3000``);
 * :data:`CONDITION_ENUM_BY_ID` turns those ids into the Inventory API ``ConditionEnum`` the
   mapper sends (``3000`` → ``USED_EXCELLENT``);
-* the answer is cached **in process** per ``(marketplace_id, category_id)``, so the mapper can
-  ask "may this category use that grade?" with **no network call** — publishing stays local,
-  exactly like the policy and taxonomy caches (PLAN.md §4.7 / D10).
+* the answer is cached per ``(marketplace_id, category_id)`` in **two** layers, so the mapper and
+  the approval gate can ask "may this category use that grade?" with **no network call** —
+  publishing stays local, exactly like the policy and taxonomy caches (PLAN.md §4.7 / D10): in
+  process (a fast path) and in ``ebay_category_conditions`` (the record, migration ``0021``).
 
-The cache is process-local on purpose: the condition list is a UI list plus a pre-flight
-check, not a ledger. A restart simply re-fetches once for the categories the operator selects
-(``GET /api/v1/ebay/categories/{id}/conditions`` is what warms it while a listing is edited).
+The table is what lets the publish worker — a different process, or the same one after a
+restart — answer that question at all. Before ``0021`` the cache was process-local only, so a
+run whose process had never opened the conditions dropdown sent every grade as written: run 9
+lost six of eight items to ``25021`` that way. :func:`store_conditions` is the write-through
+every fetch now takes, and :func:`load_conditions` is the DB-first read the mapper and the
+approval gate use. A fetch that answers nothing writes **no** rows, so "never fetched" and "eBay
+published nothing" stay different states — only the former is worth another request.
 """
 
 from __future__ import annotations
@@ -26,10 +31,16 @@ from __future__ import annotations
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
+
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import ValidationAppError
+from app.db.base import utcnow
+from app.models.ebay import EbayCategoryCondition
 from app.services.ebay.client import EbayClient
 
 #: Sell Metadata endpoint; ``marketplace_id`` is part of the path, not a query parameter.
@@ -136,6 +147,86 @@ def reset_condition_cache() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Durable cache (``ebay_category_conditions``, migration 0021)
+# --------------------------------------------------------------------------- #
+def load_conditions(
+    db: Session, marketplace_id: str, category_id: str
+) -> list[ConditionOption] | None:
+    """The persisted grades for one category, or ``None`` when the table has none for it.
+
+    This is the read the mapper and the approval gate use, and it costs **0 eBay calls**: after
+    a restart the durable cache is the only thing that knows what the category publishes, so it
+    is consulted first and warms the in-process fast path on a hit. ``None`` keeps meaning
+    "never fetched" — a category with no rows is left unchecked rather than treated as
+    publishing nothing.
+    """
+    marketplace, category = _cache_key(marketplace_id, category_id)
+    if not marketplace or not category:
+        return None
+    rows = list(
+        db.scalars(
+            select(EbayCategoryCondition)
+            .where(
+                EbayCategoryCondition.marketplace_id == marketplace,
+                EbayCategoryCondition.category_id == category,
+            )
+            .order_by(EbayCategoryCondition.condition_id)
+        )
+    )
+    if not rows:
+        return None
+    options = [
+        ConditionOption(
+            condition_id=int(row.condition_id),
+            condition_code=row.condition_code,
+            label=row.label,
+        )
+        for row in rows
+    ]
+    remember_conditions(marketplace, category, options)
+    return options
+
+
+def store_conditions(
+    db: Session,
+    marketplace_id: str,
+    category_id: str,
+    options: list[ConditionOption],
+    *,
+    fetched_at: datetime | None = None,
+) -> int:
+    """Write-through one category's grades (0 claims for an empty answer).
+
+    The whole set for ``(marketplace_id, category_id)`` is replaced, so a grade eBay stopped
+    publishing cannot linger in the table. Rows are only flushed — the caller commits, exactly
+    like :func:`app.services.ebay.taxonomy.sync_category_aspects`. Returns the row count.
+    """
+    marketplace, category = _cache_key(marketplace_id, category_id)
+    if not marketplace or not category or not options:
+        return 0
+    stamp = fetched_at or utcnow()
+    db.execute(
+        delete(EbayCategoryCondition).where(
+            EbayCategoryCondition.marketplace_id == marketplace,
+            EbayCategoryCondition.category_id == category,
+        )
+    )
+    for option in options:
+        db.add(
+            EbayCategoryCondition(
+                marketplace_id=marketplace,
+                category_id=category,
+                condition_id=int(option.condition_id),
+                condition_code=option.condition_code,
+                label=option.label,
+                fetched_at=stamp,
+            )
+        )
+    db.flush()
+    return len(options)
+
+
+# --------------------------------------------------------------------------- #
 # Parsing
 # --------------------------------------------------------------------------- #
 def parse_item_conditions(payload: Mapping[str, Any]) -> list[ConditionOption]:
@@ -209,12 +300,18 @@ def get_item_conditions(
     *,
     settings: Settings | None = None,
     refresh: bool = False,
+    db: Session | None = None,
 ) -> list[ConditionOption]:
     """Allowed conditions for one leaf category: cache first, at most one eBay call.
 
     Never raises for a cold cache — it fills it. A non-numeric category id is a local ``422``
     instead of an eBay round-trip, and unconfigured credentials simply answer ``[]`` (the
     review UI then keeps its preset list).
+
+    ``db`` makes the lookup durable: a miss reads ``ebay_category_conditions`` before spending
+    the call, and a fetched answer is written through (:func:`store_conditions`, flushed but not
+    committed — the caller owns the transaction). Without a session the answer is only cached in
+    process, which is what the pure unit tests exercise.
     """
     resolved = settings or get_settings()
     code = str(category_id or "").strip()
@@ -236,11 +333,17 @@ def get_item_conditions(
         known = cached_conditions(marketplace, code)
         if known is not None:
             return known
+        if db is not None:
+            persisted = load_conditions(db, marketplace, code)
+            if persisted is not None:
+                return persisted
     if not resolved.ebay_configured:
         return []
 
     options = fetch_item_conditions(client, code, settings=resolved)
     remember_conditions(marketplace, code, options)
+    if db is not None:
+        store_conditions(db, marketplace, code, options)
     return options
 
 
@@ -263,7 +366,9 @@ __all__ = [
     "describe_conditions",
     "fetch_item_conditions",
     "get_item_conditions",
+    "load_conditions",
     "parse_item_conditions",
     "remember_conditions",
     "reset_condition_cache",
+    "store_conditions",
 ]

@@ -75,6 +75,7 @@ type Action =
   | "policies"
   | "categories"
   | "location"
+  | "return-rule"
   | "rules"
   | "defaults"
   | "presets"
@@ -545,6 +546,61 @@ function postageDocumentFrom(draft: PostagePresetDraft): Record<string, unknown>
   };
 }
 
+/** eBay's root category id for Vehicle Parts & Accessories — the P&A `return_policy_rules` root. */
+const PA_CATEGORY_ROOT_ID = "131090";
+
+interface ReturnRuleDraft {
+  /** The whole `ebay.default_policies` document, so the other keys survive the save. */
+  document: Record<string, unknown>;
+  /** The policy id mapped to `PA_CATEGORY_ROOT_ID` (`""` = no rule, use the account default). */
+  policyId: string;
+}
+
+/** The root ids one `return_policy_rules` entry names (a string is accepted by the backend). */
+function ruleRoots(rule: unknown): string[] {
+  if (!rule || typeof rule !== "object") return [];
+  const roots = (rule as { category_root_ids?: unknown }).category_root_ids;
+  if (Array.isArray(roots)) return roots.map((root) => String(root).trim());
+  return roots ? [String(roots).trim()] : [];
+}
+
+/** `ebay.default_policies` → the P&A rule draft the card edits. */
+function returnRuleFrom(value: unknown): ReturnRuleDraft {
+  const document =
+    value !== null && typeof value === "object" ? { ...(value as Record<string, unknown>) } : {};
+  const rules = Array.isArray(document.return_policy_rules) ? document.return_policy_rules : [];
+  let policyId = "";
+  for (const rule of rules) {
+    if (!ruleRoots(rule).includes(PA_CATEGORY_ROOT_ID)) continue;
+    policyId = String((rule as { return_policy_id?: unknown }).return_policy_id ?? "").trim();
+    break;
+  }
+  return { document, policyId };
+}
+
+/**
+ * The draft → `ebay.default_policies`. Only the P&A entry changes: every other rule is kept
+ * verbatim and a blank selection drops the rule (back to the account default).
+ */
+function returnRuleDocumentFrom(draft: ReturnRuleDraft): Record<string, unknown> {
+  const existing = Array.isArray(draft.document.return_policy_rules)
+    ? draft.document.return_policy_rules
+    : [];
+  const others = existing.filter((rule) => !ruleRoots(rule).includes(PA_CATEGORY_ROOT_ID));
+  const policyId = draft.policyId.trim();
+  const rules = policyId
+    ? [
+        ...others,
+        {
+          name: "Vehicle Parts & Accessories",
+          category_root_ids: [PA_CATEGORY_ROOT_ID],
+          return_policy_id: policyId,
+        },
+      ]
+    : others;
+  return { ...draft.document, return_policy_rules: rules };
+}
+
 /** `true` for the four UK classes the backend always offers, which therefore cannot be removed. */
 function isBuiltInPreset(name: string): boolean {
   return POSTAGE_PRESET_OPTIONS.some((option) => option.name === name);
@@ -638,6 +694,11 @@ export function SettingsPage() {
     rows: [],
   });
   const [newPresetName, setNewPresetName] = useState("");
+  // The P&A return policy rule (`ebay.default_policies['return_policy_rules']`, 0 eBay calls).
+  const [returnRuleDraft, setReturnRuleDraft] = useState<ReturnRuleDraft>({
+    document: {},
+    policyId: "",
+  });
   // The margin assumptions, edited on the card below and saved via `PUT /pricing/defaults`.
   const [marginDraft, setMarginDraft] = useState<MarginDefaults | null>(null);
   // The Promoted Listings campaign link (`ebay.promoted_listings`), read with 0 eBay calls.
@@ -684,6 +745,9 @@ export function SettingsPage() {
             ? (defaultsEntry.value as Record<string, unknown>)
             : {};
         const postageEntry = settings.items.find((item) => item.key === "ebay.postage_presets");
+        const defaultPoliciesEntry = settings.items.find(
+          (item) => item.key === "ebay.default_policies",
+        );
         const syncPolicyEntry = settings.items.find((item) => item.key === "ebay.sync_policy");
         const vatEntry = settings.items.find((item) => item.key === "accounting.uk_vat");
         const vintedInvoicingEntry = settings.items.find(
@@ -705,6 +769,7 @@ export function SettingsPage() {
         );
         setDefaultDraft({ ...defaults });
         setPostageDraft(postageDraftFrom(postageEntry?.value));
+        setReturnRuleDraft(returnRuleFrom(defaultPoliciesEntry?.value));
         setMarginDraft(margin);
         setPromotedDraft(promoted);
         setBackupStatus(backups);
@@ -767,6 +832,18 @@ export function SettingsPage() {
       await settingsApi.update("ebay.postage_presets", document);
       const count = Object.keys(document.presets as Record<string, unknown>).length;
       return `Postage presets saved — ${count} classes, default "${String(document.default)}".`;
+    });
+
+  const saveReturnRule = () =>
+    runAction("return-rule", async () => {
+      const policyId = returnRuleDraft.policyId.trim();
+      await settingsApi.update(
+        "ebay.default_policies",
+        returnRuleDocumentFrom(returnRuleDraft),
+      );
+      return policyId
+        ? `P&A return policy set to ${policyId} — listings under Vehicle Parts & Accessories (root ${PA_CATEGORY_ROOT_ID}) now ship with it.`
+        : "P&A return policy rule cleared — every category uses the account default again.";
     });
 
   const updateMargin = (patch: Partial<MarginDefaults>) =>
@@ -1127,6 +1204,44 @@ export function SettingsPage() {
                     />
                   ))
                 )}
+              </div>
+              <div className="mt-3 grid gap-1 text-xs text-slate-600">
+                <label className="grid gap-1 font-medium">
+                  P&amp;A return policy
+                  <select
+                    value={returnRuleDraft.policyId}
+                    disabled={action !== null}
+                    onChange={(event) =>
+                      setReturnRuleDraft((current) => ({
+                        ...current,
+                        policyId: event.target.value,
+                      }))
+                    }
+                    className="rounded-lg border border-slate-300 px-2 py-2 text-sm text-slate-900 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
+                  >
+                    <option value="">Account default (no rule)</option>
+                    {state.policies.items
+                      .filter((policy) => policy.policy_type === "RETURN")
+                      .map((policy) => (
+                        <option key={policy.id} value={policy.ebay_policy_id}>
+                          {policy.name ?? policy.ebay_policy_id} · {policy.ebay_policy_id}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <span className="font-normal text-slate-400">
+                  eBay refuses a listing under Vehicle Parts &amp; Accessories (root{" "}
+                  {PA_CATEGORY_ROOT_ID}) unless its return policy is 30-day and seller-paid (error
+                  25123). Listed above are the cached RETURN policies — pick a compliant one.
+                </span>
+                <div className="mt-1">
+                  <Button
+                    label={action === "return-rule" ? "Saving…" : "Save Return Rule"}
+                    busy={action === "return-rule"}
+                    disabled={action !== null}
+                    onClick={() => void saveReturnRule()}
+                  />
+                </div>
               </div>
             </Card>
 

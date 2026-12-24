@@ -12,10 +12,17 @@ from pathlib import Path
 
 import pytest
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
-from app.db.enums import AspectCardinality, AspectMode, ProductStatus, StatusActor
-from app.models.ebay import EbayCategory, EbayCategoryAspect
+from app.db.enums import (
+    AspectCardinality,
+    AspectMode,
+    EbayPolicyType,
+    ProductStatus,
+    StatusActor,
+)
+from app.models.ebay import EbayCategory, EbayCategoryAspect, EbayPolicy
 from app.schemas.product import TITLE_MAX_CHARS
-from app.services import approval_service, listing_service
+from app.services import approval_service, listing_service, settings_service
+from app.services.ebay import mapper, metadata, taxonomy
 from sqlalchemy.orm import Session
 
 from product_factory import active_photo_ids, detail, make_product
@@ -207,6 +214,8 @@ def _cache_aspects(
     is_required: bool = True,
     allowed_values: list[str] | None = None,
     mode: AspectMode | None = AspectMode.SELECTION_ONLY,
+    cardinality: AspectCardinality = AspectCardinality.SINGLE,
+    data_type: str | None = None,
 ) -> None:
     """Put one aspect rule in the cache, exactly as ``sync_category_aspects`` would."""
     db.add(
@@ -216,7 +225,8 @@ def _cache_aspects(
             aspect_name=name,
             is_required=is_required,
             aspect_mode=mode,
-            cardinality=AspectCardinality.SINGLE,
+            cardinality=cardinality,
+            data_type=data_type,
             allowed_values=allowed_values,
         )
     )
@@ -502,3 +512,358 @@ def test_approval_requires_the_bare_product_code_footer(
     product.description = "Black cotton tee.\n\n774920"
     db_session.commit()
     assert approval_service.validate_for_approval(db_session, product) == {}
+
+
+# --------------------------------------------------------------------------- #
+# The condition gate (``ebay_category_conditions``, run 9's ``25021``)
+# --------------------------------------------------------------------------- #
+def _cache_conditions(
+    db: Session, *options: tuple[int, str, str], category_id: str = "15687"
+) -> None:
+    """Persist the grades a category publishes, exactly as the conditions endpoint does."""
+    metadata.store_conditions(
+        db,
+        "EBAY_US",
+        category_id,
+        [
+            metadata.ConditionOption(condition_id=order, condition_code=code, label=label)
+            for order, code, label in options
+        ],
+    )
+    db.commit()
+
+
+def test_a_collapsible_used_grade_passes_when_the_category_allows_used(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """``USED_GOOD`` becomes ``USED_EXCELLENT`` (3000) at publish time — so it approves."""
+    seeded = make_product(client, inbox)
+    _cache_conditions(db_session, (1000, "NEW", "New"), (3000, "USED_EXCELLENT", "Used"))
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    assert approval_service.check_condition(db_session, product) is None
+    assert approval_service.validate_for_approval(db_session, product) == {}
+
+
+def test_a_grade_the_category_does_not_publish_blocks_approval(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """The run 9 failure: ``USED_GOOD`` against a category publishing only 1000/1500."""
+    seeded = make_product(client, inbox)
+    _cache_conditions(
+        db_session,
+        (1000, "NEW", "New"),
+        (1500, "NEW_OTHER", "New other (see details)"),
+        category_id="184979",
+    )
+    product = listing_service.get_product(db_session, seeded.product_id)
+    product.category_id = "184979"
+    db_session.commit()
+
+    with pytest.raises(ValidationAppError) as caught:
+        approval_service.approve_product(db_session, product.id)
+
+    assert set(caught.value.details["fields"]) == {"condition_code"}
+    assert "It allows: New (1000), New other (see details) (1500)." in (
+        caught.value.details["fields"]["condition_code"]
+    )
+    assert _status(client, seeded.product_id) == "DRAFT"
+
+
+def test_the_condition_gate_reads_the_table_after_a_restart(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox)
+    _cache_conditions(db_session, (1000, "NEW", "New"))
+    metadata.reset_condition_cache()  # a fresh process: memory empty, table intact
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    assert approval_service.check_condition(db_session, product) is not None
+
+
+def test_the_condition_check_is_skipped_while_nothing_is_cached(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """An unwarmed category stays approvable (and the mapper sends the grade as written)."""
+    seeded = make_product(client, inbox)
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    assert approval_service.check_condition(db_session, product) is None
+
+
+def test_a_missing_condition_is_still_reported_by_the_same_field(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox)
+    product = listing_service.get_product(db_session, seeded.product_id)
+    product.condition_code = ""
+
+    assert approval_service.check_condition(db_session, product) == (
+        approval_service.MSG_CONDITION_MISSING
+    )
+
+
+def test_an_inventory_edit_can_validate_a_condition_before_it_lands(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox)
+    _cache_conditions(db_session, (1000, "NEW", "New"), (3000, "USED_EXCELLENT", "Used"))
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    assert (
+        approval_service.check_condition(
+            db_session, product, changes={"condition_code": "FOR_PARTS_OR_NOT_WORKING"}
+        )
+        is not None
+    )
+    assert (
+        approval_service.check_condition(db_session, product, changes={"condition_code": "NEW"})
+        is None
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Typed aspect values (run 9's ``25002``)
+# --------------------------------------------------------------------------- #
+def test_a_number_aspect_refuses_the_does_not_apply_placeholder(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """``Durability Guarantee`` is ``aspectDataType: NUMBER``: ``Does not apply`` is a rejection."""
+    seeded = make_product(
+        client, inbox, patch={"item_specifics": {"Durability Guarantee": "Does not apply"}}
+    )
+    _cache_aspects(
+        db_session,
+        name="Durability Guarantee",
+        is_required=False,
+        mode=AspectMode.FREE_TEXT,
+        data_type="NUMBER",
+    )
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    message = approval_service.check_item_specifics(db_session, product)
+
+    assert message == "Durability Guarantee must be a number. Got: Does not apply."
+
+
+def test_a_number_aspect_accepts_a_number(client, inbox: Path, db_session: Session) -> None:
+    seeded = make_product(client, inbox, patch={"item_specifics": {"Durability Guarantee": "24"}})
+    _cache_aspects(
+        db_session,
+        name="Durability Guarantee",
+        is_required=False,
+        mode=AspectMode.FREE_TEXT,
+        data_type="NUMBER",
+    )
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    assert approval_service.check_item_specifics(db_session, product) is None
+
+
+def test_an_overlong_aspect_value_is_refused(client, inbox: Path, db_session: Session) -> None:
+    value = "A" * (taxonomy.MAX_ASPECT_VALUE_CHARS + 1)
+    seeded = make_product(client, inbox, patch={"item_specifics": {"FCC ID": value}})
+    _cache_aspects(
+        db_session, name="FCC ID", is_required=False, mode=AspectMode.FREE_TEXT
+    )
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    message = approval_service.check_item_specifics(db_session, product)
+
+    assert message == f"FCC ID values must be 65 characters or fewer. Got: {value}."
+
+
+def test_a_long_multi_value_string_is_judged_after_splitting(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """A comma-joined ``Features`` string over the limit is five legal values, not one bad one."""
+    joined = (
+        "Bluetooth 5.1, 4.3in sunlight-readable display, Waterproof IPX7, "
+        "USB-C charging, 20-hour battery"
+    )
+    seeded = make_product(client, inbox, patch={"item_specifics": {"Features": joined}})
+    _cache_aspects(
+        db_session,
+        name="Features",
+        is_required=False,
+        mode=AspectMode.FREE_TEXT,
+        cardinality=AspectCardinality.MULTI,
+    )
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    assert len(joined) > taxonomy.MAX_ASPECT_VALUE_CHARS
+    assert approval_service.check_item_specifics(db_session, product) is None
+
+
+# --------------------------------------------------------------------------- #
+# The return policy gate (P&A, run 9's ``25123``)
+# --------------------------------------------------------------------------- #
+PARTS_CATEGORY_ID = "184979"
+COMPLIANT_RETURN_POLICY_ID = "264884816017"
+NON_COMPLIANT_RETURN_POLICY_ID = "264611398017"
+
+
+def _cache_parts_chain(db: Session) -> None:
+    """184979 → 139835 → 38635 → 131090 (Vehicle Parts & Accessories)."""
+    for category_id, parent in (
+        ("131090", None),
+        ("38635", "131090"),
+        ("139835", "38635"),
+        (PARTS_CATEGORY_ID, "139835"),
+    ):
+        db.add(
+            EbayCategory(
+                category_tree_id="0",
+                category_id=category_id,
+                name=f"Category {category_id}",
+                parent_category_id=parent,
+                is_leaf=parent is None or category_id == PARTS_CATEGORY_ID,
+                marketplace_id="EBAY_US",
+            )
+        )
+    db.commit()
+
+
+def _store_return_rule(db: Session, policy_id: str = COMPLIANT_RETURN_POLICY_ID) -> None:
+    settings_service.set_value(
+        db,
+        mapper.DEFAULT_POLICIES_KEY,
+        {
+            "return_policy_rules": [
+                {
+                    "name": "P&A return policy",
+                    "category_root_ids": [mapper.PARTS_AND_ACCESSORIES_ROOT_ID],
+                    "return_policy_id": policy_id,
+                }
+            ]
+        },
+    )
+    db.commit()
+
+
+def _cache_return_policy(
+    db: Session,
+    policy_id: str,
+    *,
+    days: int = 30,
+    payer: str = "SELLER",
+    accepted: bool = True,
+) -> None:
+    db.add(
+        EbayPolicy(
+            policy_type=EbayPolicyType.RETURN,
+            ebay_policy_id=policy_id,
+            marketplace_id="EBAY_US",
+            name=f"Return {policy_id}",
+            is_default=False,
+            raw={
+                "returnPolicyId": policy_id,
+                "returnsAccepted": accepted,
+                "returnPeriod": {"value": days, "unit": "DAY"},
+                "returnShippingCostPayer": payer,
+            },
+        )
+    )
+    db.commit()
+
+
+def _parts_product(client, inbox: Path, db_session: Session):
+    seeded = make_product(client, inbox, category_id=PARTS_CATEGORY_ID)
+    _cache_parts_chain(db_session)
+    return seeded, listing_service.get_product(db_session, seeded.product_id)
+
+
+def test_a_compliant_rule_policy_passes_approval(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """30 days, seller-paid, mapped to root 131090: the run 9 fix can go live."""
+    _seeded, product = _parts_product(client, inbox, db_session)
+    _store_return_rule(db_session)
+    _cache_return_policy(db_session, COMPLIANT_RETURN_POLICY_ID)
+
+    assert approval_service.check_return_policy(db_session, product) is None
+    assert approval_service.validate_for_approval(db_session, product) == {}
+
+
+def test_a_non_compliant_rule_policy_is_refused_with_the_compliant_ids(
+    client, inbox: Path, db_session: Session
+) -> None:
+    _seeded, product = _parts_product(client, inbox, db_session)
+    _store_return_rule(db_session, NON_COMPLIANT_RETURN_POLICY_ID)
+    _cache_return_policy(db_session, NON_COMPLIANT_RETURN_POLICY_ID, payer="BUYER")
+    _cache_return_policy(db_session, COMPLIANT_RETURN_POLICY_ID)
+
+    errors = approval_service.validate_for_approval(db_session, product)
+
+    assert set(errors) == {"return_policy"}
+    message = errors["return_policy"]
+    assert NON_COMPLIANT_RETURN_POLICY_ID in message
+    assert "25123" in message
+    assert "return postage is paid by BUYER (eBay requires SELLER)" in message
+    # The gate names the policies that *would* work, so the fix is one Settings pick away.
+    assert f"Compliant cached policies: {COMPLIANT_RETURN_POLICY_ID}" in message
+
+
+def test_a_short_window_return_policy_is_refused_too(
+    client, inbox: Path, db_session: Session
+) -> None:
+    _seeded, product = _parts_product(client, inbox, db_session)
+    _store_return_rule(db_session, NON_COMPLIANT_RETURN_POLICY_ID)
+    _cache_return_policy(db_session, NON_COMPLIANT_RETURN_POLICY_ID, days=14)
+
+    message = approval_service.check_return_policy(db_session, product)
+
+    assert message is not None
+    assert "the return window is 14 day(s) (eBay requires 30)" in message
+
+
+def test_a_category_outside_the_rule_never_checks_the_account_default(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """A BUYER-paid account default is fine everywhere the rule does not apply."""
+    seeded = make_product(client, inbox)
+    _store_return_rule(db_session)
+    _cache_return_policy(db_session, NON_COMPLIANT_RETURN_POLICY_ID, payer="BUYER")
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    assert approval_service.check_return_policy(db_session, product) is None
+
+
+def test_a_rule_whose_chain_is_not_cached_cannot_fire(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox, category_id=PARTS_CATEGORY_ID)
+    _store_return_rule(db_session, NON_COMPLIANT_RETURN_POLICY_ID)
+    _cache_return_policy(db_session, NON_COMPLIANT_RETURN_POLICY_ID, payer="BUYER")
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    assert approval_service.check_return_policy(db_session, product) is None
+
+
+def test_an_uncached_policy_leaves_the_return_gate_open(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """No cached terms means nothing local to judge — never a block on an eBay round-trip."""
+    _seeded, product = _parts_product(client, inbox, db_session)
+    _store_return_rule(db_session)
+
+    assert approval_service.check_return_policy(db_session, product) is None
+
+
+def test_the_return_gate_reports_a_new_category_on_an_inventory_edit(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox)
+    _store_return_rule(db_session, NON_COMPLIANT_RETURN_POLICY_ID)
+    _cache_return_policy(db_session, NON_COMPLIANT_RETURN_POLICY_ID, payer="BUYER")
+    _cache_parts_chain(db_session)
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    # 15687 is outside the rule; moving the item under P&A must be refused by the edit check.
+    assert approval_service.check_return_policy(db_session, product) is None
+    assert (
+        approval_service.check_return_policy(
+            db_session, product, changes={"category_id": PARTS_CATEGORY_ID}
+        )
+        is not None
+    )

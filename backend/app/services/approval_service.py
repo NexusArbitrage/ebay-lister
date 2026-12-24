@@ -19,6 +19,16 @@ refuses to *publish* it, and that failure lands on the last stage after the offe
 Item specifics follow the same shape of rule: the requirements come from the cached aspects of
 the picked leaf category (``ebay_category_aspects``), and an unwarmed cache means "nothing to
 enforce" rather than a block — so a draft stays approvable while eBay is unreachable.
+
+Three checks were added after run 9 lost seven of eight items at eBay with failures a local
+check could have caught first — and each keeps that same "no cache, no check" leniency:
+
+* the **condition** must be one the leaf category publishes (``ebay_category_conditions``, the
+  durable half of the Sell Metadata cache — ``25021``);
+* item specifics carry **typed values**: a ``NUMBER`` aspect needs a number, no value may exceed
+  eBay's 65-character ceiling, and ``MULTI`` strings are judged after splitting (``25002``);
+* the **return policy** a category-root rule selects must be 30-day / seller-paid for a P&A
+  listing (``25123``, see :func:`check_return_policy`).
 """
 
 from __future__ import annotations
@@ -32,12 +42,12 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.exceptions import ConflictError, ValidationAppError
 from app.db.base import utcnow
-from app.db.enums import PhotoStatus, ProductStatus, StatusActor
-from app.models.ebay import EbayCategory
+from app.db.enums import EbayPolicyType, PhotoStatus, ProductStatus, StatusActor
+from app.models.ebay import EbayCategory, EbayPolicy
 from app.models.product import Product, ProductStatusHistory
 from app.schemas.product import TITLE_MAX_CHARS
 from app.services import listing_rules, listing_service, settings_service
-from app.services.ebay import mapper, taxonomy
+from app.services.ebay import mapper, metadata, taxonomy
 
 #: The single error code the review UI keys on to render inline field errors.
 APPROVAL_ERROR_CODE: Final = "APPROVAL_VALIDATION_FAILED"
@@ -61,6 +71,16 @@ MSG_SPECIFICS_REQUIRED: Final = (
     "eBay requires these item specifics for this category: {names}."
 )
 MSG_SPECIFICS_SELECTION: Final = "{name} must be one of: {allowed}."
+MSG_SPECIFICS_NUMBER: Final = "{name} must be a number."
+MSG_SPECIFICS_TOO_LONG: Final = "{name} values must be {limit} characters or fewer."
+MSG_RETURN_POLICY_NOT_COMPLIANT: Final = (
+    "eBay only accepts a 30-day, seller-paid return policy in this category (error 25123) and "
+    "the configured policy {policy_id} is not one: {problems}."
+)
+MSG_RETURN_POLICY_SUGGESTION: Final = (
+    " Compliant cached policies: {policy_ids}. Pick one under Settings → eBay → P&A return "
+    "policy."
+)
 
 #: The inventory editor's code for an aspect-only rejection (the review queue uses
 #: :data:`APPROVAL_ERROR_CODE`).
@@ -101,6 +121,10 @@ def validate_for_approval(
 
     if not (product.condition_code or "").strip():
         errors["condition_code"] = MSG_CONDITION_MISSING
+    else:
+        condition_error = check_condition(db, product, marketplace_id=marketplace_id)
+        if condition_error is not None:
+            errors["condition_code"] = condition_error
 
     category_error = check_category(db, product, marketplace_id=marketplace_id)
     if category_error is not None:
@@ -109,6 +133,10 @@ def validate_for_approval(
     specifics_error = check_item_specifics(db, product)
     if specifics_error is not None:
         errors["item_specifics"] = specifics_error
+
+    return_error = check_return_policy(db, product, marketplace_id=marketplace_id)
+    if return_error is not None:
+        errors["return_policy"] = return_error
 
     if listing_photo_count(db, product) < 1:
         errors["photos"] = MSG_PHOTOS_MISSING
@@ -161,6 +189,14 @@ def check_item_specifics(
 
     ``changes`` lets the inventory editor validate an *edit* before it is applied: a key it names
     wins over the product's own column (an omitted key means "unchanged").
+
+    Two more typed rules come from the same cache, both of them eBay ``25002`` rejections the
+    payload can only answer by *dropping* the value, which is why they are refused here instead:
+
+    * a ``NUMBER`` aspect (``Durability Guarantee``) whose value is not a number — ``Does not
+      apply`` included, the placeholder run 9 sent for item 25;
+    * a value longer than eBay's 65-character ceiling, measured after ``MULTI`` splitting so a
+      comma-joined ``Features`` string is judged part by part.
     """
     overridden = changes or {}
     category_id = str(overridden.get("category_id", product.category_id) or "").strip()
@@ -194,7 +230,63 @@ def check_item_specifics(
             )
             + f" Got: {', '.join(values)}."
         )
+    for aspect, values in taxonomy.invalid_numeric(constraints, specifics, extra_aspects=extras):
+        messages.append(
+            MSG_SPECIFICS_NUMBER.format(name=aspect.name) + f" Got: {', '.join(values)}."
+        )
+    for aspect, values in taxonomy.overlong_values(constraints, specifics, extra_aspects=extras):
+        messages.append(
+            MSG_SPECIFICS_TOO_LONG.format(
+                name=aspect.name, limit=taxonomy.MAX_ASPECT_VALUE_CHARS
+            )
+            + f" Got: {', '.join(values)}."
+        )
     return " ".join(messages) or None
+
+
+def check_condition(
+    db: Session,
+    product: Product,
+    *,
+    marketplace_id: str | None = None,
+    changes: dict[str, Any] | None = None,
+) -> str | None:
+    """``None`` when the category publishes this grade, else the message to show.
+
+    The grades come from ``ebay_category_conditions`` — the durable half of the Sell Metadata
+    cache (migration ``0021``) — so this costs **0 eBay calls** even in a process that never
+    opened the conditions dropdown (the publish worker). That is the check whose absence lost
+    run 9 six of eight items: ``USED_GOOD`` against a category that publishes only
+    ``1000``/``1500``/``3000`` was sent as written and eBay answered ``25021``.
+
+    The verdict is :func:`app.services.ebay.mapper.resolve_condition`'s own — the same function
+    :func:`mapper.build_inventory_item_payload` calls — so a grade that resolves (``USED_GOOD``
+    collapses to ``USED_EXCELLENT`` ``3000`` when the category allows it) passes here and is sent
+    as that resolved grade, and anything unmappable is refused before eBay is paid.
+
+    No cached grades for the category means **no check**: the mapper will send the grade as
+    written, exactly as it did before the lookup ever ran, so an unwarmed category stays
+    approvable rather than blocked on a cache nobody filled.
+    """
+    overridden = changes or {}
+    code = str(overridden.get("condition_code", product.condition_code) or "").strip()
+    if not code:
+        return MSG_CONDITION_MISSING
+    category_id = str(overridden.get("category_id", product.category_id) or "").strip()
+    if not category_id:
+        return None  # check_category already reports the missing category
+
+    marketplace = marketplace_id or get_settings().ebay_marketplace_id
+    options = metadata.load_conditions(db, marketplace, category_id)
+    if options is None:
+        options = metadata.cached_conditions(marketplace, category_id)
+    if not options:
+        return None
+    try:
+        mapper.resolve_condition(code, options, category_id=category_id)
+    except ValidationAppError as exc:
+        return exc.message
+    return None
 
 
 def _column_aspects(brand: str | None, mpn: str | None) -> dict[str, str]:
@@ -243,6 +335,67 @@ def check_category(
         # catch it here — one local check instead of a failure on the very last stage.
         return f"{MSG_CATEGORY_NOT_LEAF} ({category_id})"
     return None
+
+
+def check_return_policy(
+    db: Session,
+    product: Product,
+    *,
+    marketplace_id: str | None = None,
+    changes: dict[str, Any] | None = None,
+) -> str | None:
+    """``None`` when the return policy this listing will carry is allowed in its category.
+
+    eBay refuses an offer under Vehicle Parts & Accessories whose return policy is not accepted,
+    ≥30 days and seller-paid (``25123``) — seven of run 9's eight items. The policy that will be
+    sent is :func:`mapper.return_policy_for_category`'s answer (the ``return_policy_rules`` entry
+    for the category's root, or the account default when no rule matches), so this gate and the
+    payload always agree.
+
+    Nothing known locally means **no check**, like every other cache-backed rule here: no rule
+    for the category, no cached row for the policy, or no ``raw`` terms on that row all stay
+    open (0 eBay calls). Only a cached policy whose own terms fail is refused.
+    """
+    overridden = changes or {}
+    category_id = str(overridden.get("category_id", product.category_id) or "").strip()
+    if not category_id:
+        return None  # check_category already reports the missing category
+
+    marketplace = marketplace_id or get_settings().ebay_marketplace_id
+    rule = mapper.return_policy_for_category(db, category_id, marketplace_id=marketplace)
+    if rule is None:
+        return None
+
+    policies = list(
+        db.scalars(
+            select(EbayPolicy).where(
+                EbayPolicy.policy_type == EbayPolicyType.RETURN,
+                EbayPolicy.marketplace_id == marketplace,
+            )
+        )
+    )
+    chosen = next(
+        (policy for policy in policies if policy.ebay_policy_id == rule.return_policy_id), None
+    )
+    if chosen is None or chosen.raw is None:
+        return None  # terms not cached: nothing local to judge
+    problems = mapper.return_policy_compliance(chosen.raw)
+    if not problems:
+        return None
+
+    message = MSG_RETURN_POLICY_NOT_COMPLIANT.format(
+        policy_id=rule.return_policy_id, problems="; ".join(problems)
+    )
+    compliant = [
+        policy.ebay_policy_id
+        for policy in policies
+        if policy.raw is not None and not mapper.return_policy_compliance(policy.raw)
+    ]
+    if compliant:
+        message += MSG_RETURN_POLICY_SUGGESTION.format(
+            policy_ids=", ".join(sorted(set(compliant)))
+        )
+    return message
 
 
 def listing_photo_count(db: Session, product: Product) -> int:
@@ -358,7 +511,9 @@ __all__ = [
     "approve_product",
     "archive_product",
     "check_category",
+    "check_condition",
     "check_item_specifics",
+    "check_return_policy",
     "get_product_history",
     "listing_photo_count",
     "record_status",

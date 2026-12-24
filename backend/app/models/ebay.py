@@ -147,6 +147,42 @@ class EbayCategoryAspect(Base):
     )
 
 
+class EbayCategoryCondition(Base):
+    """Persisted item-condition grades for one leaf category (Sell Metadata, write-through).
+
+    eBay only accepts the grades a leaf category publishes, and it answers that list with one
+    metered call per category. The process-local cache in :mod:`app.services.ebay.metadata` is
+    just a fast path; this table is the record, so a restart (or the publish worker, which never
+    opens the conditions dropdown) can still reconcile a product's condition with **no** network
+    call. One row per grade; a fetch replaces the whole set for that
+    ``(marketplace_id, category_id)`` and an empty answer writes nothing — "never fetched" and
+    "eBay published nothing" stay different states, exactly like the in-process cache.
+    """
+
+    __tablename__ = "ebay_category_conditions"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    marketplace_id: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    category_id: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    condition_id: Mapped[int] = mapped_column(sa.Integer, nullable=False)
+    condition_code: Mapped[str] = mapped_column(sa.String(32), nullable=False)
+    label: Mapped[str] = mapped_column(sa.String(128), nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "marketplace_id",
+            "category_id",
+            "condition_id",
+            name="uq_ebay_category_conditions_marketplace_category_condition",
+        ),
+        sa.CheckConstraint(
+            "condition_id > 0", name="ck_ebay_category_conditions_condition_id_positive"
+        ),
+        sa.Index("ix_ebay_category_conditions_category", "category_id"),
+    )
+
+
 class ProductListing(Base):
     """Per-marketplace listing state (Phase 2: fed by webhooks, not by polling)."""
 

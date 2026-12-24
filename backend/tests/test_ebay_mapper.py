@@ -7,10 +7,11 @@ from types import SimpleNamespace
 import pytest
 from app.core.exceptions import ValidationAppError
 from app.db.base import session_scope
-from app.db.enums import EbayPolicyType
-from app.models.ebay import EbayPolicy
+from app.db.enums import AspectCardinality, EbayPolicyType
+from app.models.ebay import EbayCategory, EbayPolicy
 from app.services.ebay import mapper, metadata, postage, taxonomy
 from app.services.ebay.metadata import ConditionOption
+from sqlalchemy.orm import Session
 
 from ebay_factory import make_settings
 
@@ -814,4 +815,324 @@ def test_the_offer_payload_carries_the_preset_policy() -> None:
     payload = mapper.build_offer_payload(_product(), policies, settings=settings)
 
     assert payload["listingPolicies"]["fulfillmentPolicyId"] == "PRESET-SMALL"
+
+
+# --------------------------------------------------------------------------- #
+# Aspect shaping (MULTI splitting, placeholders, the 65-character ceiling)
+# --------------------------------------------------------------------------- #
+#: ``Features`` on category 184979: multi-valued and optional.
+MULTI_FEATURES = taxonomy.AspectConstraint(
+    name="Features", is_required=False, cardinality=AspectCardinality.MULTI
+)
+#: ``FCC ID`` is a free-text optional aspect with a format only eBay knows.
+FCC_ID = taxonomy.AspectConstraint(name="FCC ID", is_required=False)
+
+
+def test_a_multi_aspect_is_sent_as_separate_values() -> None:
+    """Run 9 sent an 81-character comma-joined ``Features`` string as *one* value (``25002``)."""
+    payload = mapper.build_inventory_item_payload(
+        _product(
+            item_specifics={
+                "Features": "Bluetooth, 4.3in screen; Waterproof, Bluetooth",
+                "Colour": "Black",
+            }
+        ),
+        [],
+        settings=make_settings(),
+        aspect_constraints=(MULTI_FEATURES,),
+    )
+
+    aspects = payload["product"]["aspects"]
+    assert aspects["Features"] == ["Bluetooth", "4.3in screen", "Waterproof"]
+    assert aspects["Colour"] == ["Black"]
+
+
+def test_a_single_cardinality_aspect_keeps_its_commas() -> None:
+    constraint = taxonomy.AspectConstraint(
+        name="Features", is_required=False, cardinality=AspectCardinality.SINGLE
+    )
+
+    payload = mapper.build_inventory_item_payload(
+        _product(item_specifics={"Features": "Bluetooth, waterproof"}),
+        [],
+        settings=make_settings(),
+        aspect_constraints=(constraint,),
+    )
+
+    assert payload["product"]["aspects"]["Features"] == ["Bluetooth, waterproof"]
+
+
+def test_an_optional_aspect_drops_the_does_not_apply_placeholder() -> None:
+    """The placeholder is eBay's wording for ``Brand``/``MPN`` only — never for a typed field."""
+    durability = taxonomy.AspectConstraint(
+        name="Durability Guarantee", is_required=False, data_type="NUMBER"
+    )
+
+    payload = mapper.build_inventory_item_payload(
+        _product(
+            item_specifics={
+                "FCC ID": "Does not apply",
+                "Durability Guarantee": "N/A",
+                "Model": "eTrex 22x",
+            }
+        ),
+        [],
+        settings=make_settings(),
+        aspect_constraints=(FCC_ID, durability),
+    )
+
+    aspects = payload["product"]["aspects"]
+    assert "FCC ID" not in aspects
+    assert "Durability Guarantee" not in aspects
+    assert aspects["Model"] == ["eTrex 22x"]
+
+
+def test_a_required_aspect_keeps_its_does_not_apply_value() -> None:
+    """The required Brand/MPN pair *is* where eBay documents ``Does not apply``."""
+    part_number = taxonomy.AspectConstraint(name="Manufacturer Part Number", is_required=True)
+
+    payload = mapper.build_inventory_item_payload(
+        _product(
+            brand="Garmin",
+            product_code=None,
+            item_specifics={"Manufacturer Part Number": "Does not apply"},
+        ),
+        [],
+        settings=make_settings(),
+        aspect_constraints=(part_number,),
+    )
+
+    assert payload["product"]["aspects"]["Manufacturer Part Number"] == ["Does not apply"]
+    assert payload["product"]["mpn"] == "Does not apply"
+
+
+def test_a_value_over_sixty_five_characters_is_dropped_not_truncated() -> None:
+    long_value = "x" * (taxonomy.MAX_ASPECT_VALUE_CHARS + 1)
+
+    payload = mapper.build_inventory_item_payload(
+        _product(item_specifics={"FCC ID": long_value, "Model": "eTrex"}),
+        [],
+        settings=make_settings(),
+        aspect_constraints=(FCC_ID,),
+    )
+
+    aspects = payload["product"]["aspects"]
+    assert "FCC ID" not in aspects
+    assert aspects["Model"] == ["eTrex"]
+
+
+def test_normalise_aspects_without_constraints_only_trims_dedupes_and_caps() -> None:
+    """An un-cached category is never rewritten beyond what eBay refuses outright."""
+    aspects = mapper.normalise_aspects(
+        {"Features": " Bluetooth , Waterproof ", "Long": "y" * 70}
+    )
+
+    assert aspects["Features"] == ["Bluetooth , Waterproof"]
+    assert "Long" not in aspects
+
+
+# --------------------------------------------------------------------------- #
+# Return policy rules (P&A, error 25123)
+# --------------------------------------------------------------------------- #
+PARTS_POLICY_ID = "264884816017"
+
+
+def _cache_category(db: Session, category_id: str, parent: str | None) -> None:
+    """One ``ebay_categories`` row, exactly as the tree sync writes it."""
+    db.add(
+        EbayCategory(
+            category_tree_id="0",
+            category_id=category_id,
+            name=f"Category {category_id}",
+            parent_category_id=parent,
+            full_path=f"Category {category_id}",
+            is_leaf=parent is None,
+            marketplace_id="EBAY_US",
+        )
+    )
+    db.flush()
+
+
+def _cache_parts_chain(db: Session) -> None:
+    """184979 → 139835 → 38635 → 131090 (Vehicle Parts & Accessories), as in the run 9 data."""
+    for category_id, parent in (
+        ("131090", None),
+        ("38635", "131090"),
+        ("139835", "38635"),
+        ("184979", "139835"),
+        ("12576", None),
+        ("171229", "12576"),
+    ):
+        _cache_category(db, category_id, parent)
+
+
+def _store_return_rule(
+    db: Session, policy_id: str = PARTS_POLICY_ID, roots: tuple[str, ...] = ("131090",)
+) -> None:
+    from app.services import settings_service
+
+    settings_service.set_value(
+        db,
+        mapper.DEFAULT_POLICIES_KEY,
+        {
+            "return_policy_rules": [
+                {
+                    "name": "P&A return policy",
+                    "category_root_ids": list(roots),
+                    "return_policy_id": policy_id,
+                }
+            ]
+        },
+    )
+
+
+def test_a_parts_descendant_resolves_to_the_rule_policy() -> None:
+    with session_scope() as db:
+        _cache_parts_chain(db)
+        _store_return_rule(db)
+        resolved = mapper.resolve_policies(
+            db, make_settings(), product=_product(category_id="184979")
+        )
+
+    assert resolved.return_policy_id == PARTS_POLICY_ID
+    assert resolved.return_rule == "P&A return policy"
+    # The rule touches the return policy only.
+    assert resolved.fulfillment_policy_id == "ENV-FULFILLMENT"
+    assert resolved.payment_policy_id == "ENV-PAYMENT"
+
+
+def test_a_category_outside_the_rule_keeps_the_account_default() -> None:
+    with session_scope() as db:
+        _cache_parts_chain(db)
+        _store_return_rule(db)
+        resolved = mapper.resolve_policies(
+            db, make_settings(), product=_product(category_id="171229")
+        )
+
+    assert resolved.return_policy_id == "ENV-RETURN"
+    assert resolved.return_rule == ""
+
+
+def test_no_configured_rules_leave_resolution_untouched() -> None:
+    with session_scope() as db:
+        _cache_parts_chain(db)
+        resolved = mapper.resolve_policies(
+            db, make_settings(), product=_product(category_id="184979")
+        )
+
+    assert resolved.return_policy_id == "ENV-RETURN"
+    assert resolved.return_rules == ()
+
+
+def test_an_uncached_category_falls_back_to_the_account_default() -> None:
+    """No tree rows means no chain to match — the rule cannot fire and nothing breaks."""
+    with session_scope() as db:
+        _store_return_rule(db)
+        resolved = mapper.resolve_policies(
+            db, make_settings(), product=_product(category_id="184979")
+        )
+        chain = mapper.category_root_chain(db, "184979")
+
+    assert resolved.return_policy_id == "ENV-RETURN"
+    assert chain == ["184979"]
+
+
+def test_the_rule_satisfies_a_missing_default_return_policy() -> None:
+    settings = make_settings(ebay_return_policy_id="")
+    with session_scope() as db:
+        _cache_parts_chain(db)
+        _store_return_rule(db)
+        resolved = mapper.resolve_policies(db, settings, product=_product(category_id="184979"))
+
+    assert resolved.return_policy_id == PARTS_POLICY_ID
+
+
+def test_policies_for_product_applies_the_rule_per_item() -> None:
+    """A bulk run resolves the account default once, then narrows per item's category."""
+    with session_scope() as db:
+        _cache_parts_chain(db)
+        _store_return_rule(db)
+        base = mapper.resolve_policies(db, make_settings())
+        parts = mapper.policies_for_product(db, _product(category_id="184979"), base)
+        calculators = mapper.policies_for_product(db, _product(category_id="171229"), base)
+
+    assert base.return_policy_id == "ENV-RETURN"
+    assert parts.return_policy_id == PARTS_POLICY_ID
+    assert parts.return_rule == "P&A return policy"
+    assert parts.fulfillment_policy_id == base.fulfillment_policy_id
+    assert calculators.return_policy_id == "ENV-RETURN"
+    assert calculators.return_rule == ""
+
+
+def test_the_offer_payload_carries_the_rule_policy() -> None:
+    settings = make_settings()
+    with session_scope() as db:
+        _cache_parts_chain(db)
+        _store_return_rule(db)
+        policies = mapper.resolve_policies(db, settings, product=_product(category_id="184979"))
+
+    payload = mapper.build_offer_payload(_product(), policies, settings=settings)
+
+    assert payload["listingPolicies"]["returnPolicyId"] == PARTS_POLICY_ID
+
+
+def test_return_policy_rules_skip_malformed_entries() -> None:
+    rules = mapper.return_policy_rules(
+        {
+            "return_policy_rules": [
+                "nope",
+                {"return_policy_id": ""},
+                {"category_root_ids": ["131090"]},
+                {"category_root_ids": "131090", "return_policy_id": " PA-1 "},
+            ]
+        }
+    )
+
+    assert [(rule.return_policy_id, rule.category_root_ids, rule.name) for rule in rules] == [
+        ("PA-1", ("131090",), "")
+    ]
+    assert mapper.return_policy_rules({"return_policy_rules": "not-a-list"}) == []
+    assert mapper.return_policy_rules(None) == []
+
+
+def test_the_root_chain_walks_parents_and_stops_on_a_cycle() -> None:
+    with session_scope() as db:
+        _cache_category(db, "900", "901")
+        _cache_category(db, "901", "900")
+        chain = mapper.category_root_chain(db, "900")
+
+    assert chain == ["900", "901"]
+
+
+def _return_policy(**overrides: object) -> dict[str, object]:
+    raw: dict[str, object] = {
+        "returnsAccepted": True,
+        "returnPeriod": {"value": 30, "unit": "DAY"},
+        "returnShippingCostPayer": "SELLER",
+    }
+    raw.update(overrides)
+    return raw
+
+
+def test_return_policy_compliance_accepts_a_thirty_day_seller_paid_policy() -> None:
+    assert mapper.return_policy_compliance(_return_policy()) == []
+
+
+def test_return_policy_compliance_names_each_broken_term() -> None:
+    short = mapper.return_policy_compliance(
+        _return_policy(returnPeriod={"value": 14, "unit": "DAY"})
+    )
+    buyer = mapper.return_policy_compliance(_return_policy(returnShippingCostPayer="BUYER"))
+    refused = mapper.return_policy_compliance(
+        _return_policy(returnsAccepted=False, returnShippingCostPayer="BUYER")
+    )
+
+    assert short == ["the return window is 14 day(s) (eBay requires 30)"]
+    assert buyer == ["return postage is paid by BUYER (eBay requires SELLER)"]
+    assert refused == [
+        "returns are not accepted",
+        "return postage is paid by BUYER (eBay requires SELLER)",
+    ]
+    # Terms that are not a mapping are "nothing known", never a refusal.
+    assert mapper.return_policy_compliance(None) == []
 

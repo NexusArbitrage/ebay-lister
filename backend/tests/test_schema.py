@@ -1,4 +1,4 @@
-"""Schema-level guarantees: 36 tables, WAL, foreign keys and the seeded defaults."""
+"""Schema-level guarantees: 37 tables, WAL, foreign keys and the seeded defaults."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ EXPECTED_TABLES = {
     "dispatch_units",
     "ebay_categories",
     "ebay_category_aspects",
+    "ebay_category_conditions",
     "ebay_category_suggestions",
     "ebay_finance_sync_runs",
     "ebay_finance_transactions",
@@ -66,8 +67,8 @@ EXPECTED_SETTING_KEYS = {
 }
 
 
-def test_model_registry_declares_thirty_six_tables() -> None:
-    assert len(MODEL_TABLES) == 36
+def test_model_registry_declares_thirty_seven_tables() -> None:
+    assert len(MODEL_TABLES) == 37
     assert set(MODEL_TABLES) == EXPECTED_TABLES
 
 
@@ -1585,4 +1586,106 @@ def test_vinted_0020_guards_the_payout_arithmetic_and_the_dispatch_channel(engin
             {"id": payout_id},
         )
         connection.execute(text("DELETE FROM vinted_payouts WHERE row_hash = 'hash-valid'"))
+
+
+
+def test_ebay_category_conditions_0021_migration_round_trips(tmp_path) -> None:
+    """``0021`` adds the persisted condition grades (the write-through metadata cache)."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "conditions.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    def describe() -> tuple[set[str], set[str], str, set[str]]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                tables = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                indexes = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                    )
+                }
+                table_sql = str(
+                    connection.exec_driver_sql(
+                        "SELECT sql FROM sqlite_master "
+                        "WHERE type='table' AND name='ebay_category_conditions'"
+                    ).scalar_one_or_none()
+                    or ""
+                )
+                columns = {
+                    row[1]
+                    for row in connection.exec_driver_sql(
+                        "PRAGMA table_info(ebay_category_conditions)"
+                    )
+                }
+        finally:
+            local.dispose()
+        return tables, indexes, table_sql, columns
+
+    command.upgrade(config, "head")
+    tables, indexes, table_sql, columns = describe()
+    assert "ebay_category_conditions" in tables
+    assert {
+        "marketplace_id",
+        "category_id",
+        "condition_id",
+        "condition_code",
+        "label",
+        "fetched_at",
+    } <= columns
+    assert "uq_ebay_category_conditions_marketplace_category_condition" in table_sql
+    assert "ck_ebay_category_conditions_condition_id_positive" in table_sql
+    assert "ix_ebay_category_conditions_category" in indexes
+
+    command.downgrade(config, "0020")
+    tables, indexes, _table_sql, _columns = describe()
+    assert "ebay_category_conditions" not in tables
+    assert "ix_ebay_category_conditions_category" not in indexes
+
+    command.upgrade(config, "head")
+    tables, _indexes, _table_sql, _columns = describe()
+    assert "ebay_category_conditions" in tables
+
+
+def test_ebay_category_conditions_0021_guards_uniqueness_and_positive_ids(engine) -> None:
+    """The unique key stops a duplicate grade and the CHECK stops a non-positive id."""
+    insert = text(
+        "INSERT INTO ebay_category_conditions "
+        "(marketplace_id, category_id, condition_id, condition_code, label, fetched_at) "
+        "VALUES ('EBAY_GB', '184979', :condition_id, :condition_code, :label, "
+        "'2026-12-24 10:00:00')"
+    )
+    valid = {"condition_id": 3000, "condition_code": "USED_EXCELLENT", "label": "Used"}
+    with engine.begin() as connection:
+        connection.execute(insert, valid)
+
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(insert, valid)  # same (marketplace, category, grade)
+
+    with pytest.raises(IntegrityError):
+        with engine.begin() as connection:
+            connection.execute(
+                insert,
+                {"condition_id": 0, "condition_code": "NEW", "label": "New"},
+            )
+
+    with engine.begin() as connection:
+        connection.execute(
+            text("DELETE FROM ebay_category_conditions WHERE category_id = '184979'")
+        )
 

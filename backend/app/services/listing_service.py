@@ -560,7 +560,9 @@ def assign_category(
         has_condition = bool((product.condition_code or "").strip())
         if has_condition and client is not None and resolved.ebay_configured:
             try:
-                options = metadata.get_item_conditions(client, code, settings=resolved)
+                options = metadata.get_item_conditions(
+                    client, code, settings=resolved, db=db
+                )
             except (EbayError, ValidationAppError) as exc:
                 options = []
                 warnings.append(

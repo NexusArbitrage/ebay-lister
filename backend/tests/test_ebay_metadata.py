@@ -220,3 +220,113 @@ def test_conditions_endpoint_is_empty_when_ebay_is_not_configured(client) -> Non
     assert response.json()["items"] == []
     assert response.json()["cached"] is False
     assert fake.requests == []
+
+
+# --------------------------------------------------------------------------- #
+# The durable cache (``ebay_category_conditions``, migration 0021)
+# --------------------------------------------------------------------------- #
+def test_a_lookup_with_a_session_persists_the_grades_for_the_next_process(db_session) -> None:
+    """The publish worker never opens the dropdown: it must read the table, not the memory."""
+    settings = make_settings(ebay_marketplace_id="EBAY_GB")
+    fake = FakeEbay()
+    ebay_client = make_client(fake, settings)
+
+    options = metadata.get_item_conditions(ebay_client, "15687", settings=settings, db=db_session)
+    db_session.commit()
+    assert [option.condition_code for option in options] == [
+        "NEW",
+        "USED_EXCELLENT",
+        "FOR_PARTS_OR_NOT_WORKING",
+    ]
+
+    # A restart: the in-process cache is gone, the table is not.
+    metadata.reset_condition_cache()
+    persisted = metadata.load_conditions(db_session, "EBAY_GB", "15687")
+
+    assert persisted is not None
+    assert [(item.condition_id, item.condition_code, item.label) for item in persisted] == [
+        (1000, "NEW", "New"),
+        (3000, "USED_EXCELLENT", "Used"),
+        (7000, "FOR_PARTS_OR_NOT_WORKING", "For parts or not working"),
+    ]
+    # Warming the fast path again means a second lookup is free as well.
+    assert metadata.cached_conditions("EBAY_GB", "15687") == persisted
+    assert len(fake.condition_lookups) == 1
+
+
+def test_the_second_process_asks_ebay_nothing(db_session) -> None:
+    settings = make_settings(ebay_marketplace_id="EBAY_GB")
+    fake = FakeEbay()
+    ebay_client = make_client(fake, settings)
+    metadata.get_item_conditions(ebay_client, "15687", settings=settings, db=db_session)
+    db_session.commit()
+
+    metadata.reset_condition_cache()
+    again = metadata.get_item_conditions(
+        ebay_client, "15687", settings=settings, db=db_session
+    )
+
+    assert [option.condition_id for option in again] == [1000, 3000, 7000]
+    assert len(fake.condition_lookups) == 1
+
+
+def test_an_empty_answer_persists_nothing_so_the_next_visit_asks_again(db_session) -> None:
+    settings = make_settings(ebay_marketplace_id="EBAY_GB")
+    fake = FakeEbay(item_conditions={})
+    ebay_client = make_client(fake, settings)
+
+    options = metadata.get_item_conditions(
+        ebay_client, "15687", settings=settings, db=db_session
+    )
+    assert options == []
+    db_session.commit()
+    metadata.reset_condition_cache()
+
+    assert metadata.load_conditions(db_session, "EBAY_GB", "15687") is None
+    metadata.get_item_conditions(ebay_client, "15687", settings=settings, db=db_session)
+    assert len(fake.condition_lookups) == 2
+
+
+def test_storing_replaces_the_previous_grades_for_that_category(db_session) -> None:
+    """A grade eBay stopped publishing must not linger in the table."""
+    metadata.store_conditions(db_session, "EBAY_GB", "15687", _options(1000, 3000, 7000))
+    metadata.store_conditions(db_session, "EBAY_GB", "15687", _options(1000, 3000))
+    db_session.commit()
+
+    persisted = metadata.load_conditions(db_session, "EBAY_GB", "15687")
+
+    assert [item.condition_id for item in persisted or []] == [1000, 3000]
+    # The other marketplace is a different question entirely.
+    assert metadata.load_conditions(db_session, "EBAY_US", "15687") is None
+
+
+def test_conditions_are_keyed_per_marketplace(db_session) -> None:
+    metadata.store_conditions(db_session, "EBAY_GB", "15687", _options(1000))
+    metadata.store_conditions(db_session, "EBAY_US", "15687", _options(1000, 3000))
+    db_session.commit()
+
+    gb = metadata.load_conditions(db_session, "ebay_gb", " 15687 ")
+    us = metadata.load_conditions(db_session, "EBAY_US", "15687")
+
+    assert [item.condition_id for item in gb or []] == [1000]
+    assert [item.condition_id for item in us or []] == [1000, 3000]
+
+
+def test_the_conditions_endpoint_persists_what_it_fetched(client, ebay, db_session) -> None:
+    _fake, _ebay_client = ebay
+
+    response = client.get("/api/v1/ebay/categories/15687/conditions")
+
+    assert response.status_code == 200, response.text
+    # The row is committed by the route, so it outlives this session's teardown.
+    persisted = metadata.load_conditions(db_session, "EBAY_US", "15687")
+    assert persisted is not None
+    assert [item.condition_id for item in persisted] == [1000, 3000, 7000]
+
+
+def _options(*condition_ids: int) -> list[metadata.ConditionOption]:
+    """``ConditionOption`` rows for the ids given, labelled the way eBay does."""
+    parsed = metadata.parse_item_conditions(ITEM_CONDITIONS)
+    by_id = {option.condition_id: option for option in parsed}
+    return [by_id[condition_id] for condition_id in condition_ids]
+

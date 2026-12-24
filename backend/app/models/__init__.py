@@ -10,6 +10,7 @@ from app.models.dispatch import DispatchUnit
 from app.models.ebay import (
     EbayCategory,
     EbayCategoryAspect,
+    EbayCategoryCondition,
     EbayNotification,
     EbayPolicy,
     InventorySyncRun,
@@ -44,6 +45,7 @@ __all__ = [
     "DispatchUnit",
     "EbayCategory",
     "EbayCategoryAspect",
+    "EbayCategoryCondition",
     "EbayFinanceSyncRun",
     "EbayFinanceTransaction",
     "EbayNotification",

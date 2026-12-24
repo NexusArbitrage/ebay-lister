@@ -54,7 +54,7 @@ from app.services import (
     pricing,
     settings_service,
 )
-from app.services.ebay import inventory, mapper, offers, taxonomy
+from app.services.ebay import inventory, mapper, metadata, offers, taxonomy
 from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import EbayError
 from app.services.pricing import (
@@ -856,6 +856,9 @@ def _push_content(
         urls,
         settings=settings,
         aspect_constraints=taxonomy.constraints_for(db, product.category_id or ""),
+        conditions=metadata.load_conditions(
+            db, settings.ebay_marketplace_id, product.category_id or ""
+        ),
     )
     inventory.create_or_replace_inventory_item(client, item)
 

@@ -307,6 +307,7 @@ def category_aspects(
 )
 def category_conditions(
     category_id: str,
+    db: DbSession,
     settings: SettingsDep,
     client: EbayClientDep,
     refresh: bool = Query(False, description="Re-fetch from eBay even when cached"),
@@ -316,12 +317,15 @@ def category_conditions(
     The review UI calls this as soon as a leaf category is picked, which is also what warms
     the mapper's pre-flight check: publishing a grade the category does not publish is a
     ``25002`` on the whole bulk batch, so the list is fetched once per category, not per
-    listing. ``cached: false`` with no items means eBay published nothing (or this install has
-    no credentials yet) — the dropdown then keeps its preset grades.
+    listing. The answer is written through to ``ebay_category_conditions`` (migration ``0021``),
+    so the publish run — a different process — reads it with 0 calls. ``cached: false`` with no
+    items means eBay published nothing (or this install has no credentials yet) — the dropdown
+    then keeps its preset grades.
     """
     options = metadata.get_item_conditions(
-        client, category_id, settings=settings, refresh=refresh
+        client, category_id, settings=settings, refresh=refresh, db=db
     )
+    db.commit()
     return EbayConditionListResponse(
         category_id=str(category_id),
         marketplace_id=settings.ebay_marketplace_id,

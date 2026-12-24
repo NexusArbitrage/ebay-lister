@@ -39,6 +39,15 @@ Deliberate details:
   category does not publish is collapsed to ``USED_EXCELLENT`` (``3000``, eBay's "Used") when
   that *is* allowed, and anything else fails as a field-mapped ``422`` naming the permitted
   conditions — instead of eBay rejecting the whole bulk batch with ``25002``.
+* ``aspects`` are shaped per the category's cached constraints (:func:`normalise_aspects`,
+  :func:`app.services.ebay.taxonomy.published_aspect_values`): a ``MULTI`` aspect is sent as
+  separate values rather than one comma-joined string, no single value exceeds eBay's 65
+  characters, and a non-required aspect never carries a ``Does not apply`` placeholder.
+* the **return policy** honours ``ebay.default_policies['return_policy_rules']``: an item whose
+  category sits under a mapped root (``Vehicle Parts & Accessories``, ``131090``) ships with that
+  rule's policy instead of the account default, because eBay refuses a P&A listing whose
+  return policy is not 30-day / seller-paid with ``25123``. The root is found by walking
+  ``ebay_categories.parent_category_id`` — still 0 network calls.
 """
 
 from __future__ import annotations
@@ -54,7 +63,7 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings, get_settings
 from app.core.exceptions import ValidationAppError
 from app.db.enums import EbayPolicyType, ListingFormat
-from app.models.ebay import EbayPolicy
+from app.models.ebay import EbayCategory, EbayPolicy
 from app.services import settings_service
 from app.services.ebay import metadata, postage, taxonomy
 
@@ -64,8 +73,22 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle guard for typing only
 
 #: ``app_settings`` keys this module reads (PLAN.md §3.3).
 DEFAULT_POLICIES_KEY = "ebay.default_policies"
+#: The array inside that document mapping category roots to a return policy (see
+#: :func:`return_policy_rules`). Optional: absent means "every category uses the default".
+RETURN_POLICY_RULES_KEY = "return_policy_rules"
 #: Parcel-class presets — re-exported so callers need one import, not two.
 POSTAGE_PRESETS_KEY = postage.POSTAGE_PRESETS_KEY
+
+#: eBay's root id for **Vehicle Parts & Accessories**. Listings under it must carry a return
+#: policy that is accepted, at least 30 days and seller-paid, or eBay refuses the offer with
+#: ``25123`` — which is what happened to seven of the eight items in run 9 (category ``184979``,
+#: ``Portable GPS Systems``, sits at ``184979 → 139835 → 38635 → 131090``). The default policy
+#: lives one ``app_settings`` edit away in ``ebay.default_policies['return_policy_rules']``.
+PARTS_AND_ACCESSORIES_ROOT_ID = "131090"
+#: eBay's floor for that policy (``returnPeriod.value``, in days).
+PARTS_RETURN_MIN_DAYS = 30
+#: How deep the parent walk may go before it gives up on a cycle (eBay's tree is 5–6 levels).
+MAX_CATEGORY_DEPTH = 12
 
 #: eBay's ``BrandMPN`` pair: the two ``InventoryItem.product`` keys that must be sent together.
 BRAND_KEY = "brand"
@@ -108,6 +131,16 @@ class ResolvedPolicies:
     source: str = "settings"
     #: The postage preset this item ships under, when one was named (diagnostics only).
     postage_preset: str = ""
+    #: The marketplace the ids belong to — what the category-chain lookup in
+    #: :func:`policies_for_product` filters ``ebay_categories`` by (blank falls back to settings).
+    marketplace_id: str = ""
+    #: The ``return_policy_rules`` rule that replaced the account's return policy, when one did
+    #: (its ``name``, or the policy id as a fallback) — diagnostics only.
+    return_rule: str = ""
+    #: The parsed ``ebay.default_policies['return_policy_rules']`` entries this resolution was
+    #: built from, so :func:`policies_for_product` can match a per-item category without going
+    #: back to ``app_settings`` (empty on a hand-built value: no rules, no override).
+    return_rules: tuple[ReturnPolicyRule, ...] = ()
 
     def listing_policies(self) -> dict[str, str]:
         """The ``listingPolicies`` block eBay expects on an offer."""
@@ -146,6 +179,11 @@ def resolve_policies(
     ``fulfillment_policy_id`` wins, then the policy behind its ``postage_preset`` (see
     :func:`product_policy_override`). Payment and return stay account-wide — they are not
     per-item facts, and splitting them would fragment the seller's checkout settings.
+
+    The one exception is a ``return_policy_rules`` entry: eBay refuses a listing under a mapped
+    category root (``Vehicle Parts & Accessories``) whose return policy is not compliant
+    (``25123``), and a policy can only carry one set of terms — so a product in such a category
+    ships with the rule's return policy (see :func:`return_policy_for_category`).
     """
     resolved = settings or get_settings()
     stored = settings_service.get_value(db, DEFAULT_POLICIES_KEY, {}) or {}
@@ -178,6 +216,18 @@ def resolve_policies(
         if "fulfillment" in missing:
             missing.remove("fulfillment")
 
+    rules = return_policy_rules(stored)
+    rule = matching_return_policy_rule(
+        db,
+        getattr(product, "category_id", None),
+        rules,
+        marketplace_id=resolved.ebay_marketplace_id,
+    )
+    if rule is not None:
+        found["return"] = rule.return_policy_id
+        if "return" in missing:
+            missing.remove("return")
+
     merchant_location = str(stored.get("merchant_location_key") or "").strip() or (
         resolved.ebay_merchant_location_key.strip()
     )
@@ -208,6 +258,9 @@ def resolve_policies(
         merchant_location_key=found.get("merchant_location_key", ""),
         source=postage_source or source,
         postage_preset=postage_preset,
+        marketplace_id=resolved.ebay_marketplace_id,
+        return_rule=rule.label() if rule is not None else "",
+        return_rules=tuple(rules),
     )
 
 
@@ -291,7 +344,25 @@ def policies_for_product(
     Bulk paths resolve the account defaults once — doing it per row would re-read the settings
     row and the policy cache for every SKU in the batch — and then narrow the fulfillment id
     per item with this. Returns ``policies`` untouched when the product names nothing.
+
+    The same per-item pass applies a ``return_policy_rules`` entry when the product's category
+    sits under a mapped root (:func:`return_policy_for_category`) — the account default cannot be
+    used there (eBay answers ``25123``), and one bulk run mixes categories. The rules travel on
+    ``policies`` (:attr:`ResolvedPolicies.return_rules`), so this costs one parent walk and no
+    extra settings read per item.
     """
+    rule = matching_return_policy_rule(
+        db,
+        getattr(product, "category_id", None),
+        policies.return_rules,
+        marketplace_id=policies.marketplace_id or get_settings().ebay_marketplace_id,
+    )
+    if rule is not None:
+        policies = replace(
+            policies,
+            return_policy_id=rule.return_policy_id,
+            return_rule=rule.label(),
+        )
     fulfillment, source, preset = product_policy_override(db, product)
     if not fulfillment:
         # A preset with a blank policy id still names a parcel class — record it, ship default.
@@ -340,6 +411,198 @@ def _policy_hint(field: str) -> str:
         "payment": "Sync business policies or set EBAY_PAYMENT_POLICY_ID.",
         "return": "Sync business policies or set EBAY_RETURN_POLICY_ID.",
     }.get(field, "Resolve this eBay identifier before publishing.")
+
+
+# --------------------------------------------------------------------------- #
+# Return policy rules (category root → return policy, 0 eBay calls)
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True, slots=True)
+class ReturnPolicyRule:
+    """One ``ebay.default_policies['return_policy_rules']`` entry.
+
+    ``category_root_ids`` are eBay category ids — usually a root (``131090`` for Vehicle Parts &
+    Accessories) but any ancestor works, because a match is decided by walking the leaf's own
+    parent chain (:func:`category_root_chain`). ``return_policy_id`` is the cached
+    ``ebay_policies`` id the listing must carry instead of the account default.
+    """
+
+    return_policy_id: str
+    category_root_ids: tuple[str, ...] = ()
+    name: str = ""
+
+    def label(self) -> str:
+        """How the rule is named in diagnostics — its ``name``, else the policy id."""
+        return self.name or self.return_policy_id
+
+    def as_dict(self) -> dict[str, Any]:
+        """JSON-safe shape (what ``app_settings`` stores, read back by the Settings page)."""
+        return {
+            "name": self.name,
+            "category_root_ids": list(self.category_root_ids),
+            "return_policy_id": self.return_policy_id,
+        }
+
+
+def return_policy_rules(document: Any) -> list[ReturnPolicyRule]:
+    """The configured rules from one ``ebay.default_policies`` document.
+
+    Deliberately lenient: this is an operator-edited JSON blob, so a malformed entry (no policy
+    id, no roots, wrong type) is skipped rather than raising — one bad rule must never stop a
+    publish run, and an absent key simply means "no category overrides the account default".
+    """
+    if not isinstance(document, Mapping):
+        return []
+    raw_rules = document.get(RETURN_POLICY_RULES_KEY)
+    if not isinstance(raw_rules, list):
+        return []
+    rules: list[ReturnPolicyRule] = []
+    for entry in raw_rules:
+        if not isinstance(entry, Mapping):
+            continue
+        policy_id = str(entry.get("return_policy_id") or "").strip()
+        raw_roots = entry.get("category_root_ids")
+        if isinstance(raw_roots, str):
+            raw_roots = [raw_roots]
+        roots = tuple(
+            dict.fromkeys(
+                str(root).strip()
+                for root in (raw_roots if isinstance(raw_roots, list) else [])
+                if str(root).strip()
+            )
+        )
+        if not policy_id or not roots:
+            continue
+        rules.append(
+            ReturnPolicyRule(
+                return_policy_id=policy_id,
+                category_root_ids=roots,
+                name=str(entry.get("name") or "").strip(),
+            )
+        )
+    return rules
+
+
+def category_root_chain(
+    db: Session, category_id: str | None, *, marketplace_id: str | None = None
+) -> list[str]:
+    """``[leaf, …, root]`` for one cached category, walking ``parent_category_id``.
+
+    Local only (``ebay_categories``): 0 eBay calls. The walk stops at a blank/``0`` parent, at a
+    category the cache does not hold (an unsynced tree, or a leaf whose ancestors were never
+    stored — then only what *is* known is returned), at a repeat (a cycle), or after
+    :data:`MAX_CATEGORY_DEPTH` hops. ``marketplace_id`` only breaks ties: category ids are
+    globally unique, so a row without a marketplace still answers.
+    """
+    wanted_marketplace = str(marketplace_id or "").strip().upper()
+    chain: list[str] = []
+    seen: set[str] = set()
+    current = str(category_id or "").strip()
+    while current and current != "0" and current not in seen and len(chain) < MAX_CATEGORY_DEPTH:
+        seen.add(current)
+        chain.append(current)
+        row = _category_row(db, current, wanted_marketplace)
+        if row is None:
+            break
+        current = str(row.parent_category_id or "").strip()
+    return chain
+
+
+def _category_row(db: Session, category_id: str, marketplace_id: str) -> EbayCategory | None:
+    """The cached row for ``category_id``, preferring the given marketplace when two exist."""
+    rows = list(db.scalars(select(EbayCategory).where(EbayCategory.category_id == category_id)))
+    if not rows:
+        return None
+    for row in rows:
+        if marketplace_id and (row.marketplace_id or "").strip().upper() == marketplace_id:
+            return row
+    return rows[0]
+
+
+def matching_return_policy_rule(
+    db: Session,
+    category_id: str | None,
+    rules: Sequence[ReturnPolicyRule],
+    *,
+    marketplace_id: str | None = None,
+) -> ReturnPolicyRule | None:
+    """The first rule whose roots the category's parent chain contains, else ``None``.
+
+    Zero queries when no rules are configured, and the chain is walked once per call — a bulk
+    run therefore pays one small ``ebay_categories`` walk per item and nothing else.
+    """
+    if not rules:
+        return None
+    chain = set(category_root_chain(db, category_id, marketplace_id=marketplace_id))
+    if not chain:
+        return None
+    for rule in rules:
+        if chain.intersection(rule.category_root_ids):
+            return rule
+    return None
+
+
+def return_policy_for_category(
+    db: Session,
+    category_id: str | None,
+    *,
+    marketplace_id: str | None = None,
+    document: Any | None = None,
+) -> ReturnPolicyRule | None:
+    """The rule that governs ``category_id`` (``None`` when none is configured for it).
+
+    Reads ``app_settings['ebay.default_policies']`` unless the caller already has the document
+    (:func:`resolve_policies` does). Used by the mapper *and* by
+    :func:`app.services.approval_service.check_return_policy`, so the gate and the payload can
+    never disagree about which return policy a listing will carry.
+    """
+    if document is None:
+        document = settings_service.get_value(db, DEFAULT_POLICIES_KEY, {})
+    return matching_return_policy_rule(
+        db,
+        category_id,
+        return_policy_rules(document),
+        marketplace_id=marketplace_id,
+    )
+
+
+def return_policy_compliance(raw: Any) -> list[str]:
+    """Why a cached ``ebay_policies.raw`` return policy cannot carry a P&A listing (``[]`` = fine).
+
+    eBay's rule (error ``25123``) is three terms: returns **accepted**, a window of at least
+    :data:`PARTS_RETURN_MIN_DAYS` days, and the **seller** paying return postage.
+    ``categoryTypes`` is deliberately not judged here: which categories an account may attach a
+    policy to is eBay's own business, and inventing a fourth rule would refuse policies eBay
+    happily accepts.
+    """
+    if not isinstance(raw, Mapping):
+        return []
+    problems: list[str] = []
+    if not raw.get("returnsAccepted"):
+        problems.append("returns are not accepted")
+    else:
+        days = _return_period_days(raw.get("returnPeriod"))
+        if days is None or days < PARTS_RETURN_MIN_DAYS:
+            shown = "unreadable" if days is None else f"{days} day(s)"
+            problems.append(
+                f"the return window is {shown} (eBay requires {PARTS_RETURN_MIN_DAYS})"
+            )
+    payer = str(raw.get("returnShippingCostPayer") or "").strip().upper()
+    if payer != "SELLER":
+        problems.append(f"return postage is paid by {payer or 'nobody'} (eBay requires SELLER)")
+    return problems
+
+
+def _return_period_days(period: Any) -> int | None:
+    """``{"value": 30, "unit": "DAY"}`` → ``30`` (another unit is not guessed at)."""
+    if not isinstance(period, Mapping):
+        return None
+    unit = str(period.get("unit") or "DAY").strip().upper()
+    if unit not in {"DAY", "DAYS"}:
+        return None
+    try:
+        return int(float(str(period.get("value"))))
+    except (TypeError, ValueError):
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -417,7 +680,9 @@ def build_inventory_item_payload(
     ``SELECTION_ONLY`` value is rewritten to eBay's own spelling (``nike`` → ``Nike``); an
     off-list value is left exactly as written rather than raising, because
     :func:`app.services.approval_service.check_item_specifics` has already refused the item and a
-    payload built here must still be inspectable in eBay's own error message.
+    payload built here must still be inspectable in eBay's own error message. The same list
+    shapes the values first (:func:`normalise_aspects`): ``MULTI`` values are split, optional
+    placeholders are dropped and no value exceeds 65 characters.
 
     The same list decides *which name* the pair is mirrored under: a category that asks for
     ``Manufacturer Part Number`` and publishes no ``MPN`` aspect receives the value under that
@@ -425,7 +690,7 @@ def build_inventory_item_payload(
     the leaf does not list would leave the required aspect unanswered.
     """
     resolved = settings or get_settings()
-    aspects = normalise_aspects(product.item_specifics)
+    aspects = normalise_aspects(product.item_specifics, aspect_constraints=aspect_constraints)
     brand, mpn = resolve_brand_and_mpn(product, aspects)
     brand_name = _category_aspect_name(aspect_constraints, BRAND_ASPECT_NAMES, default="Brand")
     mpn_name = _category_aspect_name(aspect_constraints, MPN_ASPECT_NAMES, default="MPN")
@@ -743,12 +1008,33 @@ def money_to_cents(amount: Any, *, currency: str = "") -> int | None:
     return int(cents.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
-def normalise_aspects(item_specifics: dict[str, Any] | None) -> dict[str, list[str]]:
+def normalise_aspects(
+    item_specifics: dict[str, Any] | None,
+    *,
+    aspect_constraints: Sequence[taxonomy.AspectConstraint] | None = None,
+) -> dict[str, list[str]]:
     """Coerce stored specifics into eBay's ``{name: [values]}`` shape.
 
     The review UI stores flat ``{name: "value"}`` pairs; a caller may already supply lists.
     Blank names/values are dropped so eBay never sees empty aspects.
+
+    ``aspect_constraints`` is the leaf category's cached aspect list. When it is passed, each
+    value is shaped the way that category takes it
+    (:func:`app.services.ebay.taxonomy.published_aspect_values`):
+
+    * a ``MULTI`` aspect is split into separate values — ``"Bluetooth, 4.3in screen"`` travels as
+      two values instead of one 81-character string eBay answers ``25002`` to;
+    * a non-required aspect loses its "we do not know" placeholders (``Does not apply``): eBay
+      documents that wording for ``Brand`` / ``MPN`` only, and rejects it as the value of a typed
+      field such as ``Durability Guarantee`` (a number) or ``FCC ID``;
+    * no single value exceeds :data:`taxonomy.MAX_ASPECT_VALUE_CHARS` characters — an over-long
+      value is dropped rather than truncated, because a shortened value would misdescribe the
+      item (:func:`app.services.approval_service.check_item_specifics` refuses it first).
+
+    An aspect the category does not list — or a category whose aspects were never cached — is
+    only de-duplicated and length-capped, never rewritten beyond that.
     """
+    constraints = list(aspect_constraints or ())
     aspects: dict[str, list[str]] = {}
     for raw_name, raw_value in (item_specifics or {}).items():
         name = str(raw_name).strip()
@@ -756,8 +1042,11 @@ def normalise_aspects(item_specifics: dict[str, Any] | None) -> dict[str, list[s
             continue
         values = raw_value if isinstance(raw_value, list | tuple) else [raw_value]
         cleaned = [str(value).strip() for value in values if str(value).strip()]
-        if cleaned:
-            aspects[name] = cleaned
+        shaped = taxonomy.published_aspect_values(
+            taxonomy.aspect_constraint(constraints, name), cleaned
+        )
+        if shaped:
+            aspects[name] = shaped
     return aspects
 
 
@@ -767,20 +1056,27 @@ __all__ = [
     "CONDITION_NOT_LISTED_CODE",
     "DEFAULT_POLICIES_KEY",
     "INVALID_CATEGORY_CODE",
+    "MAX_CATEGORY_DEPTH",
     "MISSING_DESCRIPTION_CODE",
     "MISSING_PRICE_CODE",
     "MISSING_SKU_CODE",
     "MPN_ASPECT_NAMES",
     "MPN_KEY",
     "NO_MPN",
+    "PARTS_AND_ACCESSORIES_ROOT_ID",
+    "PARTS_RETURN_MIN_DAYS",
     "POLICIES_UNRESOLVED_CODE",
     "POSTAGE_PRESETS_KEY",
     "POSTAGE_PRESET_UNKNOWN_CODE",
+    "RETURN_POLICY_RULES_KEY",
     "ResolvedPolicies",
+    "ReturnPolicyRule",
     "build_inventory_item_payload",
     "build_offer_payload",
     "cached_policy_ids",
+    "category_root_chain",
     "image_urls",
+    "matching_return_policy_rule",
     "money_value",
     "money_to_cents",
     "normalise_aspects",
@@ -794,6 +1090,9 @@ __all__ = [
     "resolve_brand_and_mpn",
     "resolve_condition",
     "resolve_policies",
+    "return_policy_compliance",
+    "return_policy_for_category",
+    "return_policy_rules",
     "unknown_preset_error",
     "validate_postage_preset",
 ]

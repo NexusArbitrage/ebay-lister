@@ -17,6 +17,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from sqlalchemy import func, or_, select
@@ -76,6 +77,23 @@ ASPECT_ALIASES: dict[str, tuple[str, ...]] = {
 #: Aspect names kept on a category change even when the leaf does not list them (mirrors the
 #: mapper's Brand/MPN pairing, so the dedicated columns are never dropped).
 PRESERVED_ASPECT_NAMES = frozenset(name for group in ASPECT_ALIASES.values() for name in group)
+
+#: eBay's ceiling for one aspect value; a longer one fails the whole bulk batch with ``25002``
+#: (run 9 sent an 81-character comma-joined ``Features`` string as a single value).
+MAX_ASPECT_VALUE_CHARS = 65
+
+#: Values a draft uses for "we do not know", lower-cased. ``Does not apply`` is the one eBay
+#: itself documents — for ``Brand`` / ``MPN`` only. On any other aspect it is a *value* eBay
+#: rejects when the aspect is typed (``FCC ID`` is 4–19 alphanumerics, ``Durability Guarantee``
+#: is a number 3–99, ``Device Charging Range`` is ``min-max``), which is how run 9 lost item 25.
+PLACEHOLDER_ASPECT_VALUES = frozenset(
+    {"does not apply", "does not apply.", "n/a", "na", "none", "not applicable"}
+)
+
+
+def is_placeholder_aspect_value(value: object) -> bool:
+    """``True`` when ``value`` is one of the "unknown" placeholders listed above."""
+    return str(value or "").strip().lower() in PLACEHOLDER_ASPECT_VALUES
 
 
 def aspect_alias_names(name: str) -> tuple[str, ...]:
@@ -166,6 +184,11 @@ class AspectConstraint:
     the payload builder and the AI prompt all read the same frozen object, so none of them can
     accidentally write through to the session — and ``allowed_values`` is a tuple, which makes
     "is this value on eBay's list?" a pure, testable question.
+
+    ``data_type`` is eBay's ``aspectDataType`` (``STRING`` / ``NUMBER`` / ``DATE`` …). It is what
+    tells a free-text aspect whose value must still parse (``Durability Guarantee`` is a
+    ``NUMBER``): ``Does not apply`` is a legal free-text answer to a *string* aspect and a
+    guaranteed rejection here.
     """
 
     name: str
@@ -173,6 +196,12 @@ class AspectConstraint:
     selection_only: bool = False
     cardinality: AspectCardinality | None = None
     allowed_values: tuple[str, ...] = ()
+    data_type: str | None = None
+
+    @property
+    def is_numeric(self) -> bool:
+        """``True`` when eBay's ``aspectDataType`` says the value must be a number."""
+        return str(self.data_type or "").strip().upper() == "NUMBER"
 
     def as_dict(self) -> dict[str, Any]:
         """JSON-safe shape — what the prompt hint and the cache digest are built from."""
@@ -880,16 +909,19 @@ def constraints_for(db: Session, category_id: str) -> list[AspectConstraint]:
                 selection_only=row.aspect_mode is AspectMode.SELECTION_ONLY,
                 cardinality=row.cardinality,
                 allowed_values=tuple(value for value in allowed if value),
+                data_type=row.data_type,
             )
         )
     return constraints
 
 
-def _constraint_named(
+def aspect_constraint(
     constraints: Sequence[AspectConstraint], name: str
 ) -> AspectConstraint | None:
     """The constraint for ``name`` (case-insensitive — eBay's casing is not stable)."""
-    wanted = name.strip().lower()
+    wanted = str(name or "").strip().lower()
+    if not wanted:
+        return None
     for constraint in constraints:
         if constraint.name.strip().lower() == wanted:
             return constraint
@@ -949,7 +981,7 @@ def canonicalise_specifics(
     """
     canonical: dict[str, Any] = dict(specifics)
     for key, value in specifics.items():
-        aspect = _constraint_named(constraints, str(key))
+        aspect = aspect_constraint(constraints, str(key))
         if aspect is None:
             continue
         if isinstance(value, (list, tuple)):
@@ -967,7 +999,7 @@ def canonicalise_values(
     """List-preserving variant of :func:`canonicalise_specifics` (the payload shape)."""
     canonical: dict[str, list[str]] = {}
     for name, items in values.items():
-        aspect = _constraint_named(constraints, str(name))
+        aspect = aspect_constraint(constraints, str(name))
         canonical[str(name)] = (
             [canonical_value(aspect, item) or item for item in items]
             if aspect is not None
@@ -1064,6 +1096,120 @@ def invalid_selection(
     return problems
 
 
+# --------------------------------------------------------------------------- #
+# Value shaping (what eBay receives) and the typed-value checks
+def expand_aspect_values(
+    aspect: AspectConstraint | None, values: Sequence[str]
+) -> list[str]:
+    """One aspect's values as eBay reads them, before any placeholder/length repair.
+
+    A ``MULTI`` aspect takes a *list*: a comma- or semicolon-joined string stored flat by the
+    review form or the AI draft is split into separate trimmed values (run 9 sent an
+    81-character ``Features`` string as one value and eBay answered ``25002``). Every other
+    cardinality keeps the value whole. Empties are dropped and duplicates collapse, order kept.
+    """
+    parts: list[str] = []
+    multi = aspect is not None and aspect.cardinality is AspectCardinality.MULTI
+    for raw in values:
+        text = str(raw).strip()
+        if not text:
+            continue
+        pieces = _MULTI_VALUE_SPLIT_RE.split(text) if multi else [text]
+        for piece in pieces:
+            cleaned = piece.strip()
+            if cleaned:
+                parts.append(cleaned)
+    return list(dict.fromkeys(parts))
+
+
+def published_aspect_values(
+    aspect: AspectConstraint | None, values: Sequence[str]
+) -> list[str]:
+    """The values :mod:`app.services.ebay.mapper` puts on the wire for one aspect.
+
+    Three repairs, all local, each one a rejection this app has already paid for:
+
+    * **split** a ``MULTI`` value (:func:`expand_aspect_values`);
+    * **drop the "unknown" placeholders** from a *non-required* aspect: eBay documents
+      ``Does not apply`` for ``Brand`` / ``MPN`` only, and it is rejected as the value of a typed
+      field (``Durability Guarantee`` is a number, ``FCC ID`` is 4–19 alphanumerics) — run 9 lost
+      item 25 to three of them. A required aspect keeps its value: that *is* the Brand/MPN pair;
+    * **drop anything over** :data:`MAX_ASPECT_VALUE_CHARS` rather than truncating it, because a
+      silently shortened value would misdescribe the item. The approval gate refuses such a value
+      before a payload is ever built (:func:`overlong_values`).
+    """
+    expanded = expand_aspect_values(aspect, values)
+    if aspect is not None and not aspect.is_required:
+        expanded = [value for value in expanded if not is_placeholder_aspect_value(value)]
+    return [value for value in expanded if len(value) <= MAX_ASPECT_VALUE_CHARS]
+
+
+def overlong_values(
+    constraints: Sequence[AspectConstraint],
+    specifics: Mapping[str, Any],
+    *,
+    extra_aspects: Mapping[str, str] | None = None,
+) -> list[tuple[AspectConstraint, tuple[str, ...]]]:
+    """Aspects holding a value longer than :data:`MAX_ASPECT_VALUE_CHARS`.
+
+    Judged **after** ``MULTI`` splitting — the same values the mapper sends — so a comma-joined
+    ``Features`` string is measured part by part, which is how it will travel.
+    """
+    extras = extra_aspects or {}
+    problems: list[tuple[AspectConstraint, tuple[str, ...]]] = []
+    for aspect in constraints:
+        too_long = tuple(
+            value
+            for value in expand_aspect_values(aspect, _aspect_values(aspect, specifics, extras))
+            if len(value) > MAX_ASPECT_VALUE_CHARS
+        )
+        if too_long:
+            problems.append((aspect, too_long))
+    return problems
+
+
+def invalid_numeric(
+    constraints: Sequence[AspectConstraint],
+    specifics: Mapping[str, Any],
+    *,
+    extra_aspects: Mapping[str, str] | None = None,
+) -> list[tuple[AspectConstraint, tuple[str, ...]]]:
+    """``NUMBER`` aspects holding something that is not a number (a placeholder included).
+
+    ``Durability Guarantee`` is free text to eBay's UI but ``aspectDataType: NUMBER`` underneath,
+    so ``Does not apply`` is answered ``25002``; this is what names it in the review form instead.
+    """
+    extras = extra_aspects or {}
+    problems: list[tuple[AspectConstraint, tuple[str, ...]]] = []
+    for aspect in constraints:
+        if not aspect.is_numeric:
+            continue
+        offenders = tuple(
+            value
+            for value in expand_aspect_values(aspect, _aspect_values(aspect, specifics, extras))
+            if not _is_number(value)
+        )
+        if offenders:
+            problems.append((aspect, offenders))
+    return problems
+
+
+#: What separates the values of a ``MULTI`` aspect when it arrives as one flat string.
+_MULTI_VALUE_SPLIT_RE = re.compile(r"[,;]")
+
+
+def _is_number(value: str) -> bool:
+    """``True`` when ``value`` parses as a finite number (``Decimal``: ``1e3`` and ``-2`` fit)."""
+    text = str(value or "").strip()
+    if not text:
+        return False
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return False
+    return number.is_finite()
+
+
 def category_cache_stats(db: Session) -> tuple[int, datetime | None]:
     """``(row count, newest fetched_at)`` — the staleness badge in Settings."""
     total = int(db.scalar(select(func.count()).select_from(EbayCategory)) or 0)
@@ -1079,33 +1225,41 @@ __all__ = [
     "DEFAULT_TREE_PATH",
     "ITEM_ASPECTS_PATH",
     "MAX_ASPECT_CATEGORIES",
+    "MAX_ASPECT_VALUE_CHARS",
     "MAX_CATEGORY_CANDIDATES",
     "MAX_FALLBACK_WORDS",
     "MAX_SEARCH_LIMIT",
     "MSG_CATEGORY_TREE_NOT_SYNCED",
+    "PLACEHOLDER_ASPECT_VALUES",
     "PRESERVED_ASPECT_NAMES",
     "AspectConstraint",
     "AspectSyncResult",
     "CategoryCandidate",
     "CategorySyncResult",
     "aspect_alias_names",
+    "aspect_constraint",
     "cached_category_count",
     "canonical_value",
     "canonicalise_specifics",
     "canonicalise_values",
     "category_cache_stats",
     "constraints_for",
+    "expand_aspect_values",
     "filter_specifics_to_category",
     "get_cached_aspects",
     "get_cached_suggestions",
     "get_category",
     "get_category_in_tree",
+    "invalid_numeric",
     "invalid_selection",
+    "is_placeholder_aspect_value",
     "missing_aspects",
     "missing_required",
     "normalise_suggestion_query",
+    "overlong_values",
     "parse_category_suggestions",
     "pick_candidate",
+    "published_aspect_values",
     "resolve_suggestions",
     "resolve_tree_id",
     "search_categories",

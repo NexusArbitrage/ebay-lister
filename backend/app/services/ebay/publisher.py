@@ -50,7 +50,7 @@ from app.models.photo import Photo
 from app.models.product import Product
 from app.models.publish import PublishItem, PublishRun
 from app.services import approval_service, image_service, listing_service, pricing
-from app.services.ebay import chunking, inventory, mapper, marketing, offers, taxonomy
+from app.services.ebay import chunking, inventory, mapper, marketing, metadata, offers, taxonomy
 from app.services.ebay.bulk import BulkItemResult
 from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import EbayError, MarketingScopeMissingError
@@ -591,6 +591,9 @@ def _simulate_dry_run(
                 urls,
                 settings=settings,
                 aspect_constraints=taxonomy.constraints_for(db, product.category_id or ""),
+                conditions=metadata.load_conditions(
+                    db, settings.ebay_marketplace_id, product.category_id or ""
+                ),
             )
             if policies is None:  # pragma: no cover - policy_error is set instead
                 continue
@@ -827,6 +830,9 @@ def _stage_inventory(
                 urls,
                 settings=settings,
                 aspect_constraints=taxonomy.constraints_for(db, product.category_id or ""),
+                conditions=metadata.load_conditions(
+                    db, settings.ebay_marketplace_id, product.category_id or ""
+                ),
             )
         except AppError as exc:
             item = items[product.id]
