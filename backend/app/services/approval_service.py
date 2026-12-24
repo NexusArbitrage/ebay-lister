@@ -155,7 +155,9 @@ def check_item_specifics(
 
     ``Brand`` / ``MPN`` count as answered by ``products.brand`` / ``products.product_code``: the
     mapper mirrors those columns into the aspects, so demanding the same value twice would block
-    a perfectly publishable item.
+    a perfectly publishable item. Either spelling in :data:`taxonomy.ASPECT_ALIASES` answers the
+    other as well — a draft holding ``MPN: Does not apply`` satisfies a category that asks for
+    ``Manufacturer Part Number``, which is the name eBay varies by leaf.
 
     ``changes`` lets the inventory editor validate an *edit* before it is applied: a key it names
     wins over the product's own column (an omitted key means "unchanged").

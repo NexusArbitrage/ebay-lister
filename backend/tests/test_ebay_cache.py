@@ -249,6 +249,43 @@ def test_missing_required_counts_the_product_columns_as_an_answer() -> None:
     assert taxonomy.missing_required([SIZE], {}) == []  # optional aspects never block
 
 
+#: The same fact under the other name eBay publishes it in some leaf categories.
+MANUFACTURER_PART_NUMBER = taxonomy.AspectConstraint(
+    name="Manufacturer Part Number", is_required=True
+)
+MPN = taxonomy.AspectConstraint(name="MPN", is_required=True)
+
+
+def test_either_spelling_of_the_mpn_answers_the_required_aspect() -> None:
+    """``MPN`` and ``Manufacturer Part Number`` are one fact — a draft keyed either way counts."""
+    assert taxonomy.aspect_alias_names("Manufacturer Part Number") == (
+        "mpn",
+        "manufacturer part number",
+    )
+    assert taxonomy.aspect_alias_names("Size") == ("size",)  # anything else is only itself
+    assert taxonomy.missing_required([MANUFACTURER_PART_NUMBER], {"MPN": "Does not apply"}) == []
+    assert taxonomy.missing_required([MANUFACTURER_PART_NUMBER], {" mpn ": "ABC-1"}) == []
+    assert (
+        taxonomy.missing_required(
+            [MANUFACTURER_PART_NUMBER], {}, extra_aspects={"mpn": "Does not apply"}
+        )
+        == []
+    )
+    assert taxonomy.missing_required([MPN], {"Manufacturer Part Number": "ABC-1"}) == []
+    assert (
+        taxonomy.missing_required([MPN], {}, extra_aspects={"manufacturer part number": "X"}) == []
+    )
+
+
+def test_the_mpn_alias_never_answers_an_unrelated_aspect_or_a_blank_value() -> None:
+    assert [item.name for item in taxonomy.missing_required([MPN], {"brand": "Nike"})] == ["MPN"]
+    assert [
+        item.name for item in taxonomy.missing_required([MANUFACTURER_PART_NUMBER], {"MPN": "  "})
+    ] == ["Manufacturer Part Number"]
+    # ``Brand`` has a single spelling: no alias group widens it.
+    assert [item.name for item in taxonomy.missing_required([BRAND], {"mpn": "abc"})] == ["Brand"]
+
+
 def test_invalid_selection_reports_every_off_list_value() -> None:
     problems = taxonomy.invalid_selection([BRAND], {"Brand": "Puma, nike"})
 

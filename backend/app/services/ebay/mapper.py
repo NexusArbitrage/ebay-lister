@@ -70,9 +70,11 @@ POSTAGE_PRESETS_KEY = postage.POSTAGE_PRESETS_KEY
 #: eBay's ``BrandMPN`` pair: the two ``InventoryItem.product`` keys that must be sent together.
 BRAND_KEY = "brand"
 MPN_KEY = "mpn"
-#: Aspect names the pair is also read from — compared case-insensitively, trimmed.
-BRAND_ASPECT_NAMES: tuple[str, ...] = ("brand",)
-MPN_ASPECT_NAMES: tuple[str, ...] = ("mpn", "manufacturer part number")
+#: Aspect names the pair is also read from — compared case-insensitively, trimmed. Both are
+#: :data:`taxonomy.ASPECT_ALIASES`, so the approval gate, the aspect-fill merge and the payload
+#: share one vocabulary: ``MPN`` and ``Manufacturer Part Number`` are the same fact.
+BRAND_ASPECT_NAMES: tuple[str, ...] = taxonomy.ASPECT_ALIASES["brand"]
+MPN_ASPECT_NAMES: tuple[str, ...] = taxonomy.ASPECT_ALIASES["mpn"]
 #: What eBay documents for a product with no manufacturer part number at all.
 NO_MPN = "Does not apply"
 
@@ -416,14 +418,21 @@ def build_inventory_item_payload(
     off-list value is left exactly as written rather than raising, because
     :func:`app.services.approval_service.check_item_specifics` has already refused the item and a
     payload built here must still be inspectable in eBay's own error message.
+
+    The same list decides *which name* the pair is mirrored under: a category that asks for
+    ``Manufacturer Part Number`` and publishes no ``MPN`` aspect receives the value under that
+    exact name, and a draft that stored ``MPN`` is moved rather than duplicated — an ``MPN`` key
+    the leaf does not list would leave the required aspect unanswered.
     """
     resolved = settings or get_settings()
     aspects = normalise_aspects(product.item_specifics)
     brand, mpn = resolve_brand_and_mpn(product, aspects)
+    brand_name = _category_aspect_name(aspect_constraints, BRAND_ASPECT_NAMES, default="Brand")
+    mpn_name = _category_aspect_name(aspect_constraints, MPN_ASPECT_NAMES, default="MPN")
     if brand:
-        _mirror_aspect(aspects, "Brand", brand)
+        _mirror_aspect(aspects, brand_name, brand, BRAND_ASPECT_NAMES)
     if mpn:
-        _mirror_aspect(aspects, "MPN", mpn)
+        _mirror_aspect(aspects, mpn_name, mpn, MPN_ASPECT_NAMES)
     if aspect_constraints:
         aspects = taxonomy.canonicalise_values(aspect_constraints, aspects)
 
@@ -547,14 +556,50 @@ def _first_value(
     return ""
 
 
-def _mirror_aspect(aspects: dict[str, list[str]], name: str, value: str) -> None:
+def _category_aspect_name(
+    constraints: Sequence[taxonomy.AspectConstraint] | None,
+    aliases: tuple[str, ...],
+    *,
+    default: str,
+) -> str:
+    """eBay's own name for the Brand/MPN aspect in this category, else ``default``.
+
+    A leaf category that lists ``Manufacturer Part Number`` and no ``MPN`` must be sent that exact
+    name: an aspect key the category does not publish leaves its requirement unanswered. When the
+    cache holds both spellings the required one wins, then the first listed.
+    """
+    candidates = [
+        constraint
+        for constraint in constraints or ()
+        if constraint.name.strip().lower() in aliases
+    ]
+    for constraint in candidates:
+        if constraint.is_required:
+            return constraint.name
+    return candidates[0].name if candidates else default
+
+
+def _mirror_aspect(
+    aspects: dict[str, list[str]],
+    name: str,
+    value: str,
+    aliases: tuple[str, ...] | None = None,
+) -> None:
     """Add ``name: [value]`` unless the reviewer already filled that aspect in.
 
     The comparison is case-insensitive so an AI draft's ``brand`` is never duplicated by a
     second ``Brand`` key — eBay treats the names as the same aspect and rejects the duplicate.
+    ``aliases`` widens the check to every spelling of that same fact: a value stored as ``MPN``
+    for a category that asks for ``Manufacturer Part Number`` is *moved* to the category's own
+    name (and the stray key dropped), because one item carrying both — or only the name eBay does
+    not publish — is exactly what leaves a required aspect unanswered.
     """
-    if any(existing.strip().lower() == name.lower() for existing in aspects):
-        return
+    group = {part.strip().lower() for part in (name, *(aliases or ()))}
+    matches = [key for key in aspects if key.strip().lower() in group]
+    if any(key.strip().lower() == name.strip().lower() for key in matches):
+        return  # already stored under the category's own name
+    for key in matches:
+        aspects.pop(key, None)
     aspects[name] = [value]
 
 

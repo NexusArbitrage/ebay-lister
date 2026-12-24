@@ -692,6 +692,49 @@ def test_aspect_fill_answers_missing_required_aspect_and_counts_aux_budget(
         assert ai_service.calls_today(db) == 2  # main row + aux call
 
 
+#: A leaf category whose MPN aspect is published under its long name (e.g. cat ``184979``).
+MANUFACTURER_PART_NUMBER_ASPECTS = {
+    "aspects": [
+        {
+            "localizedAspectName": "Manufacturer Part Number",
+            "aspectConstraint": {
+                "aspectRequired": True,
+                "aspectMode": "FREE_TEXT",
+                "aspectDataType": "STRING",
+                "itemToAspectCardinality": "SINGLE",
+            },
+            "aspectValues": [],
+        }
+    ]
+}
+
+
+def test_aspect_fill_stores_an_mpn_alias_answer_under_the_requested_name(
+    client, inbox: Path
+) -> None:
+    """The category asks for ``Manufacturer Part Number``; a model answering ``MPN`` still counts.
+
+    Without the alias this answer was dropped by the merge and the same aspect was re-requested —
+    the gap the approval gate then refused.
+    """
+    seeded = seed_product(client, inbox)
+    fake, ebay_client, settings = gb_ebay()
+    fake.item_aspects = MANUFACTURER_PART_NUMBER_ASPECTS
+    provider = FakeVisionProvider(
+        aspect_payload={"item_specifics": [{"name": "MPN", "value": "010-02060"}]}
+    )
+
+    outcome = generate(
+        seeded.product_id, provider=provider, settings=settings, ebay_client=ebay_client
+    )
+
+    assert outcome.succeeded is True
+    assert outcome.product.item_specifics["Manufacturer Part Number"] == "010-02060"
+    assert "MPN" not in outcome.product.item_specifics
+    assert outcome.generation.aux_provider_calls == 1
+    assert provider.aspect_calls == 1
+
+
 def test_aspect_fill_provider_failure_degrades_to_a_warning(client, inbox: Path) -> None:
     seeded = seed_product(client, inbox)
     _fake, ebay_client, settings = gb_ebay()

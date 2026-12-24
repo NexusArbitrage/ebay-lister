@@ -63,9 +63,30 @@ MSG_CATEGORY_TREE_NOT_SYNCED = (
     "{tree_id} — run “Sync Categories” on the Settings page so leaf categories can be verified."
 )
 
+#: Spellings of the same fact, lower-cased. eBay's own name for one aspect varies by leaf category
+#: (``MPN`` in some, ``Manufacturer Part Number`` in others) and a draft written before the
+#: category was known may use either, so one spelling answers the others at the approval gate, in
+#: the aspect-fill merge and in the published payload. ``mapper.BRAND_ASPECT_NAMES`` /
+#: ``mapper.MPN_ASPECT_NAMES`` are these tuples — one vocabulary, not two.
+ASPECT_ALIASES: dict[str, tuple[str, ...]] = {
+    "brand": ("brand",),
+    "mpn": ("mpn", "manufacturer part number"),
+}
+
 #: Aspect names kept on a category change even when the leaf does not list them (mirrors the
 #: mapper's Brand/MPN pairing, so the dedicated columns are never dropped).
-PRESERVED_ASPECT_NAMES = frozenset({"brand", "mpn", "manufacturer part number"})
+PRESERVED_ASPECT_NAMES = frozenset(name for group in ASPECT_ALIASES.values() for name in group)
+
+
+def aspect_alias_names(name: str) -> tuple[str, ...]:
+    """Every spelling of ``name`` (lower-cased): its alias group, or ``(name,)`` when ungrouped."""
+    wanted = str(name or "").strip().lower()
+    if not wanted:
+        return ()
+    for group in ASPECT_ALIASES.values():
+        if wanted in group:
+            return group
+    return (wanted,)
 
 _WORD_RE = re.compile(r"[0-9A-Za-z\u00C0-\u024F]+(?:-[0-9A-Za-z\u00C0-\u024F]+)*")
 
@@ -966,11 +987,15 @@ def _aspect_values(
     ``Brand``, ``product_code`` → ``MPN``), so a product whose brand lives in ``products.brand``
     is not asked for an aspect it can already answer. The columns only count when the specifics
     map has nothing for that aspect — a stale aspect must not hide the column's value.
+
+    Any spelling in the aspect's alias group counts (:func:`aspect_alias_names`): a draft holding
+    ``MPN: Does not apply`` answers a required ``Manufacturer Part Number``, which is the name
+    eBay's list asks for in that leaf category.
     """
-    wanted = aspect.name.strip().lower()
+    names = aspect_alias_names(aspect.name)
     values: list[str] = []
     for key, raw in specifics.items():
-        if str(key).strip().lower() != wanted:
+        if str(key).strip().lower() not in names:
             continue
         entries = [str(item) for item in raw] if isinstance(raw, (list, tuple)) else [str(raw)]
         for entry in entries:
@@ -985,7 +1010,7 @@ def _aspect_values(
         return values
     for key, raw in extra_aspects.items():
         text = str(raw).strip()
-        if key.strip().lower() == wanted and text:
+        if key.strip().lower() in names and text:
             values.append(text)
     return values
 
@@ -1047,6 +1072,7 @@ def category_cache_stats(db: Session) -> tuple[int, datetime | None]:
 
 
 __all__ = [
+    "ASPECT_ALIASES",
     "CATEGORY_SUGGESTIONS_PATH",
     "CATEGORY_TREE_PATH",
     "DEFAULT_SEARCH_LIMIT",
@@ -1062,6 +1088,7 @@ __all__ = [
     "AspectSyncResult",
     "CategoryCandidate",
     "CategorySyncResult",
+    "aspect_alias_names",
     "cached_category_count",
     "canonical_value",
     "canonicalise_specifics",

@@ -221,6 +221,95 @@ def test_inventory_payload_reads_brand_and_mpn_from_item_specifics_case_insensit
     assert "MPN" not in payload["product"]["aspects"]
 
 
+#: What a category like ``184979`` publishes instead of an ``MPN`` aspect.
+MANUFACTURER_PART_NUMBER_CONSTRAINT = taxonomy.AspectConstraint(
+    name="Manufacturer Part Number", is_required=True
+)
+
+
+def test_inventory_payload_moves_an_mpn_row_to_the_categorys_manufacturer_part_number() -> None:
+    """SKU-0011: no product code, ``MPN: Does not apply``, category asks for the longer name.
+
+    The MPN value (from the aspect, since ``product_code`` is ``None``) is sent under eBay's own
+    aspect name and the stray ``MPN`` key is dropped — one item must never carry both, and an
+    ``MPN`` key the leaf does not publish leaves its required aspect unanswered.
+    """
+    payload = mapper.build_inventory_item_payload(
+        _product(
+            brand="Garmin",
+            product_code=None,
+            item_specifics={"Brand": "Garmin", "MPN": "Does not apply"},
+        ),
+        [],
+        settings=make_settings(),
+        aspect_constraints=[
+            taxonomy.AspectConstraint(name="Brand", is_required=True),
+            MANUFACTURER_PART_NUMBER_CONSTRAINT,
+        ],
+    )
+
+    aspects = payload["product"]["aspects"]
+    assert payload["product"]["mpn"] == "Does not apply"
+    assert aspects["Manufacturer Part Number"] == ["Does not apply"]
+    assert "MPN" not in aspects
+    assert aspects["Brand"] == ["Garmin"]
+
+
+def test_inventory_payload_sends_the_product_code_under_the_categorys_mpn_name() -> None:
+    """The column wins over the aspect's value, and the key is still the category's own."""
+    payload = mapper.build_inventory_item_payload(
+        _product(brand="Garmin", product_code="010-02060", item_specifics={"MPN": "N/A"}),
+        [],
+        settings=make_settings(),
+        aspect_constraints=[MANUFACTURER_PART_NUMBER_CONSTRAINT],
+    )
+
+    aspects = payload["product"]["aspects"]
+    assert payload["product"]["mpn"] == "010-02060"
+    assert aspects["Manufacturer Part Number"] == ["010-02060"]
+    assert "MPN" not in aspects
+
+
+def test_inventory_payload_prefers_the_required_spelling_when_both_are_cached() -> None:
+    """A category caching both spellings receives the required one — never the pair."""
+    payload = mapper.build_inventory_item_payload(
+        _product(
+            brand=None,
+            product_code=None,
+            item_specifics={"MPN": "ABC-1"},
+        ),
+        [],
+        settings=make_settings(),
+        aspect_constraints=[
+            taxonomy.AspectConstraint(name="MPN", is_required=False),
+            MANUFACTURER_PART_NUMBER_CONSTRAINT,
+        ],
+    )
+
+    aspects = payload["product"]["aspects"]
+    # Both spellings are cached: the required one is the name eBay must receive.
+    assert aspects["Manufacturer Part Number"] == ["ABC-1"]
+    assert "MPN" not in aspects
+
+
+def test_inventory_payload_renames_a_manufacturer_part_number_row_to_a_published_mpn() -> None:
+    """The rule reads both ways: a category that publishes only ``MPN`` gets that exact name."""
+    payload = mapper.build_inventory_item_payload(
+        _product(
+            brand=None,
+            product_code=None,
+            item_specifics={"Manufacturer Part Number": "ABC-1"},
+        ),
+        [],
+        settings=make_settings(),
+        aspect_constraints=[taxonomy.AspectConstraint(name="MPN", is_required=True)],
+    )
+
+    aspects = payload["product"]["aspects"]
+    assert aspects["MPN"] == ["ABC-1"]
+    assert "Manufacturer Part Number" not in aspects
+
+
 def test_inventory_payload_omits_brand_and_mpn_when_both_are_blank() -> None:
     payload = mapper.build_inventory_item_payload(
         _product(brand=None, product_code=None, item_specifics={"Type": "T-Shirt"}),

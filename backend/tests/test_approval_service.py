@@ -249,6 +249,54 @@ def test_the_brand_column_answers_a_required_brand_aspect(
     assert approval_service.validate_for_approval(db_session, product) == {}
 
 
+def test_an_mpn_row_answers_a_required_manufacturer_part_number_aspect(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """SKU-0011: eBay's list asks for ``Manufacturer Part Number``; the draft says ``MPN``.
+
+    ``MPN`` and ``Manufacturer Part Number`` are the same fact, so the alias answers the required
+    aspect — with ``product_code`` unset, exactly as a draft written before the category was
+    picked has it.
+    """
+    seeded = make_product(
+        client,
+        inbox,
+        brand="Garmin",
+        patch={"item_specifics": {"Brand": "Garmin", "MPN": "Does not apply"}},
+    )
+    _cache_aspects(db_session, name="Manufacturer Part Number", mode=AspectMode.FREE_TEXT)
+
+    product = listing_service.get_product(db_session, seeded.product_id)
+    assert product.product_code is None
+    assert approval_service.check_item_specifics(db_session, product) is None
+    assert approval_service.validate_for_approval(db_session, product) == {}
+
+
+def test_the_product_code_column_answers_a_required_manufacturer_part_number_aspect(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox, brand="Garmin", product_code="010-02060")
+    _cache_aspects(db_session, name="Manufacturer Part Number", mode=AspectMode.FREE_TEXT)
+
+    product = listing_service.get_product(db_session, seeded.product_id)
+    assert approval_service.validate_for_approval(db_session, product) == {}
+
+
+def test_an_empty_mpn_alias_still_blocks_a_required_manufacturer_part_number(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """The alias only counts when it holds something — a blank ``MPN`` answers nothing."""
+    seeded = make_product(client, inbox, brand=None)
+    _cache_aspects(db_session, name="Manufacturer Part Number", mode=AspectMode.FREE_TEXT)
+
+    product = listing_service.get_product(db_session, seeded.product_id)
+    product.item_specifics = {"MPN": "   "}
+    db_session.commit()
+    assert approval_service.check_item_specifics(db_session, product) == (
+        approval_service.MSG_SPECIFICS_REQUIRED.format(names="Manufacturer Part Number")
+    )
+
+
 def test_an_off_list_selection_value_blocks_approval(
     client, inbox: Path, db_session: Session
 ) -> None:

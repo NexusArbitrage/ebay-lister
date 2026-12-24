@@ -55,6 +55,22 @@ export const BRAND_ASPECT_NAMES = ["brand"];
 /** Aspect names the product's own columns answer (mirrors `mapper.MPN_ASPECT_NAMES`). */
 export const MPN_ASPECT_NAMES = ["mpn", "manufacturer part number"];
 
+/**
+ * Spelling groups for one fact (mirrors the backend's `taxonomy.ASPECT_ALIASES`).
+ *
+ * eBay publishes the same aspect under different names in different leaf categories (`MPN` in
+ * some, `Manufacturer Part Number` in others), and the backend's gate, aspect-fill merge and
+ * payload all treat them as one — so the hint above the editor has to agree.
+ */
+const ASPECT_ALIAS_GROUPS: string[][] = [BRAND_ASPECT_NAMES, MPN_ASPECT_NAMES];
+
+/** Every spelling of `name`'s alias group (lower-cased), or `[name]` when it has none. */
+export function aspectAliasNames(name: string): string[] {
+  const key = name.trim().toLowerCase();
+  if (!key) return [];
+  return ASPECT_ALIAS_GROUPS.find((group) => group.includes(key)) ?? [key];
+}
+
 /** eBay's per-category aspect list → the dropdowns/badges the item-specifics editor uses. */
 export function aspectOptionsFromEbay(rows: EbayAspectRow[]): AspectOption[] {
   const options: AspectOption[] = [];
@@ -78,14 +94,20 @@ export function aspectOptionsFromEbay(rows: EbayAspectRow[]): AspectOption[] {
   return options;
 }
 
-/** The rule for one aspect name (case-insensitive, like the backend's lookup). */
+/**
+ * The rule for one aspect name (case-insensitive, like the backend's lookup).
+ *
+ * A row keyed with the other spelling of the same fact still finds the rule — an `MPN` row is
+ * the `Manufacturer Part Number` aspect, so it gets the `req` badge and the dropdown too (the
+ * backend sends it under the category's own name).
+ */
 export function aspectForName(
   options: AspectOption[],
   name: string,
 ): AspectOption | undefined {
-  const wanted = name.trim().toLowerCase();
-  if (!wanted) return undefined;
-  return options.find((option) => option.name.trim().toLowerCase() === wanted);
+  const names = aspectAliasNames(name);
+  if (names.length === 0) return undefined;
+  return options.find((option) => names.includes(option.name.trim().toLowerCase()));
 }
 
 /**
@@ -109,7 +131,9 @@ export function aspectValuesWithSelection(option: AspectOption, selected: string
  *
  * Brand/MPN count as answered by the dedicated form fields, exactly like the backend's
  * `check_item_specifics`: the mapper mirrors those columns into the aspects at publish time, so
- * demanding them twice would flag a listing that is ready.
+ * demanding them twice would flag a listing that is ready. Either spelling of the same fact
+ * counts as an answer too (`MPN` fills a required `Manufacturer Part Number`), mirroring
+ * `taxonomy.ASPECT_ALIASES` on the backend.
  */
 export function requiredAspectGaps(
   options: AspectOption[],
@@ -124,13 +148,43 @@ export function requiredAspectGaps(
   return options
     .filter((option) => {
       if (!option.isRequired) return false;
-      const key = option.name.trim().toLowerCase();
-      if (answered.has(key)) return false;
-      if (BRAND_ASPECT_NAMES.includes(key)) return !(columns.brand ?? "").trim();
-      if (MPN_ASPECT_NAMES.includes(key)) return !(columns.productCode ?? "").trim();
+      const names = aspectAliasNames(option.name);
+      if (names.some((name) => answered.has(name))) return false;
+      if (names.some((name) => BRAND_ASPECT_NAMES.includes(name))) {
+        return !(columns.brand ?? "").trim();
+      }
+      if (names.some((name) => MPN_ASPECT_NAMES.includes(name))) {
+        return !(columns.productCode ?? "").trim();
+      }
       return true;
     })
     .map((option) => option.name);
+}
+
+/**
+ * The category aspects worth offering in the editor's "add" picker.
+ *
+ * A fact already present under any of its spellings is left out (adding `MPN` when the row
+ * `Manufacturer Part Number` exists would just duplicate it), and required aspects come first —
+ * the order the backend reports gaps in. The editor still lets a custom name be typed, because
+ * eBay publishes far more optional aspects than the cache lists.
+ */
+export function addableAspectOptions(
+  options: AspectOption[],
+  specifics: Record<string, string>,
+): AspectOption[] {
+  const used = new Set(
+    Object.keys(specifics)
+      .map((key) => key.trim().toLowerCase())
+      .filter((key) => key.length > 0),
+  );
+  const unused = options.filter(
+    (option) => !aspectAliasNames(option.name).some((name) => used.has(name)),
+  );
+  return [
+    ...unused.filter((option) => option.isRequired),
+    ...unused.filter((option) => !option.isRequired),
+  ];
 }
 
 /** One row of `GET /ebay/categories/{id}/conditions` (the fields the dropdown needs). */

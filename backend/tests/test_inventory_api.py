@@ -629,6 +629,41 @@ def test_a_selection_value_is_sent_with_ebays_own_spelling(
     assert fake.written_inventory_items[0]["product"]["aspects"]["Brand"] == ["Nike"]
 
 
+def _cache_manufacturer_part_number_aspect(db: Session) -> None:
+    """One required, free-text ``Manufacturer Part Number`` rule (cat 184979's name, no ``MPN``)."""
+    db.add(
+        EbayCategoryAspect(
+            category_tree_id="0",
+            category_id="15687",
+            aspect_name="Manufacturer Part Number",
+            is_required=True,
+            aspect_mode=AspectMode.FREE_TEXT,
+            cardinality=AspectCardinality.SINGLE,
+        )
+    )
+    db.commit()
+
+
+def test_an_mpn_row_answers_the_required_manufacturer_part_number_and_is_sent_under_it(
+    client, inbox, ebay, db_session: Session
+) -> None:
+    """A drawer edit keyed ``MPN`` is accepted and re-keyed to the name eBay's list publishes."""
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    _cache_manufacturer_part_number_aspect(db_session)
+
+    response = client.patch(
+        f"{INVENTORY}/{product_id}",
+        json={"item_specifics": {"Type": "T-Shirt", "MPN": "Does not apply"}},
+    )
+
+    assert response.status_code == 200, response.text
+    aspects = fake.written_inventory_items[0]["product"]["aspects"]
+    assert aspects["Manufacturer Part Number"] == ["Does not apply"]
+    assert "MPN" not in aspects
+
+
 # --------------------------------------------------------------------------- #
 # Validation
 # --------------------------------------------------------------------------- #

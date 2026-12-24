@@ -1071,6 +1071,9 @@ class FakeEbay:
     metadata_failure_status: int | None = None
     #: The condition policy body ``get_item_condition_policies`` serves.
     item_conditions: dict[str, Any] = field(default_factory=lambda: dict(ITEM_CONDITIONS))
+    #: The aspect body ``get_item_aspects_for_category`` serves (tests swap in another category's
+    #: vocabulary, e.g. ``Manufacturer Part Number`` instead of ``MPN``).
+    item_aspects: dict[str, Any] = field(default_factory=lambda: dict(ITEM_ASPECTS))
     #: When set, the *whole* ``bulk_create_offer`` call fails with this status code (no
     #: per-item results) — the shape eBay uses for a payload it rejects outright.
     offer_failure_status: int | None = None
@@ -1414,7 +1417,7 @@ class FakeEbay:
         if path.endswith(TREE_ID_PATH):
             return httpx.Response(200, json={"categoryTreeId": "0"})
         if path.endswith(ASPECTS_SUFFIX):
-            return httpx.Response(200, json=ITEM_ASPECTS)
+            return httpx.Response(200, json=self.item_aspects)
         if TREE_PATH in path:
             return httpx.Response(200, json=CATEGORY_TREE)
 

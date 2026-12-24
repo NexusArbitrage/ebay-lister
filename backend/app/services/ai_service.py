@@ -679,7 +679,14 @@ def fill_missing_aspects(
     )
     db.flush()
 
-    by_name = {aspect.name.strip().lower(): aspect for aspect in missing}
+    # The model is asked for eBay's exact aspect names, but it sometimes answers the other
+    # spelling of the same fact (``MPN`` for a category that asks for ``Manufacturer Part
+    # Number``). Both resolve to the aspect we asked about, and the value is stored under that
+    # aspect's own name so the gate and the payload see the name the category publishes.
+    by_name: dict[str, taxonomy.AspectConstraint] = {}
+    for requested in missing:
+        for alias in taxonomy.aspect_alias_names(requested.name):
+            by_name.setdefault(alias, requested)
     merged = dict(specifics)
     for raw_name, raw_value in response.result.item_specifics.items():
         aspect = by_name.get(str(raw_name).strip().lower())

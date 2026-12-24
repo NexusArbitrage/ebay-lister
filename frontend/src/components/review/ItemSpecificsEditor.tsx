@@ -11,12 +11,20 @@
  *
  * `aspects` carries the picked category's rules: a required aspect gets a badge, and a
  * `SELECTION_ONLY` aspect becomes a dropdown of eBay's own values — that list is the difference
- * between an approvable listing and a 422, so it must not be typed freehand.
+ * between an approvable listing and a 422, so it must not be typed freehand. The "add" picker
+ * offers the category's own aspect names (required first) so a required one is never typed with
+ * the wrong spelling; a custom name is still allowed, because eBay lists more optional aspects
+ * than the cache describes.
  */
 
 import { useEffect, useRef, useState } from "react";
 
-import { aspectForName, aspectValuesWithSelection, type AspectOption } from "./reviewOptions";
+import {
+  addableAspectOptions,
+  aspectForName,
+  aspectValuesWithSelection,
+  type AspectOption,
+} from "./reviewOptions";
 
 interface ItemSpecificsEditorProps {
   value: Record<string, string>;
@@ -75,6 +83,9 @@ export function ItemSpecificsEditor({
     lastPushed.current = JSON.stringify(record);
     onChange(record);
   };
+
+  const addable = addableAspectOptions(aspects, toRecord(rows));
+  const addRow = (key: string) => push([...rows, { id: nextRowId++, key, value: "" }]);
 
   return (
     <div>
@@ -185,15 +196,41 @@ export function ItemSpecificsEditor({
           </tbody>
         </table>
       </div>
-      <div className="mt-2 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={() => setRows([...rows, { id: nextRowId++, key: "", value: "" }])}
-          className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-40"
-        >
-          + Add specific
-        </button>
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => addRow("")}
+            className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-40"
+          >
+            + Add specific
+          </button>
+          {aspects.length > 0 ? (
+            <select
+              aria-label="Add a category aspect"
+              value=""
+              disabled={disabled || addable.length === 0}
+              onChange={(event) => {
+                const name = event.target.value;
+                if (name) addRow(name);
+              }}
+              title="Add one of the item specifics eBay publishes for this category"
+              className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-600 disabled:opacity-40"
+            >
+              <option value="">
+                {addable.length === 0
+                  ? "Every listed aspect is filled in"
+                  : "Add a category aspect…"}
+              </option>
+              {addable.map((option) => (
+                <option key={option.name} value={option.name}>
+                  {option.isRequired ? `${option.name} (required)` : option.name}
+                </option>
+              ))}
+            </select>
+          ) : null}
+        </div>
         <span className="text-xs text-slate-400">
           {Object.keys(toRecord(rows)).length} aspect(s)
         </span>

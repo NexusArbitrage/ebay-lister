@@ -537,14 +537,18 @@ gate, the AI prompt and the published payload.
 * **The form teaches the rules.** Required aspects carry a `req` badge and a
   `SELECTION_ONLY` aspect becomes a dropdown of eBay's own values (a value the list no longer
   contains is kept selectable, so an older draft still shows what it says). A hint above the
-  table names the required aspects that are still empty.
+  table names the required aspects that are still empty, and the picker beside *Add specific*
+  offers the category's own aspect names (required first) so a required one is added with
+  eBay's spelling — a custom name can still be typed.
 * **Approval blocks what eBay would block.** `approval_service.check_item_specifics` adds an
   `item_specifics` entry to the same `422 details.fields` map: a required aspect with no value,
-  or a `SELECTION_ONLY` value that is not on eBay's list. Two deliberate leniencies:
+  or a `SELECTION_ONLY` value that is not on eBay's list. Three deliberate leniencies:
   `Brand` / `MPN` count as answered by `products.brand` / `products.product_code` (the publisher
-  mirrors those columns into the aspects anyway), and an **empty cache skips the check** — a
-  draft stays approvable before anyone has looked the category up, exactly like the category
-  check before the taxonomy sync.
+  mirrors those columns into the aspects anyway), either spelling in `taxonomy.ASPECT_ALIASES`
+  answers the other (`MPN` ≡ `Manufacturer Part Number`, which eBay varies by leaf and which
+  the aspect-fill merge and the payload builder resolve the same way), and an **empty cache
+  skips the check** — a draft stays approvable before anyone has looked the category up,
+  exactly like the category check before the taxonomy sync.
 * **Selection values are sent in eBay's spelling.** The mapper rewrites a case/padding-only
   mismatch (`nike` → `Nike`) in every payload it builds — publish, retry and the inventory
   editor — but never raises: an off-list value is left as written so eBay's own error stays
@@ -660,7 +664,10 @@ Everything above is also a button on `/settings`: **Test R2 Storage**, **Refresh
   product's own columns *and* from `item_specifics` (case-insensitively, trimmed); a brand with
   no part number is paired with `Does not apply` and both are mirrored into `aspects`, so a
   listing never fails on a missing or unpairable Brand/MPN. A product with neither sends neither
-  key.
+  key. The mirror uses the **category's own aspect name**: a leaf that publishes
+  `Manufacturer Part Number` and no `MPN` receives the value there (a stored `MPN` row is moved,
+  never duplicated), because an aspect key the leaf does not list leaves its requirement
+  unanswered.
 * **The condition must be one the leaf category publishes.** Many categories offer only
   `New (1000)` and a single `Used (3000)`; sending `USED_GOOD` there is eBay's `25002` ("invalid
   condition") on the *whole* batch. `GET /api/v1/ebay/categories/{id}/conditions` reads Sell
