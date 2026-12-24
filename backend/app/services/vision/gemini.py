@@ -5,13 +5,16 @@ The SDK is imported at module scope but this module is imported lazily by
 never pays for it.
 
 Retries live here rather than in ``ai_service``: a malformed answer must be retried *with
-the same prompt*, and that is exactly what :func:`run_with_retries` does.
+the same prompt*, and that is exactly what :func:`run_with_resilience` does. This adapter
+only contributes what is Gemini-specific: turning an SDK exception into a
+:class:`VisionProviderError` that carries the HTTP status (so a permanent ``400`` is not
+retried and a ``503``/``429`` is) plus any ``Retry-After`` hint, and the try order
+``[GEMINI_MODEL, GEMINI_FALLBACK_MODEL]``.
 """
 
 from __future__ import annotations
 
 import time
-from dataclasses import replace
 from typing import Any
 
 from app.core.config import Settings, get_settings
@@ -21,9 +24,11 @@ from app.services.vision.base import (
     VisionProviderError,
     VisionRequest,
     VisionResponse,
+    model_attempt_order,
     parse_aspect_fill_result,
     parse_vision_result,
-    run_with_retries,
+    retry_after_seconds,
+    run_with_resilience,
 )
 
 logger = get_logger("vision.gemini")
@@ -33,6 +38,47 @@ def _describe(exc: BaseException) -> str:
     """Short, log-safe description of an SDK exception."""
     message = str(exc).strip() or exc.__class__.__name__
     return message[:500]
+
+
+def _api_error_type() -> type[BaseException] | None:
+    """``google.genai.errors.APIError``, or ``None`` if the SDK cannot be imported.
+
+    Guarded because this runs inside an ``except`` block: a broken install must not replace the
+    provider failure we are trying to report with an ``ImportError``.
+    """
+    try:
+        from google.genai.errors import APIError
+    except Exception as exc:  # noqa: BLE001 - optional dependency at error-reporting time
+        logger.warning("google-genai errors module unavailable: %s", _describe(exc))
+        return None
+    return APIError
+
+
+def _provider_error(exc: BaseException) -> VisionProviderError:
+    """Wrap an SDK exception, keeping the HTTP status and ``Retry-After`` hint.
+
+    A ``google.genai.errors.APIError`` carries ``.code`` (``429``, ``503`` …) and
+    ``.response.headers``. Anything else (timeout, connection reset, SDK bug) has no status,
+    which :attr:`VisionProviderError.retryable` treats as a retryable transport failure.
+    """
+    status_code: int | None = None
+    retry_after: float | None = None
+    api_error = _api_error_type()
+    if api_error is not None and isinstance(exc, api_error):
+        raw_code = getattr(exc, "code", None)
+        if isinstance(raw_code, int):
+            status_code = raw_code
+        headers = getattr(getattr(exc, "response", None), "headers", None)
+        if headers is not None:
+            try:
+                retry_after = retry_after_seconds(headers.get("Retry-After"))
+            except Exception as header_error:  # noqa: BLE001 - never mask the real failure
+                logger.warning("Unreadable Retry-After header: %s", _describe(header_error))
+    return VisionProviderError(
+        f"Gemini call failed: {_describe(exc)}",
+        status_code=status_code,
+        retry_after=retry_after,
+    )
 
 
 class GeminiVisionProvider:
@@ -80,16 +126,21 @@ class GeminiVisionProvider:
 
     # -- generation ------------------------------------------------------ #
     def generate(self, request: VisionRequest) -> VisionResponse:
-        model = request.model or self.default_model
-        calls = 0
+        return run_with_resilience(
+            lambda model: self._attempt(request, model),
+            models=self._models_for(request),
+            max_retries=self._settings.gemini_max_retries,
+            fallback_max_retries=self._settings.gemini_fallback_max_retries,
+            backoff_seconds=self._settings.gemini_retry_backoff_seconds,
+            max_backoff_seconds=self._settings.gemini_retry_max_backoff_seconds,
+            jitter=self._settings.gemini_retry_jitter,
+        )
 
-        def attempt() -> VisionResponse:
-            nonlocal calls
-            calls += 1
-            response = self._attempt(request, model)
-            return replace(response, attempts=calls)
-
-        return run_with_retries(attempt, max_retries=self._settings.gemini_max_retries)
+    def _models_for(self, request: VisionRequest) -> list[str]:
+        """Try order: the requested (or configured) model, then ``GEMINI_FALLBACK_MODEL``."""
+        return model_attempt_order(
+            request.model or self.default_model, self._settings.gemini_fallback_model
+        )
 
     def _attempt(self, request: VisionRequest, model: str) -> VisionResponse:
         from google.genai import types
@@ -117,8 +168,8 @@ class GeminiVisionProvider:
         started = time.perf_counter()
         try:
             response = client.models.generate_content(model=model, contents=contents, config=config)
-        except Exception as exc:  # noqa: BLE001 - surface as a retryable provider error
-            raise VisionProviderError(f"Gemini call failed: {_describe(exc)}") from exc
+        except Exception as exc:  # noqa: BLE001 - surface as a classified provider error
+            raise _provider_error(exc) from exc
         latency_ms = int((time.perf_counter() - started) * 1000)
 
         raw = self._raw_text(response)
@@ -137,16 +188,15 @@ class GeminiVisionProvider:
     # -- text-only aspect fill (Session B) ------------------------------- #
     def generate_aspects(self, request: VisionRequest) -> AspectFillResponse:
         """Text-only call (``images=()``) that answers the missing item specifics."""
-        model = request.model or self.default_model
-        calls = 0
-
-        def attempt() -> AspectFillResponse:
-            nonlocal calls
-            calls += 1
-            response = self._attempt_aspects(request, model)
-            return replace(response, attempts=calls)
-
-        return run_with_retries(attempt, max_retries=self._settings.gemini_max_retries)
+        return run_with_resilience(
+            lambda model: self._attempt_aspects(request, model),
+            models=self._models_for(request),
+            max_retries=self._settings.gemini_max_retries,
+            fallback_max_retries=self._settings.gemini_fallback_max_retries,
+            backoff_seconds=self._settings.gemini_retry_backoff_seconds,
+            max_backoff_seconds=self._settings.gemini_retry_max_backoff_seconds,
+            jitter=self._settings.gemini_retry_jitter,
+        )
 
     def _attempt_aspects(self, request: VisionRequest, model: str) -> AspectFillResponse:
         from google.genai import types
@@ -171,8 +221,8 @@ class GeminiVisionProvider:
         started = time.perf_counter()
         try:
             response = client.models.generate_content(model=model, contents=contents, config=config)
-        except Exception as exc:  # noqa: BLE001 - surface as a retryable provider error
-            raise VisionProviderError(f"Gemini call failed: {_describe(exc)}") from exc
+        except Exception as exc:  # noqa: BLE001 - surface as a classified provider error
+            raise _provider_error(exc) from exc
         latency_ms = int((time.perf_counter() - started) * 1000)
 
         raw = self._raw_text(response)

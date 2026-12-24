@@ -171,8 +171,23 @@ class Settings(BaseSettings):
     gemini_max_images: int = 8
     #: Seconds a single Gemini request may take before it is abandoned.
     gemini_timeout_seconds: int = 90
-    #: Retries *after* the first attempt when the model returns unusable JSON.
+    #: Retries *after* the first attempt when the model returns unusable JSON or a transient
+    #: provider failure (HTTP 429/5xx, timeout). A permanent status (400/401/403/404) is never
+    #: retried. Only ``VISION_PROVIDER=gemini`` and the fake provider act on this.
     gemini_max_retries: int = 2
+    #: Retries the fallback model gets. Used only when ``gemini_fallback_model`` is set and the
+    #: primary spent its retries on HTTP 429/503.
+    gemini_fallback_max_retries: int = 1
+    #: Base delay for the exponential backoff between attempts (seconds).
+    gemini_retry_backoff_seconds: float = 2.0
+    #: Ceiling for a single backoff sleep, including a server ``Retry-After`` hint (seconds).
+    gemini_retry_max_backoff_seconds: float = 12.0
+    #: Jitter fraction applied to the exponential delay: ``0`` is deterministic, ``1`` is full
+    #: jitter (uniform in ``[0, delay]``). Keeps a batch off the same retry cadence.
+    gemini_retry_jitter: float = 0.5
+    #: Optional second model tried when the primary is still ``503``/``429`` after its retries.
+    #: Blank disables the fallback (the default — a fallback costs a different model's quota).
+    gemini_fallback_model: str = ""
     gemini_temperature: float = 0.4
     gemini_prompt_version: str = "v1"
     #: Soft guard: refuse to start new calls once today's attempts reach this.

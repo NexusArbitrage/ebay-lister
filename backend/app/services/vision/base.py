@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import copy
 import json
+import random
 import re
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
@@ -69,10 +72,25 @@ ITEM_SPECIFICS_SCHEMA: dict[str, Any] = {
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 
+#: HTTP statuses Google answers while the model is momentarily unusable. Every other status
+#: (a ``400`` for a malformed request, a ``401`` for a bad key) is a permanent failure and must
+#: not be retried — retrying it only burns budget and delays the error the reviewer needs to
+#: see. Mirrors the retryable set the eBay client uses (``app.services.ebay.client``).
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+#: The transient statuses that are worth trying a *different* model for. A ``500``/``502`` is
+#: usually a per-request fault, whereas ``503 UNAVAILABLE`` / ``429 RESOURCE_EXHAUSTED`` mean the
+#: primary model itself is out of capacity — exactly what ``GEMINI_FALLBACK_MODEL`` is for.
+FALLBACK_STATUS_CODES = frozenset({429, 503})
+
+
 class VisionError(Exception):
     """Base class for anything that goes wrong talking to a vision model."""
 
     code = "VISION_ERROR"
+
+    #: Metered provider calls this failure cost; stamped by :func:`run_with_resilience`.
+    attempts: int = 1
 
 
 class VisionSchemaError(VisionError):
@@ -82,9 +100,33 @@ class VisionSchemaError(VisionError):
 
 
 class VisionProviderError(VisionError):
-    """The provider failed in transit (HTTP error, timeout, missing API key)."""
+    """The provider failed in transit (HTTP error, timeout, missing API key).
+
+    ``status_code`` is the HTTP/gRPC status Google answered with, or ``None`` when the call
+    never got that far (timeout, connection reset). ``retry_after`` carries a parsed
+    ``Retry-After`` hint in seconds when one was sent. Both are optional and additive: every
+    pre-existing ``VisionProviderError("message")`` keeps working and stays retryable, while a
+    status the API will keep refusing (``400``, ``401``, ``403``, ``404`` ...) is now recognised
+    as permanent by :attr:`retryable`.
+    """
 
     code = "VISION_PROVIDER_ERROR"
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        status_code: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+    @property
+    def retryable(self) -> bool:
+        """Whether another attempt could succeed: a transport error, a ``429`` or a ``5xx``."""
+        return self.status_code is None or self.status_code in RETRYABLE_STATUS_CODES
 
 
 class ItemSpecific(BaseModel):
@@ -470,27 +512,107 @@ def parse_aspect_fill_result(raw: str) -> AspectFillResult:
 
 ResponseT = TypeVar("ResponseT", VisionResponse, AspectFillResponse)
 
+#: Upper bound for one backoff sleep (seconds) when the caller configures none.
+MAX_BACKOFF_SECONDS = 12.0
 
-def run_with_retries(
+
+def retry_after_seconds(value: str | None) -> float | None:
+    """``Retry-After`` header → seconds, or ``None`` when it is absent or unusable.
+
+    Both wire forms are understood: a number of seconds (negatives clamp to ``0.0``) and an
+    HTTP-date (converted to a delay from *now*, clamped at ``0.0`` when it is already past).
+    Anything else — a blank header, junk, an unparseable date — yields ``None`` instead of
+    raising, because a malformed header must never turn a retryable ``429`` into a crash.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    try:
+        return max(float(raw), 0.0)
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return max((when - datetime.now(UTC)).total_seconds(), 0.0)
+
+
+def model_attempt_order(primary: str | None, fallback: str | None = None) -> list[str]:
+    """The models to try, in order: the primary and (when configured) one fallback.
+
+    Blanks are dropped and duplicates collapse, so a ``GEMINI_FALLBACK_MODEL`` that names the
+    primary model is a no-op rather than a second identical round of paid attempts.
+    """
+    names: list[str] = []
+    for name in (primary, fallback):
+        cleaned = (name or "").strip()
+        if cleaned and cleaned not in names:
+            names.append(cleaned)
+    return names
+
+
+def _backoff_delay(
+    index: int,
+    *,
+    backoff_seconds: float,
+    max_backoff_seconds: float,
+    jitter: float,
+    rng: random.Random,
+    retry_after: float | None,
+) -> float:
+    """Delay before retry ``index`` (1-based), with jitter and any server-supplied hint.
+
+    Exponential: ``backoff_seconds * 2 ** (index - 1)``, capped at ``max_backoff_seconds``, then
+    scaled by a random factor in ``[1 - jitter, 1]`` so a batch of products that hit the same
+    outage does not march back in lockstep. A ``Retry-After`` hint is applied *after* the
+    jitter, so the server's own instruction is honoured in full (capped at the same ceiling).
+    """
+    cap = max(float(max_backoff_seconds), 0.0)
+    delay = min(max(float(backoff_seconds), 0.0) * (2 ** (index - 1)), cap)
+    fraction = min(max(float(jitter), 0.0), 1.0)
+    if fraction and delay > 0:
+        delay *= 1.0 - fraction * rng.random()
+    if retry_after is not None:
+        delay = max(delay, min(max(float(retry_after), 0.0), cap))
+    return max(delay, 0.0)
+
+
+def _run_attempts(
     attempt: Callable[[], ResponseT],
     *,
     max_retries: int,
-    sleep: Callable[[float], None] = time.sleep,
-    backoff_seconds: float = 0.5,
+    backoff_seconds: float,
+    max_backoff_seconds: float,
+    jitter: float,
+    rng: random.Random,
+    sleep: Callable[[float], None],
 ) -> ResponseT:
-    """Call ``attempt`` until it yields a validated response.
-
-    ``attempt`` is expected to raise :class:`VisionSchemaError` (unusable answer) or
-    :class:`VisionProviderError` (transport failure); both are retried, because a model
-    that emits malformed JSON once usually gets it right on the second try. When the
-    budget is exhausted the last error is re-raised so the caller can record it.
-    """
+    """One model's retry loop: ``attempt`` until it answers or the retries are spent."""
     attempts = max(1, max_retries + 1)
     last_error: VisionError | None = None
 
     for index in range(attempts):
         if index:
-            sleep(min(backoff_seconds * (2 ** (index - 1)), 5.0))
+            delay = _backoff_delay(
+                index,
+                backoff_seconds=backoff_seconds,
+                max_backoff_seconds=max_backoff_seconds,
+                jitter=jitter,
+                rng=rng,
+                retry_after=getattr(last_error, "retry_after", None),
+            )
+            logger.warning(
+                "Vision retry %s/%s in %.2fs after %s",
+                index,
+                attempts - 1,
+                delay,
+                getattr(last_error, "code", "VISION_ERROR"),
+            )
+            if delay > 0:
+                sleep(delay)
         try:
             return attempt()
         except VisionError as exc:
@@ -498,11 +620,132 @@ def run_with_retries(
             logger.warning(
                 "Vision attempt %s/%s failed (%s): %s", index + 1, attempts, exc.code, exc
             )
+            if isinstance(exc, VisionProviderError) and not exc.retryable:
+                logger.warning(
+                    "Vision provider answered HTTP %s; a permanent failure is not retried",
+                    exc.status_code,
+                )
+                break
 
     assert last_error is not None  # the loop always runs at least once
     # Let callers report how many provider calls a failure actually cost (budget/telemetry).
-    last_error.attempts = index + 1  # type: ignore[attr-defined]
+    last_error.attempts = index + 1
     raise last_error
+
+
+def _may_fall_back(exc: VisionError) -> bool:
+    """Only ``429``/``503`` justify another model; anything else would fail the same way."""
+    return isinstance(exc, VisionProviderError) and exc.status_code in FALLBACK_STATUS_CODES
+
+
+def _counting_attempt(
+    attempt: Callable[[], ResponseT], calls: list[int]
+) -> Callable[[], ResponseT]:
+    """Stamp each answer with the running attempt number: every attempt is a metered call."""
+
+    def counted() -> ResponseT:
+        calls[0] += 1
+        return replace(attempt(), attempts=calls[0])
+
+    return counted
+
+
+def _model_attempt(
+    attempt_for_model: Callable[[str], ResponseT], model: str, calls: list[int]
+) -> Callable[[], ResponseT]:
+    """Bind one model to the shared call counter so ``attempts`` counts every metered call."""
+    return _counting_attempt(lambda: attempt_for_model(model), calls)
+
+
+def run_with_resilience(
+    attempt_for_model: Callable[[str], ResponseT],
+    *,
+    models: Sequence[str],
+    max_retries: int,
+    fallback_max_retries: int = 0,
+    backoff_seconds: float = 2.0,
+    max_backoff_seconds: float = MAX_BACKOFF_SECONDS,
+    jitter: float = 0.5,
+    sleep: Callable[[float], None] = time.sleep,
+    rng: random.Random | None = None,
+) -> ResponseT:
+    """Call ``attempt_for_model`` until one model yields a validated response.
+
+    ``models`` is the try order: the first entry is the primary model, any later entry is a
+    fallback that is only reached when the previous model spent its retries on a **transient**
+    failure (``429``/``503`` — see :data:`FALLBACK_STATUS_CODES`). A schema error or a
+    permanent HTTP status never moves to another model: a different model would fail the same
+    way, or worse, paper over a misconfigured request.
+
+    Every attempt is a metered, billable call, so ``attempts`` on the returned response (or on
+    the raised error) counts all calls across all models and the daily budget stays honest.
+    """
+    names: list[str] = []
+    for name in models:
+        cleaned = (name or "").strip()
+        if cleaned and cleaned not in names:
+            names.append(cleaned)
+    if not names:
+        raise ValueError("run_with_resilience needs at least one model name.")
+
+    random_source = rng or random.Random()
+    calls = [0]
+
+    for position, model in enumerate(names):
+        try:
+            return _run_attempts(
+                _model_attempt(attempt_for_model, model, calls),
+                max_retries=max_retries if position == 0 else fallback_max_retries,
+                backoff_seconds=backoff_seconds,
+                max_backoff_seconds=max_backoff_seconds,
+                jitter=jitter,
+                rng=random_source,
+                sleep=sleep,
+            )
+        except VisionError as exc:
+            exc.attempts = calls[0]
+            next_model = names[position + 1] if position + 1 < len(names) else None
+            if next_model is None or not _may_fall_back(exc):
+                raise
+            logger.warning(
+                "Vision model %s is unavailable (HTTP %s after %s call(s)); falling back to %s",
+                model,
+                getattr(exc, "status_code", None),
+                calls[0],
+                next_model,
+            )
+
+    raise AssertionError("unreachable: the last model always returns or raises")  # pragma: no cover
+
+
+def run_with_retries(
+    attempt: Callable[[], ResponseT],
+    *,
+    max_retries: int,
+    sleep: Callable[[float], None] = time.sleep,
+    backoff_seconds: float = 2.0,
+    max_backoff_seconds: float = MAX_BACKOFF_SECONDS,
+    jitter: float = 0.5,
+    rng: random.Random | None = None,
+) -> ResponseT:
+    """Call ``attempt`` until it yields a validated response (one model, no fallback).
+
+    ``attempt`` is expected to raise :class:`VisionSchemaError` (unusable answer) or
+    :class:`VisionProviderError` (transport failure); both are retried, because a model
+    that emits malformed JSON once usually gets it right on the second try. A provider error
+    carrying a permanent HTTP status (:attr:`VisionProviderError.retryable` is ``False``) is
+    raised at once, without sleeping. When the retries are spent the last error is re-raised
+    so the caller can record it. :func:`run_with_resilience` is the model-aware superset.
+    """
+    return _run_attempts(
+        _counting_attempt(attempt, [0]),
+        max_retries=max_retries,
+        backoff_seconds=backoff_seconds,
+        max_backoff_seconds=max_backoff_seconds,
+        jitter=jitter,
+        rng=rng or random.Random(),
+        sleep=sleep,
+    )
 
 
 def summarise_images(images: Sequence[ImageInput]) -> list[int]:
@@ -513,8 +756,11 @@ def summarise_images(images: Sequence[ImageInput]) -> list[int]:
 __all__ = [
     "DESCRIPTION_HARD_LIMIT",
     "DEVELOPER_API_UNSUPPORTED_SCHEMA_KEYWORDS",
+    "FALLBACK_STATUS_CODES",
     "ITEM_SPECIFICS_LIMIT",
     "ITEM_SPECIFICS_SCHEMA",
+    "MAX_BACKOFF_SECONDS",
+    "RETRYABLE_STATUS_CODES",
     "AspectFillResponse",
     "AspectFillResult",
     "AspectHint",
@@ -529,9 +775,12 @@ __all__ = [
     "VisionResponse",
     "VisionResult",
     "VisionSchemaError",
+    "model_attempt_order",
     "parse_aspect_fill_result",
     "parse_vision_result",
     "prepare_response_schema",
+    "retry_after_seconds",
+    "run_with_resilience",
     "run_with_retries",
     "sanitise_response_schema",
     "strip_code_fence",

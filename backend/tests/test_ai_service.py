@@ -203,6 +203,57 @@ def test_schema_violation_is_retried_then_succeeds(client, inbox: Path) -> None:
     assert outcome.generation.error_code is None
 
 
+def test_transient_503_is_retried_then_succeeds(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    flaky = FakeVisionProvider(get_settings(), transient_attempts=2)
+
+    outcome = generate(seeded.product_id, provider=flaky)
+
+    assert outcome.succeeded is True
+    assert outcome.provider_calls == 3
+    assert outcome.generation.model == flaky.default_model
+    assert outcome.generation.error_code is None
+
+
+def test_fallback_model_takes_over_when_the_primary_keeps_answering_503(
+    client, inbox: Path
+) -> None:
+    seeded = seed_product(client, inbox)
+    settings = get_settings().model_copy(
+        update={"gemini_fallback_model": "fake-fallback", "gemini_fallback_max_retries": 1}
+    )
+    # 3 primary attempts (1 + GEMINI_MAX_RETRIES), then the fallback's first attempt fails too.
+    flaky = FakeVisionProvider(settings, transient_attempts=4)
+
+    outcome = generate(seeded.product_id, provider=flaky, settings=settings)
+
+    assert outcome.succeeded is True
+    assert outcome.provider_calls == 5
+    assert outcome.generation.model == "fake-fallback"
+    assert outcome.generation.error_code is None
+    assert flaky.calls == 5
+
+
+def test_a_fallback_model_that_also_fails_records_every_paid_attempt(
+    client, inbox: Path
+) -> None:
+    seeded = seed_product(client, inbox)
+    settings = get_settings().model_copy(
+        update={"gemini_fallback_model": "fake-fallback", "gemini_fallback_max_retries": 1}
+    )
+    failing = FakeVisionProvider(settings, transient_attempts=99)
+
+    outcome = generate(seeded.product_id, provider=failing, settings=settings)
+
+    assert outcome.succeeded is False
+    assert outcome.generation.status is AiGenerationStatus.ERROR
+    assert outcome.generation.error_code == "VISION_PROVIDER_ERROR"
+    # 1 + GEMINI_MAX_RETRIES on the primary, 1 + GEMINI_FALLBACK_MAX_RETRIES on the fallback.
+    assert outcome.provider_calls == (settings.gemini_max_retries + 1) + (
+        settings.gemini_fallback_max_retries + 1
+    )
+
+
 def test_budget_guard_blocks_the_next_call(client, inbox: Path) -> None:
     seeded = seed_product(client, inbox)
     limited = get_settings().model_copy(update={"gemini_daily_call_budget": 1})

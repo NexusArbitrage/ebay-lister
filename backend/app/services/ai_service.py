@@ -666,9 +666,8 @@ def fill_missing_aspects(
     try:
         response = provider.generate_aspects(request)
     except VisionError as exc:
-        generation.aux_provider_calls = int(generation.aux_provider_calls or 0) + int(
-            getattr(exc, "attempts", 1)
-        )
+        # ``attempts`` counts every metered call the provider made, retries included.
+        generation.aux_provider_calls = int(generation.aux_provider_calls or 0) + int(exc.attempts)
         db.flush()
         warnings.append(
             f"Aspect auto-fill failed ({exc}); required item specifics may still be missing."
@@ -796,6 +795,10 @@ def generate_for_product(
         temperature=settings.gemini_temperature,
     )
 
+    # One call: the provider's retry/backoff/fallback loop lives in
+    # ``app.services.vision.base.run_with_resilience`` (so a retry reuses *this* prompt and
+    # schema). ``response.attempts`` / ``exc.attempts`` is the metered call count across every
+    # attempt and every model, which is what the budget and provider_calls report.
     try:
         response = provider.generate(request)
     except VisionError as exc:
@@ -804,7 +807,7 @@ def generate_for_product(
             generation=generation,
             product=product,
             cached=False,
-            provider_calls=int(getattr(exc, "attempts", 1)),
+            provider_calls=int(exc.attempts),
         )
 
     result = enforce_listing_rules(

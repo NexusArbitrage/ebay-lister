@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import replace
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from app.core.config import Settings, get_settings
 from app.services.vision.base import (
@@ -23,10 +23,13 @@ from app.services.vision.base import (
     VisionProviderError,
     VisionRequest,
     VisionResponse,
+    model_attempt_order,
     parse_aspect_fill_result,
     parse_vision_result,
-    run_with_retries,
+    run_with_resilience,
 )
+
+_ResponseT = TypeVar("_ResponseT", VisionResponse, AspectFillResponse)
 
 #: What the fake "sees" when no payload override is supplied. Deliberately naive copy so
 #: that :func:`~app.services.vision.prompts.enforce_listing_rules` has work to do in tests.
@@ -71,8 +74,11 @@ DEFAULT_ASPECT_FILL_PAYLOAD: dict[str, Any] = {
 class FakeVisionProvider(VisionProvider):
     """A provider that answers from :data:`DEFAULT_PAYLOAD`.
 
-    ``invalid_attempts`` / ``error_attempts`` make the first N calls fail in a specific
-    way, which is how the retry and ``status=ERROR`` paths are tested offline.
+    ``transient_attempts`` / ``error_attempts`` / ``invalid_attempts`` make the first N calls
+    fail in a specific way, which is how the retry, fallback and ``status=ERROR`` paths are
+    tested offline: a transient failure carries HTTP ``503`` (retried, and the trigger for the
+    fallback model), an error is a transport failure with no status, and an invalid answer is
+    prose instead of JSON.
     """
 
     name = "fake"
@@ -85,7 +91,9 @@ class FakeVisionProvider(VisionProvider):
         aspect_payload: dict[str, Any] | None = None,
         invalid_attempts: int = 0,
         error_attempts: int = 0,
+        transient_attempts: int = 0,
         aspect_error_attempts: int = 0,
+        aspect_transient_attempts: int = 0,
         latency_ms: int = 12,
     ) -> None:
         self._settings = settings or get_settings()
@@ -93,7 +101,9 @@ class FakeVisionProvider(VisionProvider):
         self._aspect_payload = aspect_payload or DEFAULT_ASPECT_FILL_PAYLOAD
         self.invalid_attempts = invalid_attempts
         self.error_attempts = error_attempts
+        self.transient_attempts = transient_attempts
         self.aspect_error_attempts = aspect_error_attempts
+        self.aspect_transient_attempts = aspect_transient_attempts
         self.latency_ms = latency_ms
         self.calls = 0
         self.aspect_calls = 0
@@ -108,27 +118,23 @@ class FakeVisionProvider(VisionProvider):
         self.aspect_calls = 0
 
     def generate(self, request: VisionRequest) -> VisionResponse:
-        attempts = 0
-
-        def attempt() -> VisionResponse:
-            nonlocal attempts
-            attempts += 1
-            return replace(self._attempt(request), attempts=attempts)
-
-        return run_with_retries(
-            attempt,
-            max_retries=self._settings.gemini_max_retries,
-            sleep=lambda _seconds: None,
+        return self._resilient(
+            lambda model: self._attempt(request, model),
+            models=self._models_for(request),
         )
 
-    def _attempt(self, request: VisionRequest) -> VisionResponse:
+    def _attempt(self, request: VisionRequest, model: str) -> VisionResponse:
         self.calls += 1
         started = time.perf_counter()
 
-        if self.calls <= self.error_attempts:
+        if self.calls <= self.transient_attempts:
+            raise VisionProviderError(
+                f"Fake 503 UNAVAILABLE (attempt {self.calls}).", status_code=503
+            )
+        if self.calls <= self.transient_attempts + self.error_attempts:
             raise VisionProviderError(f"Fake transport failure (attempt {self.calls}).")
 
-        if self.calls <= self.error_attempts + self.invalid_attempts:
+        if self.calls <= self.transient_attempts + self.error_attempts + self.invalid_attempts:
             raw = "Sure! Here is the listing you asked for, in prose rather than JSON."
         else:
             raw = json.dumps(self._payload)
@@ -139,7 +145,7 @@ class FakeVisionProvider(VisionProvider):
             result=result,
             raw_response=raw,
             latency_ms=elapsed_ms,
-            model=request.model or self.default_model,
+            model=model,
             provider=self.name,
             input_tokens=len(request.user_prompt) // 4 + 258 * max(len(request.images), 1),
             output_tokens=len(raw) // 4,
@@ -147,23 +153,20 @@ class FakeVisionProvider(VisionProvider):
 
     # -- text-only aspect fill (Session B) ------------------------------- #
     def generate_aspects(self, request: VisionRequest) -> AspectFillResponse:
-        attempts = 0
-
-        def attempt() -> AspectFillResponse:
-            nonlocal attempts
-            attempts += 1
-            return replace(self._aspect_attempt(request), attempts=attempts)
-
-        return run_with_retries(
-            attempt,
-            max_retries=self._settings.gemini_max_retries,
-            sleep=lambda _seconds: None,
+        return self._resilient(
+            lambda model: self._aspect_attempt(request, model),
+            models=self._models_for(request),
         )
 
-    def _aspect_attempt(self, request: VisionRequest) -> AspectFillResponse:
+    def _aspect_attempt(self, request: VisionRequest, model: str) -> AspectFillResponse:
         self.aspect_calls += 1
         started = time.perf_counter()
-        if self.aspect_calls <= self.aspect_error_attempts:
+        if self.aspect_calls <= self.aspect_transient_attempts:
+            raise VisionProviderError(
+                f"Fake aspect-fill 503 UNAVAILABLE (attempt {self.aspect_calls}).",
+                status_code=503,
+            )
+        if self.aspect_calls <= self.aspect_transient_attempts + self.aspect_error_attempts:
             raise VisionProviderError(
                 f"Fake aspect-fill transport failure (attempt {self.aspect_calls})."
             )
@@ -174,10 +177,32 @@ class FakeVisionProvider(VisionProvider):
             result=result,
             raw_response=raw,
             latency_ms=elapsed_ms,
-            model=request.model or self.default_model,
+            model=model,
             provider=self.name,
             input_tokens=len(request.user_prompt) // 4,
             output_tokens=len(raw) // 4,
+        )
+
+    # -- shared retry plumbing ------------------------------------------- #
+    def _models_for(self, request: VisionRequest) -> list[str]:
+        """Try order: the requested (or default) model, then ``GEMINI_FALLBACK_MODEL``."""
+        return model_attempt_order(
+            request.model or self.default_model, self._settings.gemini_fallback_model
+        )
+
+    def _resilient(
+        self, attempt_for_model: Callable[[str], _ResponseT], *, models: list[str]
+    ) -> _ResponseT:
+        """The production retry policy, minus the wall-clock wait (offline tests never sleep)."""
+        return run_with_resilience(
+            attempt_for_model,
+            models=models,
+            max_retries=self._settings.gemini_max_retries,
+            fallback_max_retries=self._settings.gemini_fallback_max_retries,
+            backoff_seconds=self._settings.gemini_retry_backoff_seconds,
+            max_backoff_seconds=self._settings.gemini_retry_max_backoff_seconds,
+            jitter=self._settings.gemini_retry_jitter,
+            sleep=lambda _seconds: None,
         )
 
 

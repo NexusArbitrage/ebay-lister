@@ -168,7 +168,7 @@ data/
 |---|---|---|
 | GET | `/api/v1/products` | filter `status`, `q`, `storage_bin` (exact, trimmed/upper-cased), `has_bin` (`false` = unassigned), `has_ai`, `sort`, paginate (archived hidden unless asked for) |
 | GET | `/api/v1/products/{product_id}` | full draft: every column + ordered photos + excluded photos + latest AI attempt |
-| PATCH | `/api/v1/products/{product_id}` | partial edit (`title`, `description`, `brand`, `product_code`, taxonomy, `item_specifics`, price, condition, `storage_bin`, `ad_rate_pct`, `notes`); `notes` (Notes for AI) is editable on DRAFT/APPROVED/PUBLISH_FAILED only, a real change after that is `409 PRODUCT_NOTES_LOCKED`; sending `category_id` marks `category_source="manual"`; `ad_rate_pct` is validated locally (blank / `0` / `2.0–100.0`, one decimal) → `422 AD_RATE_OUT_OF_RANGE` with `details.fields` |
+| PATCH | `/api/v1/products/{product_id}` | partial edit (`title`, `description`, `brand`, `product_code`, taxonomy, `item_specifics`, price, condition, `storage_bin`, `ad_rate_pct`, `notes`); `notes` (Notes for AI) is editable on DRAFT/APPROVED/PUBLISH_FAILED only, a real change after that is `409 PRODUCT_NOTES_LOCKED`; sending `category_id` marks `category_source="manual"`; `ad_rate_pct` is validated locally (blank / `0` / `2.0–100.0`, one decimal) → `422 AD_RATE_OUT_OF_RANGE` with `details.fields`; a metadata-only patch is not a copy edit, so a draft with no description yet still accepts it (the description is required only when a patch writes it — see the copy guardrails below) |
 | POST | `/api/v1/products/{product_id}/category` | chip swap / manual leaf set: `{category_id, category_name?, category_path?}` → marks the category `manual`, filters specifics to the new leaf + Brand/MPN, warms aspects/conditions (≤ 1 call each, non-fatal `warnings`), maps the condition; `409 PRODUCT_CATEGORY_LOCKED` (publishing/published/sold/ended/archived), `422 CATEGORY_NOT_LEAF` |
 | GET | `/api/v1/products/missing-ai/ids` | every DRAFT product with no AI copy, across all pages and ignoring search/bin filters → `{product_ids, total, sku_by_id}` (the backlog button's selection) |
 | GET | `/api/v1/products/bins` | distinct storage bins, canonicalised (`UPPER(TRIM(storage_bin))`) and in natural shelf order (`A-2` before `A-10`) |
@@ -404,6 +404,10 @@ written twice and the model's raw JSON is always kept for auditing (`raw_respons
   at approval/publish time. Manual edits are never silently rewritten: `PATCH /products/{id}`,
   `PATCH /inventory/{id}` and approval return a field-mapped `422 LISTING_COPY_INVALID` naming
   the offending term, while the product-code footer is auto-synced because it is derived data.
+  The one rule that is scoped to the write is the empty description: “A description is
+  required.” fires only when the patch itself sets or clears `description` (approval and
+  publishing keep it unconditionally), so a notes or bin edit on a draft that has no copy yet
+  still saves.
 * **v2 copy contract (UK, plain text).** The active prompt (`v2`) asks for titles of 72–80
   characters (hard cap 80) in a UK slot order, British English throughout, no ALL CAPS or
   symbols, and descriptions of 120–220 words as plain text with 4–7 `- ` bullets. Model output
@@ -421,9 +425,15 @@ written twice and the model's raw JSON is always kept for auditing (`raw_respons
   version and the SEO rules all feed the hash. Re-generating an unchanged product returns the
   stored draft with `cached: true` and costs no call; `{"force": true}` always rerolls, and
   editing a rule invalidates the cache because the rules are part of the hash.
-* **Failures are data.** A provider error or a non-JSON reply is retried
-  (`GEMINI_MAX_RETRIES`), then recorded as a `status=ERROR` generation with an `error_code`
-  — it never becomes an HTTP error, and a failed draft is never cached or applied.
+* **Failures are data.** A provider error or a non-JSON reply is retried with exponential
+  backoff and jitter (`GEMINI_MAX_RETRIES`, `GEMINI_RETRY_BACKOFF_SECONDS`,
+  `GEMINI_RETRY_MAX_BACKOFF_SECONDS`, `GEMINI_RETRY_JITTER`), honouring a `Retry-After` hint;
+  a permanent HTTP status (`400`/`401`/`403`) is not retried. `GEMINI_FALLBACK_MODEL`
+  optionally names a second model tried only when the primary is still `503`/`429` after its
+  retries (`GEMINI_FALLBACK_MAX_RETRIES`). Either way the failure is recorded as a
+  `status=ERROR` generation with an `error_code` (`VISION_PROVIDER_ERROR` /
+  `VISION_SCHEMA_INVALID`) — it never becomes an HTTP error, and a failed draft is never
+  cached or applied.
 * **Budget guard.** `GEMINI_DAILY_CALL_BUDGET` counts real attempts for the day; once it is
   spent, generation refuses with `429 AI_BUDGET_EXCEEDED` instead of silently billing.
 * **Bulk jobs.** `POST /ai/jobs` returns `202` immediately and works through the batch in the
@@ -481,9 +491,21 @@ one fully, and approves it for Step 6 to publish. Every call it makes is local.
   confirms it. Editable on `DRAFT`, `APPROVED` and `PUBLISH_FAILED`; read-only after that
   (the API answers `409 PRODUCT_NOTES_LOCKED`). List rows carry a `has_notes` flag so the
   queue can show a `notes` pill without fetching each detail.
+* **A metadata edit never demands a description.** A freshly ingested draft has no title and
+  no description until the AI pass writes them, and both `PATCH {notes}` (the on-blur save
+  above) and `PATCH {storage_bin}` (the inventory put-away) have to work on it. The API
+  therefore raises "A description is required." only when the patch itself writes or clears
+  `description` — which is what the editor's whole-form *Save draft* does, so that button
+  still refuses a blank draft. The rest of the copy guardrails (banned terms, Condition
+  section, packaging promises, condition wording) run on every write, so clearing a note that
+  justified a Condition/Flaw section is still a `422`. Approval and publishing keep the
+  unconditional rule.
 * **AI from the queue.** The editor's *Generate AI / Regenerate* calls
   `POST /products/{id}/generate` (saving unsaved edits first) and the history picker
-  re-applies an older draft. The sidebar's four quick-filter chips ("No AI draft", "Drafts",
+  re-applies an older draft. That pre-AI flush sends **only the fields the operator actually
+  changed** (`dirtyPayloadFromForm`), so the button can complete a draft whose description is
+  still empty instead of tripping the rule above; a flush with nothing to send never leaves
+  the browser. The sidebar's four quick-filter chips ("No AI draft", "Drafts",
   "Ready to publish", "Everything") narrow the list, and each row has a checkbox feeding the
   sticky **batch action bar**: generate/regenerate AI, apply one postage preset, approve
   drafts, and a dry-run or live publish. Batch postage and approve call the routes above and
