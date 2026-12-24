@@ -120,6 +120,36 @@ export function payloadFromForm(form: ListingForm): ProductUpdatePayload {
 }
 
 /**
+ * The `PATCH` body for a flush that must not touch what the operator did not edit.
+ *
+ * `payloadFromForm` sends the whole form on purpose ("make the draft look like this"), but the
+ * pre-AI flush runs *before* the description exists: sending `description: null` for a
+ * brand-new draft is refused by the "a description is required" rule. Keep only the keys whose
+ * normalised value differs — comparing the two *payloads* (not raw form fields) so trimming and
+ * `emptyToNull` can never make the two builders disagree — and an untouched draft flushes to
+ * `{}`, which the caller skips entirely.
+ */
+export function dirtyPayloadFromForm(
+  product: ProductDetail,
+  form: ListingForm,
+): ProductUpdatePayload {
+  const saved = payloadFromForm(formFromProduct(product));
+  const payload = payloadFromForm(form);
+  for (const key of Object.keys(payload) as (keyof ProductUpdatePayload)[]) {
+    if (sameValue(saved[key], payload[key])) delete payload[key];
+  }
+  return payload;
+}
+
+/** Aspect maps compare by content; every other field is a primitive or `null`. */
+function sameValue(left: unknown, right: unknown): boolean {
+  if (typeof left === "object" || typeof right === "object") {
+    return JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
+  }
+  return left === right;
+}
+
+/**
  * Merge a category chip swap (`POST /products/{id}/category`) into the open form.
  *
  * Only the taxonomy-coupled fields change — category, condition and item specifics — so any

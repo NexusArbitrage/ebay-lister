@@ -53,6 +53,7 @@ import { BatchResultPanel } from "../components/review/BatchResultPanel";
 import { QueueSidebar, type QuickFilter } from "../components/review/QueueSidebar";
 import { usePostagePresets } from "../components/review/usePostagePresets";
 import {
+  dirtyPayloadFromForm,
   formFromProduct,
   isDirty,
   mergeCategoryIntoForm,
@@ -363,31 +364,44 @@ export function ReviewQueuePage() {
 
   const dirty = detail !== null && form !== null && isDirty(detail, form);
 
-  /** Persist the form; returns the refreshed draft, or `null` when the save failed. */
-  const save = useCallback(async (): Promise<ProductDetail | null> => {
-    if (!detail || !form) return null;
-    if (!isDirty(detail, form)) return detail;
-    setSaving(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const updated = await productApi.update(detail.id, payloadFromForm(form));
-      setDetail(updated);
-      setForm(formFromProduct(updated));
-      setFieldErrors({});
-      setNotesSavedFor(null);
-      setNotice("Draft saved.");
-      await refreshList();
-      refreshBins();
-      return updated;
-    } catch (caught) {
-      setFieldErrors(fieldErrorsFrom(caught));
-      setError(describeError(caught));
-      return null;
-    } finally {
-      setSaving(false);
-    }
-  }, [detail, form, refreshBins, refreshList]);
+  /**
+   * Persist the form; returns the refreshed draft, or `null` when the save failed.
+   *
+   * `onlyChanged` is for the pre-AI flush: it sends just the fields the operator edited, so a
+   * draft whose description is still empty is not refused by the "a description is required"
+   * rule — the AI pass is what fills it. A flush with nothing to send never leaves the browser.
+   */
+  const save = useCallback(
+    async (options?: { onlyChanged?: boolean }): Promise<ProductDetail | null> => {
+      if (!detail || !form) return null;
+      if (!isDirty(detail, form)) return detail;
+      const payload = options?.onlyChanged
+        ? dirtyPayloadFromForm(detail, form)
+        : payloadFromForm(form);
+      if (Object.keys(payload).length === 0) return detail;
+      setSaving(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const updated = await productApi.update(detail.id, payload);
+        setDetail(updated);
+        setForm(formFromProduct(updated));
+        setFieldErrors({});
+        setNotesSavedFor(null);
+        setNotice("Draft saved.");
+        await refreshList();
+        refreshBins();
+        return updated;
+      } catch (caught) {
+        setFieldErrors(fieldErrorsFrom(caught));
+        setError(describeError(caught));
+        return null;
+      } finally {
+        setSaving(false);
+      }
+    },
+    [detail, form, refreshBins, refreshList],
+  );
 
   /**
    * Save "Notes for AI" alone, on blur.
@@ -494,7 +508,10 @@ export function ReviewQueuePage() {
       setWarnings([]);
       try {
         if (dirty) {
-          const saved = await save();
+          // Flush what the operator actually edited (notes, price, title…) and nothing else:
+          // the AI pass is what fills an empty description, so a whole-form save here would
+          // reject the very draft the button exists to complete.
+          const saved = await save({ onlyChanged: true });
           if (!saved) return;
         }
         const result = await productApi.generate(detail.id, force);

@@ -701,8 +701,16 @@ def listing_copy_errors(
     notes: str | None,
     product_code: str | None = None,
     require_product_code_footer: bool = False,
+    require_description: bool = True,
 ) -> dict[str, str]:
-    """``{field: message}`` for copy a human edit must fix before it can be saved/approved."""
+    """``{field: message}`` for copy a human edit must fix before it can be saved/approved.
+
+    ``require_description=False`` is for a partial edit that does not write the description
+    (notes, bin, cost…): a draft that has never carried copy stays saveable for its metadata.
+    Approve and publishing keep the default and still demand a description. The rest of the
+    record is validated either way, so a banned term or an unjustified Condition section is
+    still refused on a metadata-only save.
+    """
     rules = normalise_seo_rules(dict(seo_rules))
     banned = _banned_pattern(effective_banned_words(rules))
     errors: dict[str, str] = {}
@@ -712,7 +720,8 @@ def listing_copy_errors(
         _merge_message(errors, "title", MSG_BANNED.format(term=term, label="title"))
 
     if not (description or "").strip():
-        errors["description"] = MSG_DESCRIPTION_MISSING
+        if require_description:
+            errors["description"] = MSG_DESCRIPTION_MISSING
     else:
         term = _first_match(banned, description)
         if term is not None:

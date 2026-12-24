@@ -384,6 +384,10 @@ def update_product(db: Session, product_id: int, patch: ProductUpdate) -> Produc
     claim, packaging promise or unjustified Condition section is a field-mapped ``422``, not a
     silent rewrite. The bare product-code footer is the one exception — it is kept in sync
     automatically because it is derived data, not the operator's prose.
+
+    An *empty* description is refused only when the patch writes the description: a notes,
+    bin or cost edit on a draft that has no copy yet is applied untouched, because the draft
+    is still waiting for the AI pass (or the operator) to write one.
     """
     product = get_product(db, product_id)
     changes = patch.changes()
@@ -430,6 +434,11 @@ def update_product(db: Session, product_id: int, patch: ProductUpdate) -> Produc
         item_specifics=changes.get("item_specifics", product.item_specifics),
         seo_rules=rules,
         notes=changes["notes"] if "notes" in changes else product.notes,
+        # A notes/bin/cost PATCH never touches the prose: the "a description is required" rule
+        # belongs to the write that sets or clears the description (the editor's Save sends the
+        # whole form), to Approve and to publishing. A brand-new draft stays saveable for its
+        # metadata so "Generate AI" can fill the copy it does not have yet.
+        require_description="description" in changes,
     )
     if errors:
         raise ValidationAppError(

@@ -13,9 +13,10 @@ from pathlib import Path
 from app.db.enums import ProductStatus
 from app.models.ebay import EbayCategory
 from app.models.product import Product
-from app.services import approval_service
+from app.services import approval_service, listing_rules
 from sqlalchemy.orm import Session
 
+from ai_factory import seed_product
 from photo_factory import write_photo
 from product_factory import (
     DEFAULT_PRICE_CENTS,
@@ -472,6 +473,82 @@ def test_manual_copy_guardrails_return_field_mapped_errors(client, inbox: Path) 
     body = detail(client, seeded.product_id)
     assert body["title"] == "Vintage 1994 Band Graphic T-Shirt"
     assert "Black cotton band tee" in body["description"]
+
+
+def test_non_copy_edits_do_not_demand_a_description(client, inbox: Path) -> None:
+    """A draft with no copy yet still takes its metadata.
+
+    ``PATCH {notes}`` is the review editor's on-blur "Notes for AI" save and the flush behind
+    *Generate AI* — the button that exists to write the missing description. ``PATCH
+    {storage_bin}`` is the inventory page's put-away. Neither one writes prose, so neither one
+    may be refused by the "a description is required" rule.
+    """
+    blank = seed_product(client, inbox)  # ingested and nothing typed yet: no title, no description
+
+    notes = client.patch(
+        f"{PRODUCTS}/{blank.product_id}", json={"notes": "sleeve print is cracked"}
+    )
+    assert notes.status_code == 200, notes.text
+    assert notes.json()["notes"] == "sleeve print is cracked"
+
+    binned = client.patch(f"{PRODUCTS}/{blank.product_id}", json={"storage_bin": "BIN-A1"})
+    assert binned.status_code == 200, binned.text
+    assert binned.json()["storage_bin"] == "BIN-A1"
+
+    body = detail(client, blank.product_id)
+    assert body["notes"] == "sleeve print is cracked"
+    assert body["storage_bin"] == "BIN-A1"
+    assert body["description"] is None  # the copy is still the AI pass's job
+    assert body["status"] == "DRAFT"
+
+
+def test_a_blank_description_is_still_refused_when_the_save_touches_it(
+    client, inbox: Path
+) -> None:
+    """The editor's *Save draft* sends the whole form, so it is still a field-mapped 422."""
+    blank = seed_product(client, inbox)
+
+    response = client.patch(
+        f"{PRODUCTS}/{blank.product_id}",
+        json={"title": "Typed title", "description": None, "notes": "typo fixed"},
+    )
+
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "LISTING_COPY_INVALID"
+    assert error["details"]["fields"] == {
+        "description": listing_rules.MSG_DESCRIPTION_MISSING
+    }
+    # Nothing from the refused save reached the row, notes included.
+    stored = detail(client, blank.product_id)
+    assert stored["title"] is None
+    assert stored["notes"] is None
+
+
+def test_a_metadata_only_patch_still_validates_the_stored_copy(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """Relaxing the missing-description rule must not relax the rest of the guardrails.
+
+    Clearing the note that justified a Condition/Flaw section is refused even though the patch
+    never mentions the description: the stored copy would become unpublishable.
+    """
+    seeded = make_product(client, inbox, notes="light stain on the front hem")
+    product = db_session.get(Product, seeded.product_id)
+    assert product is not None
+    product.description = "Black tee.\n\nCondition: Excellent\n\nClean throughout."
+    db_session.commit()
+
+    response = client.patch(
+        f"{PRODUCTS}/{seeded.product_id}", json={"notes": "washed once and stored flat"}
+    )
+
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "LISTING_COPY_INVALID"
+    assert listing_rules.MSG_SECTION in error["details"]["fields"]["description"]
+    assert detail(client, seeded.product_id)["notes"] == "light stain on the front hem"
+
 
 
 def test_manual_product_code_changes_keep_the_bare_footer_in_sync(client, inbox: Path) -> None:
