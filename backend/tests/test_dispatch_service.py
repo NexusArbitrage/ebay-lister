@@ -39,6 +39,8 @@ from app.services import dispatch_service
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ebay_factory import ship_to_contact
+
 MARKETPLACE = "EBAY_US"
 ORDERED_AT = datetime(2026, 12, 1, 9, 30, tzinfo=UTC)
 
@@ -111,15 +113,10 @@ def _labelled_order(
         shipment["shippedDate"] = shipped_at.isoformat().replace("+00:00", "Z")
     order["shipments"] = [shipment]
     if buyer is not None or postcode is not None:
-        ship_to: dict = {}
-        if buyer is not None:
-            ship_to["fullName"] = buyer
-        if postcode is not None:
-            ship_to["postalCode"] = postcode
         order["fulfillmentStartInstructions"] = [
             {
                 "fulfillmentInstructionsType": "SHIP_TO",
-                "shippingStep": {"shipTo": ship_to},
+                "shippingStep": {"shipTo": ship_to_contact(buyer, postcode)},
             }
         ]
     return order

@@ -180,6 +180,31 @@ def campaign_row(
     }
 
 
+def ship_to_contact(
+    full_name: str | None = "A Buyer",
+    postcode: str | None = "SW1A 1AA",
+    **address: Any,
+) -> dict[str, Any]:
+    """One ``shippingStep.shipTo`` shaped like eBay's ``ExtendedContact``.
+
+    ``shipTo`` **is** the ``ExtendedContact``: ``fullName`` sits on it directly, while the
+    postcode lives one level down on the nested ``contactAddress`` (an ``Address``). A fixture
+    that puts ``postalCode`` straight on ``shipTo`` is what hid the postcode from the printed
+    Pick & Pack sheet, so never build one that way — pass ``address`` keywords
+    (``city="London"``) to add the rest of the ``Address``.
+    """
+    contact: dict[str, Any] = {}
+    if full_name is not None:
+        contact["fullName"] = full_name
+    if postcode is not None:
+        contact["postalCode"] = postcode
+    contact.update(address)
+    ship_to: dict[str, Any] = {"contactAddress": contact}
+    if full_name is not None:
+        ship_to["fullName"] = full_name
+    return ship_to
+
+
 def payout_row(
     payout_id: str = "PAYOUT-UK-1",
     *,
@@ -2260,6 +2285,7 @@ __all__ = [
     "sale_transaction",
     "seller_hub_item",
     "seller_hub_offer",
+    "ship_to_contact",
     "signature_created",
     "uk_collision_payout_transactions",
     "uk_collision_payouts",

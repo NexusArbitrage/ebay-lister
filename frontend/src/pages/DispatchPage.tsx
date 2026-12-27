@@ -333,13 +333,19 @@ export function DispatchPage() {
       ) : null}
 
       {error ? (
-        <p className="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+        <p
+          className="mb-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+          data-print="hide"
+        >
           {error}
         </p>
       ) : null}
 
       {queue.truncated ? (
-        <p className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+        <p
+          className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
+          data-print="hide"
+        >
           Showing the first {queue.total} row(s) of the shelf walk — {queue.open_total} row(s)
           are still open. Narrow by channel to see the rest.
         </p>

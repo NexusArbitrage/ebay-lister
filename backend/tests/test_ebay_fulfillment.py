@@ -5,8 +5,10 @@ Two questions are answered here, both from the **same** payload the orders walk 
 * **Is a label bought?** ``orderFulfillmentStatus`` / ``lineItems[].lineItemFulfillmentStatus``
   (``FULFILLED``) plus the inline ``shipments[]`` carrier, tracking number and ``shippedDate``.
   ``FULFILLED`` is a *label*, never a dispatch (migration 0025).
-* **Who is it for?** ``fulfillmentStartInstructions[].shippingStep.shipTo`` — the ``fullName``
-  and ``postalCode`` the printed Pick & Pack sheet puts on the parcel.
+* **Who is it for?** ``fulfillmentStartInstructions[].shippingStep.shipTo`` — an
+  ``ExtendedContact`` whose ``fullName`` sits on it directly and whose ``postalCode`` lives one
+  level down on ``shipTo.contactAddress`` (an ``Address``): what the printed Pick & Pack sheet
+  puts on the parcel.
 
 :func:`get_shipping_fulfillment` is the one opt-in follow-up call; it is exercised against the
 offline fake so a wrong path, a wrong key or a swallowed ``404`` would fail here.
@@ -18,7 +20,7 @@ from datetime import datetime
 
 from app.services.ebay import fulfillment
 
-from ebay_factory import FakeEbay, make_client, make_settings
+from ebay_factory import FakeEbay, make_client, make_settings, ship_to_contact
 
 
 def _order(
@@ -76,11 +78,39 @@ def test_fulfilled_order_is_label_ready_with_its_shipment_details() -> None:
 
 
 def test_the_buyer_and_postcode_come_from_the_ship_to_instruction() -> None:
+    """``fullName`` on ``shipTo`` and the postcode on the nested ``contactAddress``."""
+    lines = fulfillment.sold_line_items(
+        [_order(status="FULFILLED", ship_to=ship_to_contact("A Buyer", "SW1A 1AA"))]
+    )
+
+    assert (lines[0].buyer_name, lines[0].buyer_postcode) == ("A Buyer", "SW1A 1AA")
+
+
+def test_a_flattened_postcode_on_ship_to_is_still_honoured() -> None:
+    """A payload that puts ``postalCode`` straight on ``shipTo`` reads the same, not ``None``."""
     lines = fulfillment.sold_line_items(
         [_order(status="FULFILLED", ship_to={"fullName": "A Buyer", "postalCode": "SW1A 1AA"})]
     )
 
     assert (lines[0].buyer_name, lines[0].buyer_postcode) == ("A Buyer", "SW1A 1AA")
+
+
+def test_a_contact_address_without_a_postcode_yields_no_postcode() -> None:
+    """An address eBay sent half-filled is a missing value, never a guess."""
+    missing = fulfillment.sold_line_items(
+        [
+            _order(
+                status="FULFILLED",
+                ship_to={"fullName": "A Buyer", "contactAddress": {"city": "London"}},
+            )
+        ]
+    )
+    unreadable = fulfillment.sold_line_items(
+        [_order(status="FULFILLED", ship_to={"fullName": "A Buyer", "contactAddress": "nope"})]
+    )
+
+    assert (missing[0].buyer_name, missing[0].buyer_postcode) == ("A Buyer", None)
+    assert (unreadable[0].buyer_name, unreadable[0].buyer_postcode) == ("A Buyer", None)
 
 
 def test_the_ship_to_instruction_wins_over_another_fulfillment_type() -> None:
@@ -89,11 +119,11 @@ def test_the_ship_to_instruction_wins_over_another_fulfillment_type() -> None:
     order["fulfillmentStartInstructions"] = [
         {
             "fulfillmentInstructionsType": "IN_STORE_PICKUP",
-            "shippingStep": {"shipTo": {"fullName": "Shop Collection", "postalCode": "ZZ1 1ZZ"}},
+            "shippingStep": {"shipTo": ship_to_contact("Shop Collection", "ZZ1 1ZZ")},
         },
         {
             "fulfillmentInstructionsType": "SHIP_TO",
-            "shippingStep": {"shipTo": {"fullName": "A Buyer", "postalCode": "SW1A 1AA"}},
+            "shippingStep": {"shipTo": ship_to_contact("A Buyer", "SW1A 1AA")},
         },
     ]
 

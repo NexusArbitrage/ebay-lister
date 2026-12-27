@@ -144,20 +144,35 @@ export function DispatchTable({
   }
 
   return (
-    <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[960px] text-sm">
+    <section
+      className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm print:overflow-visible print:rounded-none print:border-0 print:shadow-none"
+      data-print="sheet"
+    >
+      <div className="overflow-x-auto print:overflow-visible">
+        <table className="w-full min-w-[960px] text-sm print:min-w-0 print:text-xs">
           <thead className="bg-slate-50 text-left text-[11px] uppercase tracking-wide text-slate-500">
             <tr>
-              {/* Print-only tick column: one sheet, no phone needed. */}
-              <th className="hidden px-2 py-2 text-center font-medium print:table-cell">
+              {/* Print-only tick column: one sheet, no phone needed. The print widths below add
+                  up to 100% of the six columns that survive on paper (the action column is
+                  hidden), so the sheet fits one A4 portrait column without clipping. */}
+              <th className="hidden px-2 py-2 text-center font-medium print:table-cell print:w-[9%] print:py-1.5">
                 Done
               </th>
-              <th className="px-4 py-2 font-medium">Parcel / bin</th>
-              <th className="px-3 py-2 font-medium">Pull</th>
-              <th className="px-3 py-2 font-medium">Ship to</th>
-              <th className="px-3 py-2 text-right font-medium">Qty</th>
-              <th className="px-3 py-2 text-right font-medium">Available</th>
+              <th className="px-4 py-2 font-medium print:w-[30%] print:px-2 print:py-1.5">
+                Parcel / bin
+              </th>
+              <th className="px-3 py-2 font-medium print:w-[25%] print:px-2 print:py-1.5">
+                Pull
+              </th>
+              <th className="px-3 py-2 font-medium print:w-[24%] print:px-2 print:py-1.5">
+                Ship to
+              </th>
+              <th className="px-3 py-2 text-right font-medium print:w-[5%] print:px-2 print:py-1.5">
+                Qty
+              </th>
+              <th className="px-3 py-2 text-right font-medium print:w-[7%] print:px-2 print:py-1.5">
+                Available
+              </th>
               <th className="px-3 py-2" data-print="hide" />
             </tr>
           </thead>
@@ -167,7 +182,7 @@ export function DispatchTable({
                 <tr className="border-t border-slate-200 bg-slate-50/80">
                   <td
                     colSpan={7}
-                    className="px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-600"
+                    className="px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-600 print:px-2 print:py-1"
                   >
                     {group.bin ? `Bin ${group.bin}` : "No bin — not put away yet"}
                     <span className="ml-2 font-normal normal-case tracking-normal text-slate-400">
@@ -198,7 +213,7 @@ export function DispatchTable({
           </tbody>
         </table>
       </div>
-      <p className="border-t border-slate-100 px-4 py-2 text-[11px] text-slate-400">
+      <p className="border-t border-slate-100 px-4 py-2 text-[11px] text-slate-400" data-print="hide">
         One row per order and SKU, in shelf-walk order: natural bin order (A-2 before A-10),
         unassigned last, oldest parcel first inside a bin. Available is the product&rsquo;s current
         quantity, so a red number means the shelf cannot cover the pick. A bold count is more than
@@ -240,13 +255,13 @@ function DispatchRow({
       }`}
     >
       {/* Print only: the tick boxes a picker fills in with a pen. */}
-      <td className="hidden px-2 py-2 text-center align-middle text-[11px] leading-5 text-slate-600 print:table-cell">
+      <td className="hidden px-2 py-2 text-center align-middle text-[11px] leading-5 text-slate-600 print:table-cell print:py-1.5">
         <span className="block">☐ Picked</span>
         <span className="block">☐ Packed</span>
       </td>
-      <td className="px-4 py-2">
+      <td className="px-4 py-2 print:px-2 print:py-1.5">
         <div className="flex items-center gap-2">
-          <span className="grid h-11 w-11 shrink-0 place-items-center overflow-hidden rounded-md bg-slate-100 text-[10px] text-slate-400">
+          <span className="grid h-11 w-11 shrink-0 place-items-center overflow-hidden rounded-md bg-slate-100 text-[10px] text-slate-400 print:h-8 print:w-8">
             {row.thumbnail_url ? (
               <img
                 src={absoluteMediaUrl(row.thumbnail_url)}
@@ -278,18 +293,23 @@ function DispatchRow({
                 {STAGE_LABELS[row.stage]}
               </span>
             </div>
-            <p className="mt-0.5 max-w-[180px] truncate font-mono text-[11px] text-slate-600">
+            <p className="mt-0.5 max-w-[180px] truncate font-mono text-[11px] text-slate-600 print:max-w-none print:whitespace-normal print:break-all">
               {row.order_ref}
             </p>
             <p className="text-[11px] text-slate-400">{formatDateTime(row.ordered_at)}</p>
           </div>
         </div>
       </td>
-      <td className="max-w-[260px] px-3 py-2">
-        <p className="truncate text-slate-800" title={row.title ?? row.sku_code}>
+      <td className="max-w-[260px] px-3 py-2 print:px-2 print:py-1.5">
+        <p
+          className="truncate text-slate-800 print:whitespace-normal"
+          title={row.title ?? row.sku_code}
+        >
           {row.title || "Untitled item"}
         </p>
-        <p className="truncate font-mono text-[11px] text-slate-400">{row.sku_code}</p>
+        <p className="truncate font-mono text-[11px] text-slate-400 print:whitespace-normal print:break-all">
+          {row.sku_code}
+        </p>
         <span
           className={`mt-1 inline-block rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ring-1 ring-inset ${
             row.label_ready
@@ -305,9 +325,9 @@ function DispatchRow({
           {row.label_ready ? "Label ready" : "No label"}
         </span>
       </td>
-      <td className="max-w-[240px] px-3 py-2">
+      <td className="max-w-[240px] px-3 py-2 print:px-2 print:py-1.5">
         <p
-          className="truncate text-[12px] font-semibold text-slate-800"
+          className="truncate text-[12px] font-semibold text-slate-800 print:whitespace-normal"
           title={row.buyer_name ?? undefined}
         >
           {row.buyer_name || "—"}
@@ -317,7 +337,8 @@ function DispatchRow({
             </span>
           ) : null}
         </p>
-        <p className="truncate font-mono text-[11px] text-slate-700">
+        {/* On paper the tracking number wraps instead of leaving a clipped "…" tail. */}
+        <p className="truncate font-mono text-[11px] text-slate-700 print:whitespace-normal print:break-all">
           {[row.carrier_name, row.tracking_code].filter(Boolean).join(" · ") || "No carrier yet"}
         </p>
         <p className="text-[11px] text-slate-400">
@@ -338,7 +359,7 @@ function DispatchRow({
         </p>
       </td>
       <td
-        className={`px-3 py-2 text-right text-base font-semibold tabular-nums ${
+        className={`px-3 py-2 text-right text-base font-semibold tabular-nums print:px-2 print:py-1.5 print:text-sm ${
           row.to_pick > 1 ? "text-amber-700" : "text-slate-800"
         }`}
         title={row.to_pick > 1 ? `Pull ${row.to_pick} units from this bin` : undefined}
@@ -352,7 +373,7 @@ function DispatchRow({
         )}
       </td>
       <td
-        className={`px-3 py-2 text-right text-base font-semibold tabular-nums ${
+        className={`px-3 py-2 text-right text-base font-semibold tabular-nums print:px-2 print:py-1.5 print:text-sm ${
           short ? "text-rose-600" : "text-slate-600"
         }`}
         title={short ? `Only ${row.available} on the shelf for ${row.to_pick} to pull` : undefined}

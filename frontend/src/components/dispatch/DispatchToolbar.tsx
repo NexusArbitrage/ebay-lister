@@ -65,8 +65,11 @@ export function DispatchToolbar({
   const ebay = queue.by_channel.EBAY ?? 0;
   const vinted = queue.by_channel.VINTED ?? 0;
   const labelsReady = Math.max(0, queue.total - queue.labels_pending);
+  // Nothing here belongs on paper: the filters, the bulk actions and the print button are all
+  // screen controls. Hiding the whole strip also drops its bottom margin, so the sheet starts
+  // at the print-only heading with no gap above the table.
   return (
-    <section className="mb-4 flex flex-wrap items-center justify-between gap-3">
+    <section className="mb-4 flex flex-wrap items-center justify-between gap-3" data-print="hide">
       <div className="flex flex-wrap items-center gap-2">
         <div
           className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-white p-1"

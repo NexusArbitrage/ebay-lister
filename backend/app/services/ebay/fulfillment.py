@@ -19,8 +19,9 @@ Deliberate details:
   means *the postage is bought*, never *the parcel left*: the caller stores it as
   ``label_purchased_at`` and leaves ``dispatched_at`` to a human.
 * **The buyer the sheet needs is in the same payload.** ``fulfillmentStartInstructions[]`` carries
-  ``shippingStep.shipTo.fullName`` / ``.postalCode``; :func:`sold_line_items` reads them for free
-  so the printed Pick & Pack sheet can name the parcel.
+  ``shippingStep.shipTo.fullName`` and — one level deeper, on the nested ``contactAddress``
+  (an ``Address``) — the ``postalCode``; :func:`sold_line_items` reads them for free so the
+  printed Pick & Pack sheet can name the parcel.
 * **The one follow-up call is opt-in.** :func:`get_shipping_fulfillment` reads
   ``GET /order/{orderId}/shipping_fulfillment`` for the parcels whose order payload carried no
   ``shipments[]``. It is never called from here implicitly: the caller
@@ -118,7 +119,8 @@ class OrderLine:
     parcel: the line that says "sold" also says "the label is bought", which is how a pick row
     ends up *label ready* without anyone tapping it. ``label_purchased_at`` is eBay's
     ``shippedDate`` when the feed sent one (``None`` otherwise — the caller stamps its own
-    moment). ``buyer_name`` / ``buyer_postcode`` are the ``shipTo`` the order carried.
+    moment). ``buyer_name`` / ``buyer_postcode`` are the ``shipTo`` the order carried — the name
+    from ``shipTo.fullName``, the postcode from the nested ``shipTo.contactAddress.postalCode``.
     """
 
     order_id: str
@@ -230,7 +232,8 @@ def _ship_to(order: Mapping[str, Any]) -> tuple[str | None, str | None]:
     eBay sends one instruction per fulfillment type; the ``SHIP_TO`` one is the label's address,
     and when eBay sends exactly one instruction without a type that is the only candidate. Every
     step is optional, so a payload with no instructions yields ``(None, None)`` rather than a
-    guess.
+    guess. The name and the postcode are not stored at the same level — see the note at the
+    bottom of this function.
     """
     instructions = order.get("fulfillmentStartInstructions")
     rows = (
@@ -258,7 +261,17 @@ def _ship_to(order: Mapping[str, Any]) -> tuple[str | None, str | None]:
     ship_to = step.get("shipTo")
     if not isinstance(ship_to, Mapping):
         return None, None
-    return _text(ship_to.get("fullName")), _text(ship_to.get("postalCode"))
+    # eBay sends an ``ExtendedContact``: ``fullName`` sits on ``shipTo`` itself, but the postcode
+    # lives on the nested ``contactAddress`` (an ``Address``) — reading ``shipTo.postalCode``
+    # alone is what printed a blank postcode on the Pick & Pack sheet. A payload that flattens
+    # the address is still honoured, and a missing or unreadable ``contactAddress`` yields
+    # ``None`` rather than a guess.
+    address = ship_to.get("contactAddress")
+    contact = address if isinstance(address, Mapping) else {}
+    return (
+        _text(ship_to.get("fullName")) or _text(contact.get("fullName")),
+        _text(contact.get("postalCode")) or _text(ship_to.get("postalCode")),
+    )
 
 
 def _is_fulfilled(value: Any) -> bool:

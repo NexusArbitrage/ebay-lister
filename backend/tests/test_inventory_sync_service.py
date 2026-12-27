@@ -36,6 +36,7 @@ from ebay_factory import (
     FakeEbay,
     make_client,
     make_settings,
+    ship_to_contact,
 )
 
 MARKETPLACE = "EBAY_US"
@@ -513,9 +514,14 @@ def _fulfilled_order(
     sku: str = "SKU-0001",
     *,
     shipments: list[dict[str, Any]] | None = None,
-    ship_to: dict[str, str] | None = None,
+    ship_to: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """One ``GET /order`` entry eBay reports ``FULFILLED`` (the label is bought)."""
+    """One ``GET /order`` entry eBay reports ``FULFILLED`` (the label is bought).
+
+    ``ship_to`` is the whole ``shippingStep.shipTo`` — build it with
+    :func:`ebay_factory.ship_to_contact` so the postcode sits on ``contactAddress`` the way eBay
+    really sends it.
+    """
     order: dict[str, Any] = {
         "orderId": order_id,
         "orderFulfillmentStatus": "FULFILLED",
@@ -561,7 +567,7 @@ def test_sync_records_a_label_without_dispatching_the_parcel(
         _fulfilled_order(
             "O-SENT",
             shipments=[_inline_shipment()],
-            ship_to={"fullName": "A Buyer", "postalCode": "SW1A 1AA"},
+            ship_to=ship_to_contact("A Buyer", "SW1A 1AA"),
         )
     ]
 

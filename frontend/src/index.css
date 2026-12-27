@@ -56,6 +56,22 @@
     break-inside: avoid;
   }
 
+  /* The on-screen table scrolls sideways inside its own box, which on paper would push the
+     right-hand columns (qty, tracking) past the page edge. The sheet is pinned to the page
+     width with fixed columns whose widths add to 100% (see `DispatchTable`), and a string too
+     long for its cell breaks instead of clipping — a printed tracking number is useless with a
+     "…" tail. */
+  [data-print="sheet"] table {
+    table-layout: fixed;
+    width: 100%;
+    min-width: 0;
+  }
+
+  [data-print="sheet"] th,
+  [data-print="sheet"] td {
+    overflow-wrap: anywhere;
+  }
+
   /* Tailwind's print variants (e.g. `hidden print:table-cell`) are driven by this query too, so
      the print-only tick column and heading need no extra rules here. */
 }
