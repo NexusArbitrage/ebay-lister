@@ -193,8 +193,8 @@ are additive. Each priority is independently shippable and independently testabl
 ## Dispatch Overhaul — Three Phases
 
 The warehouse surface is being rebuilt in three shippable phases. Phase 1 is done; Phase 2 is
-specified and next; Phase 3 is deliberately unscoped until the first two have been used for a
-real week.
+**deferred** (eBay's API does not expose Seller Hub / Simple Delivery label PDFs for automatic
+download); Phase 3 is deliberately unscoped until Phase 1 has been used for a real week.
 
 - [x] **Phase 1 — a label is not a dispatch, and the sheet is the shelf walk.** Decouples eBay's
       label purchase from the physical hand-over, captures the buyer and prints a Pick & Pack
@@ -215,19 +215,24 @@ real week.
       carrier + tracking, Label ready / No label chip, print-only date/count header and
       `☐ Picked / ☐ Packed` column, `thead` repeat + `tr` break-inside rules, `@page` margin), and
       the legacy `/inventory/dispatch` routes, schemas, tests and `DispatchPickList` deleted.
-- [ ] **Phase 2 — Bulk Label PDF Drop:** upload the combined label PDF downloaded from Seller Hub
-      and have the app split it into single-page labels **locally** with `pypdf` (no network
-      call, no eBay purchase route), match each page to a `dispatch_units` row by its tracking
-      number with a postcode + buyer-surname fallback and a SKU fallback for pages whose
-      tracking text was clipped, store the split PDFs locally under the app's labels directory
-      (never R2 — labels are not backups), and give every queue row **Print label** / **Download
-      label** actions. Unmatched pages are reported, never guessed, and a matched page marks the
-      parcel *label ready* exactly as the eBay `FULFILLED` stamp does.
+- [ ] **Phase 2 — Bulk Label PDF Drop — DEFERRED, not being built.** eBay's Sell APIs do not
+      expose Seller Hub / Simple Delivery label PDFs for automatic download: the combined label
+      file only exists inside Seller Hub's own UI, so there is no API surface to build on and the
+      feature would rest on a browser session the API does not grant. What was scoped: upload the
+      combined label PDF downloaded from Seller Hub and have the app split it into single-page
+      labels **locally** with `pypdf` (no network call, no eBay purchase route), match each page to
+      a `dispatch_units` row by its tracking number with a postcode + buyer-surname fallback and a
+      SKU fallback for pages whose tracking text was clipped, store the split PDFs locally under
+      the app's labels directory (never R2 — labels are not backups), and give every queue row
+      **Print label** / **Download label** actions. Unmatched pages are reported, never guessed,
+      and a matched page marks the parcel *label ready* exactly as the eBay `FULFILLED` stamp
+      does. A prototype was built and then reverted (migration `0026` rolled back to `0025`): with
+      no API to reach the file, labels stay label-ready on the Phase 1 `FULFILLED` stamp and are
+      still printed from Seller Hub by hand.
 - [ ] **Phase 3 — hand-over reconciliation (not yet scoped):** confirm each dispatched parcel
-      against the marketplace and the carrier once Phase 1 and Phase 2 have run for a real week —
-      a bulk hand-over manifest, an "unmatched label" report and returns/refund linkage. This
-      phase gets its own scope before it is built; Phase 1 and Phase 2 are what this roadmap
-      commits to today.
+      against the marketplace and the carrier once Phase 1 has run for a real week — a bulk
+      hand-over manifest, an "unmatched label" report and returns/refund linkage. This phase gets
+      its own scope before it is built; Phase 1 is what this roadmap commits to today.
 
 ## Production Cutover Checklist
 
