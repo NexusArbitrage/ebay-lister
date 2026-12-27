@@ -554,6 +554,27 @@ export interface AdRateAssignPayload {
 export type AiGenerationStatus = "PENDING" | "RUNNING" | "SUCCESS" | "ERROR";
 export type AiTrigger = "PIPELINE" | "MANUAL" | "BULK" | "RETRY";
 
+/**
+ * Facts a grounded web lookup verified against the printed model/FCC code (prompt v5).
+ *
+ * Only present when the lookup matched one of the codes read off the label: `null` means the
+ * draft rests on the photos and the notes alone, and the generation's warnings say why.
+ */
+export interface ResolvedFacts {
+  matched: boolean;
+  /** The code that matched — the model number, or the FCC ID after an OCR slip. */
+  matched_code: string | null;
+  product_name: string | null;
+  brand: string | null;
+  generation: string | null;
+  mpn: string | null;
+  specs: Record<string, string>;
+  /** The pages the match rests on (http/https only). */
+  sources: string[];
+  confidence: number;
+  queried_codes: string[];
+}
+
 /** The newest generation attached to `ProductDetail`. */
 export interface AiGenerationSummary {
   id: number;
@@ -563,6 +584,8 @@ export interface AiGenerationSummary {
   model: string;
   prompt_version: string | null;
   latency_ms: number | null;
+  /** Verified facts the draft was written from (`null` when nothing was verified). */
+  resolved_facts?: ResolvedFacts | null;
   error_code: string | null;
   error_message: string | null;
   created_at: string;
@@ -672,7 +695,9 @@ export interface GenerateResponse {
   cached: boolean;
   provider_calls: number;
   succeeded: boolean;
-  /** Non-fatal problems from the grounding pass (eBay unreachable, no suggestions, …). */
+  /** Verified facts the draft was written from (`null` when nothing was verified). */
+  resolved_facts?: ResolvedFacts | null;
+  /** Non-fatal problems (eBay unreachable, no printed code, lookup unmatched, …). */
   warnings: string[];
 }
 

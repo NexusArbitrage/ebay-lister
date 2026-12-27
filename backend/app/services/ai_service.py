@@ -4,16 +4,21 @@ Responsibilities, in the order they happen:
 
 1. **Collect** the usable photos of a product (primary first, capped at
    ``GEMINI_MAX_IMAGES``) and the ``ai/`` copies the ingestion pipeline produced.
-2. **Render** the prompt from the active ``prompt_templates`` row and the live
+2. **Identify and resolve** (prompt v5): transcribe the model / FCC ID printed on the photos,
+   then verify what that code identifies with a grounded web lookup. Both answers are cached
+   (see :mod:`app.services.model_lookup`) and, when verified, become the *verified facts* the
+   draft is written from. Every failure — no label, no match, no grounding, no budget — is a
+   warning, and the draft falls back to the photos and the seller's notes.
+3. **Render** the prompt from the active ``prompt_templates`` row and the live
    ``listing.seo_rules`` (see :mod:`app.services.vision.prompts`).
-3. **Reuse** a previous ``SUCCESS`` generation when nothing that feeds the prompt changed —
-   the SHA-256 input hash covers prompt version, rules, photo order/digests, notes and
-   product code, so ``force`` is only needed to re-roll the creativity.
-4. **Call** the provider (retries live inside the adapter) and **enforce** the rules that
+4. **Reuse** a previous ``SUCCESS`` generation when nothing that feeds the prompt changed —
+   the SHA-256 input hash covers prompt version, rules, photo order/digests, notes, product
+   code and the verified facts, so ``force`` is only needed to re-roll the creativity.
+5. **Call** the provider (retries live inside the adapter) and **enforce** the rules that
    must not be left to the model.
-5. **Persist** the audit trail — ``ai_generations`` keeps the raw response, latency, tokens
-   and either the result or the error — and denormalise the accepted fields onto
-   ``products``.
+6. **Persist** the audit trail — ``ai_generations`` keeps the raw response, latency, tokens,
+   the verified facts and either the result or the error — and denormalise the accepted
+   fields onto ``products``.
 
 The session is never committed here: endpoints (and the job worker) own the transaction.
 """
@@ -39,23 +44,35 @@ from app.db.enums import AiGenerationStatus, AiTrigger, PhotoStatus
 from app.models.ai import AiGeneration
 from app.models.photo import Photo
 from app.models.product import Product
-from app.services import condition_policy, image_service, prompt_service, settings_service
+from app.services import (
+    condition_policy,
+    image_service,
+    model_lookup,
+    prompt_service,
+    settings_service,
+)
 from app.services.ebay import metadata, taxonomy
 from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import EbayError
 from app.services.ebay.factory import get_ebay_client
 from app.services.vision import (
+    IDENTIFY_PROMPT_VERSION,
     AspectHint,
     ImageInput,
     ListingContext,
+    ModelIdentification,
     RenderedPrompt,
+    ResolvedFacts,
     VisionError,
+    VisionGroundingUnsupportedError,
     VisionProvider,
     VisionRequest,
     VisionResult,
     enforce_listing_rules,
     get_vision_provider,
     render_aspect_fill_prompt,
+    render_identify_prompt,
+    render_lookup_prompt,
     render_prompt,
     summarise_images,
 )
@@ -222,6 +239,8 @@ def build_context(
     product: Product,
     photos: Sequence[Photo],
     seo_rules: dict[str, Any],
+    *,
+    resolved_facts: ResolvedFacts | None = None,
 ) -> ListingContext:
     """Assemble the non-photo half of the prompt, including the category's aspect rules."""
     return ListingContext(
@@ -233,6 +252,7 @@ def build_context(
         category_hints=(product.category_name,) if product.category_name else (),
         photo_count=len(photos),
         aspect_hints=aspect_hints_for(db, product),
+        resolved_facts=resolved_facts,
     )
 
 
@@ -245,15 +265,19 @@ def compute_input_hash(
     product_code: str | None,
     aspect_hints: Sequence[AspectHint] = (),
     category_id: str | None = None,
+    resolved_facts: ResolvedFacts | None = None,
 ) -> str:
     """SHA-256 over everything that can change the requested draft.
 
     Editing ``listing.seo_rules``, adding/reordering photos, changing the notes or the product
-    code, picking a category (or its aspect list), or bumping ``PROMPT_VERSION`` all produce
-    a new hash — which is what makes "regenerate" meaningful and the cache safe. Only the
-    aspects' *rules* are hashed (name, required, selection-only, allowed values): the values eBay
-    publishes are what change the prompt, not the moment they were fetched.
+    code, picking a category (or its aspect list), verifying new facts for the printed code, or
+    bumping ``PROMPT_VERSION`` all produce a new hash — which is what makes "regenerate"
+    meaningful and the cache safe. Only the aspects' *rules* are hashed (name, required,
+    selection-only, allowed values): the values eBay publishes are what change the prompt, not
+    the moment they were fetched. Only the *content* of the verified facts is hashed (not the
+    lookup's sources or confidence), so re-proving the same facts cannot invalidate a draft.
     """
+    facts = resolved_facts.model_dump() if resolved_facts and resolved_facts.matched else None
     payload = {
         "prompt_version": prompt_version,
         "seo_rules": seo_rules,
@@ -262,6 +286,18 @@ def compute_input_hash(
         "product_code": (product_code or "").strip(),
         "category_id": (category_id or "").strip(),
         "aspects": [hint.as_dict() for hint in aspect_hints],
+        "facts": (
+            {
+                "product_name": facts["product_name"],
+                "brand": facts["brand"],
+                "generation": facts["generation"],
+                "mpn": facts["mpn"],
+                "matched_code": facts["matched_code"],
+                "specs": facts["specs"],
+            }
+            if facts
+            else None
+        ),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -299,9 +335,10 @@ def list_generations(db: Session, product_id: int) -> list[AiGeneration]:
 def calls_today(db: Session, *, now: datetime | None = None) -> int:
     """Provider calls recorded since 00:00 UTC today (successes and failures).
 
-    Counts one per generation row **plus** ``aux_provider_calls`` — the text-only aspect-fill
-    call a generation spent on top of the vision call — so the daily budget stays honest
-    without a second ``ai_generations`` row.
+    Counts one per generation row **plus** ``aux_provider_calls`` — every other metered call
+    that generation spent: the identify pass, the grounded model lookup and the text-only
+    aspect-fill call — so the daily budget stays honest without a second ``ai_generations``
+    row.
     """
     start = (now or utcnow()).replace(hour=0, minute=0, second=0, microsecond=0)
     rows, aux = db.execute(
@@ -330,6 +367,220 @@ def ensure_budget(db: Session, settings: Settings | None = None) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Identify → resolve pre-pass (prompt v5)
+# --------------------------------------------------------------------------- #
+def _budget_headroom(db: Session, settings: Settings, *, already_spent: int) -> bool:
+    """Whether the pre-pass may spend one more call and still leave one for the draft.
+
+    The draft is what the operator asked for, so the pre-pass is always the thing that gives
+    way: with ``GEMINI_DAILY_CALL_BUDGET=1`` nothing is identified and the draft still runs on
+    the day's only call.
+    """
+    budget = settings.gemini_daily_call_budget
+    if budget <= 0:
+        return True
+    return calls_today(db) + already_spent + 2 <= budget
+
+
+def _identify_codes(
+    db: Session,
+    product: Product,
+    *,
+    digest: str,
+    images: Sequence[ImageInput],
+    provider: VisionProvider,
+    settings: Settings,
+    warnings: list[str],
+) -> tuple[ModelIdentification | None, int]:
+    """The identify pass: what model/part/regulator codes are printed on the photos?
+
+    Cached per ``(product, photo digest, prompt version)``, so a forced re-roll or a new note
+    re-drafts without paying for the same photo read again. Returns ``(identification, calls)``.
+    """
+    cached = model_lookup.find_cached_identification(
+        db, product_id=product.id, digest=digest, prompt_version=IDENTIFY_PROMPT_VERSION
+    )
+    if cached is not None:
+        return cached, 0
+    if not _budget_headroom(db, settings, already_spent=0):
+        warnings.append(model_lookup.MSG_LOOKUP_BUDGET)
+        return None, 0
+
+    prompt = render_identify_prompt(
+        sku_code=product.sku_code, photo_count=len(images), notes=product.notes
+    )
+    request = VisionRequest(
+        system_prompt=prompt.system_prompt,
+        user_prompt=prompt.user_prompt,
+        images=tuple(images),
+        response_schema=prompt.response_schema,
+        prompt_version=prompt.prompt_version,
+        temperature=settings.gemini_temperature,
+    )
+    try:
+        response = provider.identify(request)
+    except VisionError as exc:
+        logger.warning("Identify pass failed for product %s: %s", product.id, exc)
+        warnings.append(model_lookup.MSG_IDENTIFY_FAILED.format(error=exc))
+        return None, int(exc.attempts)
+
+    model_lookup.store_identification(
+        db,
+        product_id=product.id,
+        digest=digest,
+        prompt_version=prompt.prompt_version,
+        identification=response.result,
+    )
+    return response.result, int(response.attempts)
+
+
+def _resolve_lookup(
+    db: Session,
+    product: Product,
+    *,
+    identification: ModelIdentification,
+    spent: int,
+    provider: VisionProvider,
+    settings: Settings,
+    warnings: list[str],
+) -> tuple[ResolvedFacts | None, int]:
+    """The grounded lookup: verify what the printed code identifies.
+
+    Nothing enters the draft unverified: a cached positive row is reused, a fresh answer must
+    pass :func:`app.services.model_lookup.validate_facts`, and every other outcome (no match,
+    rejected, unsupported, transport failure, no budget) becomes a warning with no facts.
+    """
+    codes = model_lookup.candidate_codes(identification)
+    if not codes:
+        warnings.append(model_lookup.MSG_NO_PRINTED_CODE)
+        return None, spent
+
+    brand = identification.brand or product.brand
+    hit = model_lookup.find_cached_lookup(db, brand=brand, codes=codes)
+    if hit is not None:
+        if hit.facts is not None:
+            logger.info(
+                "Reused the verified model facts for product %s (%s%s)",
+                product.id,
+                hit.facts.matched_code,
+                ", partial label" if hit.partial else "",
+            )
+            return hit.facts, spent
+        warnings.append(model_lookup.MSG_LOOKUP_UNMATCHED.format(code=codes[0]))
+        return None, spent
+
+    if not _budget_headroom(db, settings, already_spent=spent):
+        warnings.append(model_lookup.MSG_LOOKUP_SKIPPED_BUDGET)
+        return None, spent
+
+    prompt = render_lookup_prompt(
+        brand=brand, codes=codes, product_type=identification.product_type
+    )
+    request = VisionRequest(
+        system_prompt=prompt.system_prompt,
+        user_prompt=prompt.user_prompt,
+        images=(),
+        response_schema=prompt.response_schema,
+        prompt_version=prompt.prompt_version,
+        temperature=settings.gemini_temperature,
+    )
+    try:
+        response = provider.lookup(request)
+    except VisionGroundingUnsupportedError as exc:
+        logger.warning("Grounded lookup unavailable for product %s: %s", product.id, exc)
+        warnings.append(model_lookup.MSG_LOOKUP_UNSUPPORTED.format(model=provider.default_model))
+        return None, spent + int(exc.attempts)
+    except VisionError as exc:
+        logger.warning("Grounded lookup failed for product %s: %s", product.id, exc)
+        warnings.append(model_lookup.MSG_LOOKUP_FAILED.format(error=exc))
+        return None, spent + int(exc.attempts)
+
+    spent += int(response.attempts)
+    facts = response.result
+    if not response.grounded:
+        # An ungrounded answer is exactly the guess the guardrail exists to stop: keep nothing.
+        warnings.append(model_lookup.MSG_LOOKUP_UNSUPPORTED.format(model=response.model))
+        return None, spent
+
+    ttl_days = settings.gemini_lookup_no_match_ttl_days
+    reason = model_lookup.validate_facts(
+        facts,
+        candidates=codes,
+        brand=brand,
+        min_confidence=settings.gemini_lookup_min_confidence,
+    )
+    if reason is not None:
+        # Cache the refusal as a negative row (with the TTL) so the same bad answer is not paid
+        # for again, and tell the reviewer why the code did not become a fact.
+        model_lookup.store_lookup(
+            db,
+            brand=brand,
+            codes=codes,
+            facts=facts.model_copy(update={"matched": False}),
+            ttl_days=ttl_days,
+        )
+        if facts.matched:
+            warnings.append(model_lookup.MSG_LOOKUP_REJECTED.format(code=codes[0], reason=reason))
+        else:
+            warnings.append(model_lookup.MSG_LOOKUP_UNMATCHED.format(code=codes[0]))
+        return None, spent
+
+    verified = facts.model_copy(update={"queried_codes": list(codes)})
+    model_lookup.store_lookup(db, brand=brand, codes=codes, facts=verified, ttl_days=ttl_days)
+    logger.info(
+        "Verified %s as %s for product %s (%s source(s))",
+        verified.matched_code,
+        verified.product_name,
+        product.id,
+        len(verified.sources),
+    )
+    return verified, spent
+
+
+def resolve_model_facts(
+    db: Session,
+    product: Product,
+    *,
+    photos: Sequence[Photo],
+    images: Sequence[ImageInput],
+    provider: VisionProvider,
+    settings: Settings,
+    warnings: list[str],
+) -> tuple[ResolvedFacts | None, int]:
+    """Identify the printed codes on the photos, then verify them with a grounded lookup.
+
+    Returns ``(facts, provider_calls)``. ``facts`` is ``None`` whenever nothing was verified —
+    the feature is off, no label was read, no published source matched, the answer failed the
+    guardrail, the model cannot ground, or the budget had no room — and a warning says which.
+    ``provider_calls`` counts every metered call the pre-pass spent, so the caller can record
+    it on the generation row and keep ``calls_today`` honest.
+    """
+    if not settings.gemini_model_lookup_enabled:
+        return None, 0
+    digest = model_lookup.photo_digest([f"{photo.sha256}:{photo.revision}" for photo in photos])
+    identification, spent = _identify_codes(
+        db,
+        product,
+        digest=digest,
+        images=images,
+        provider=provider,
+        settings=settings,
+        warnings=warnings,
+    )
+    if identification is None:
+        return None, spent
+    return _resolve_lookup(
+        db,
+        product,
+        identification=identification,
+        spent=spent,
+        provider=provider,
+        settings=settings,
+        warnings=warnings,
+    )
+
+
+# --------------------------------------------------------------------------- #
 # Prompt preview
 # --------------------------------------------------------------------------- #
 def preview_prompt(
@@ -345,12 +596,15 @@ def preview_prompt(
 
     ``seo_rules`` overrides the stored rule set and ``notes`` / ``product_code`` override the
     product columns, so the Settings editor can show the effect of a proposed change before
-    it is saved.
+    it is saved. The verified facts block shows the newest facts already recorded for the
+    product (no lookup is made here).
     """
     settings = settings or get_settings()
     rules = settings_service.seo_rules(db) if seo_rules is None else seo_rules
     photos = usable_photos(db, product, settings)
-    context = build_context(db, product, photos, rules)
+    context = build_context(
+        db, product, photos, rules, resolved_facts=model_lookup.latest_facts(db, product.id)
+    )
     overrides: dict[str, Any] = {}
     if notes is not None:
         overrides["notes"] = notes
@@ -622,15 +876,18 @@ def fill_missing_aspects(
     provider: VisionProvider,
     settings: Settings,
     warnings: list[str],
+    resolved_facts: ResolvedFacts | None = None,
 ) -> dict[str, str]:
     """One small text-only provider call for the category's still-missing required aspects.
 
     Triggered only when at least one **required** aspect has no answer; the prompt asks for
     every missing aspect (required first) and only those keys are merged back, with
-    selection-only values canonicalised to eBay's spelling. Budget exhaustion or a provider
-    failure degrades to the deterministic path (``specifics`` unchanged) with a warning — the
-    generation still succeeds. The call is recorded on ``generation.aux_provider_calls`` so
-    ``calls_today`` counts it.
+    selection-only values canonicalised to eBay's spelling. The verified facts (when the
+    grounded lookup produced any) travel with the request, so a missing ``MPN`` is answered
+    from the source rather than guessed. Budget exhaustion or a provider failure degrades to
+    the deterministic path (``specifics`` unchanged) with a warning — the generation still
+    succeeds. The call is recorded on ``generation.aux_provider_calls`` so ``calls_today``
+    counts it.
     """
     if not constraints:
         return specifics
@@ -658,6 +915,7 @@ def fill_missing_aspects(
         product_code=product.product_code,
         item_specifics=specifics,
         aspect_hints=_aspect_hints(missing),
+        resolved_facts=resolved_facts,
     )
     request = VisionRequest(
         system_prompt=prompt.system_prompt,
@@ -745,7 +1003,22 @@ def generate_for_product(
         )
 
     rules = settings_service.seo_rules(db)
-    context = build_context(db, product, photos, rules)
+    images = build_images(photos, paths)
+    warnings: list[str] = []
+
+    # The identify → resolve pre-pass (prompt v5). Both stages are cached and self-limit against
+    # today's budget, so this costs nothing on a repeat and never spends the draft's last call.
+    facts, pre_calls = resolve_model_facts(
+        db,
+        product,
+        photos=photos,
+        images=images,
+        provider=provider,
+        settings=settings,
+        warnings=warnings,
+    )
+
+    context = build_context(db, product, photos, rules, resolved_facts=facts)
     rendered = render_prompt(prompt_service.active_template(db), context)
     input_hash = compute_input_hash(
         prompt_version=rendered.prompt_version,
@@ -755,6 +1028,7 @@ def generate_for_product(
         product_code=product.product_code,
         aspect_hints=context.aspect_hints,
         category_id=product.category_id,
+        resolved_facts=facts,
     )
 
     if not force:
@@ -771,18 +1045,22 @@ def generate_for_product(
                 category_name=product.category_name,
             )
             apply_result(db, product, cached_result)
+            if pre_calls:
+                # The draft was free but the pre-pass was not (one of the two caches missed):
+                # charge the calls to the row so today's spend stays honest.
+                cached.aux_provider_calls = int(cached.aux_provider_calls or 0) + pre_calls
+                db.flush()
             logger.info("Reused generation %s for product %s", cached.id, product.id)
             return GenerateOutcome(
                 generation=cached,
                 product=product,
                 cached=True,
-                provider_calls=0,
-                warnings=(),
+                provider_calls=pre_calls,
+                warnings=tuple(warnings),
             )
 
     ensure_budget(db, settings)
 
-    images = build_images(photos, paths)
     generation = AiGeneration(
         product_id=product.id,
         provider=provider.name,
@@ -793,6 +1071,10 @@ def generate_for_product(
         input_hash=input_hash,
         status=AiGenerationStatus.RUNNING,
         triggered_by=trigger,
+        # The pre-pass calls are recorded on the row (never a second ``ai_generations`` row) so
+        # ``calls_today`` counts them; ``fill_missing_aspects`` adds its own call on top.
+        aux_provider_calls=pre_calls,
+        resolved_facts=facts.model_dump() if facts is not None else None,
     )
     db.add(generation)
     db.flush()
@@ -819,7 +1101,10 @@ def generate_for_product(
             generation=generation,
             product=product,
             cached=False,
-            provider_calls=int(exc.attempts),
+            # The pre-pass calls were spent even though the draft failed; ``aux_provider_calls``
+            # already carries them, so report the honest total.
+            provider_calls=pre_calls + int(exc.attempts),
+            warnings=tuple(warnings),
         )
 
     result = enforce_listing_rules(
@@ -839,7 +1124,6 @@ def generate_for_product(
     generation.error_code = None
     generation.error_message = None
 
-    warnings: list[str] = []
     client = ebay_client
     if client is None and settings.ebay_configured:
         client = get_ebay_client(settings)
@@ -897,6 +1181,7 @@ def generate_for_product(
         provider=provider,
         settings=settings,
         warnings=warnings,
+        resolved_facts=facts,
     )
     result = result.model_copy(update={"item_specifics": specifics})
     generation.result = result.model_dump()
@@ -983,5 +1268,6 @@ __all__ = [
     "list_generations",
     "preview_prompt",
     "reconcile_condition",
+    "resolve_model_facts",
     "usable_photos",
 ]

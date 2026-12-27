@@ -23,6 +23,7 @@ from app.db.enums import (
 )
 from app.schemas.common import BinStr, UtcDatetime
 from app.schemas.photo import PhotoRead
+from app.services.vision.base import ResolvedFacts
 
 #: eBay caps a listing title at 80 characters — reject longer drafts at the door.
 TITLE_MAX_CHARS = 80
@@ -397,6 +398,8 @@ class AiGenerationSummary(BaseModel):
     model: str
     prompt_version: str | None = None
     latency_ms: int | None = None
+    #: Verified facts the draft was written from (prompt v5) — ``None`` when nothing matched.
+    resolved_facts: ResolvedFacts | None = None
     error_code: str | None = None
     error_message: str | None = None
     created_at: UtcDatetime

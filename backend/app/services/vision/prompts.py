@@ -17,6 +17,7 @@ Nothing here touches the database, the network or FastAPI.
 from __future__ import annotations
 
 import copy
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -34,13 +35,14 @@ from app.services.vision.base import (
     ITEM_SPECIFICS_SCHEMA,
     AspectHint,
     ListingContext,
+    ResolvedFacts,
     VisionResult,
     prepare_response_schema,
 )
 
 #: Version stamped on ``ai_generations.prompt_version``; bump when the contract changes
 #: (it is part of the input hash, so a bump invalidates every cached draft).
-PROMPT_VERSION = "v4"
+PROMPT_VERSION = "v5"
 
 #: Caps for the rendered aspect block: a large category publishes 60+ aspects, and pasting all
 #: of them (with every allowed value) would cost more prompt tokens than the photos.
@@ -63,6 +65,11 @@ Rules that always apply:
   supply what the camera cannot show (measurements, exact colourway, material, flaws,
   product codes). Never invent a brand, model, size, material, measurement, bundle content
   or defect you cannot see, read or find in the notes.
+- When verified product facts are supplied, treat them as fact for the hardware: the model,
+  generation, MPN and specifications come from them exactly as given, never contradicted and
+  never re-derived from a code. What is included in the box, and the type of any remote
+  control (a basic non-voice remote versus a voice remote), must still be verified from the
+  photos: never claim a remote, feature or accessory you cannot see.
 - Write in British English (colour, centre, grey, aluminium, jewellery, organise).
 - A QR label in a photo identifies the item's SKU; a label shot is not a product photo and
   must never be described as one.
@@ -91,7 +98,7 @@ Write the eBay listing for the photo(s) attached — {photo_count}, in the order
 shot.
 
 SKU: {sku_code}
-{product_code_block}{notes_block}{category_block}
+{product_code_block}{notes_block}{category_block}{identified_block}
 Copy rules for this listing — these override your own preferences:
 {rule_instructions}
 {aspect_block}
@@ -255,6 +262,178 @@ ASPECT_FILL_RESPONSE_SCHEMA: dict[str, Any] = {
 }
 
 
+# --------------------------------------------------------------------------- #
+# Model identification (stage 1 of the identify → resolve → draft pipeline)
+# --------------------------------------------------------------------------- #
+#: Version stamped on the identify ``VisionRequest``; like the aspect-fill call it is its own
+#: contract, so it carries its own version rather than bumping ``PROMPT_VERSION``.
+IDENTIFY_PROMPT_VERSION = "v1"
+
+#: System prompt for the identify pass: transcribe printed codes, never interpret them.
+IDENTIFY_SYSTEM_PROMPT = """\
+You transcribe the codes printed on a product's label for a UK reseller's eBay stock system.
+
+Rules that always apply:
+- Read the photos and transcribe what is printed, character by character. Never work out what
+  the item probably is, and never write a code the photos do not show.
+- Look for the label or rating sticker on the item itself (MODEL NO / Model / P/N / Part No,
+  MPN, FCC ID, IC ID) and for any code moulded or printed on the housing.
+- Copy each code exactly as printed, including dashes (for example 2AE6S-0948). Ignore serial
+  numbers (S/N), MAC addresses, Wi-Fi passwords, barcodes and the QR SKU label.
+- If a label is visible but you cannot read a code reliably, leave it out of printed_codes
+  rather than guessing: a wrong code costs a paid web search and verifies nothing.
+- label_visible is true only when a printed label, rating plate or moulded code is legible.
+- brand is the manufacturer printed on the item or its label, or null when none is printed.
+- product_type is what kind of device the label belongs to in a few words, or null.
+- Return exactly one JSON object that matches the response schema. No markdown fences, no
+  prose before or after it.
+"""
+
+#: User prompt for the identify pass. ``{photo_count}`` is rendered like the listing prompt.
+IDENTIFY_USER_PROMPT_TEMPLATE = """\
+Read the model, part and regulator codes printed on the attached photos — {photo_count}, in
+the order they were shot.
+
+SKU: {sku_code}
+{notes_block}
+Transcribe every printed code you can read (model number, part number, FCC ID, IC ID), say
+whether a label is legible, and give the brand only if it is printed on the item. Do not guess
+at a code and do not describe the item.
+
+Return the JSON object now.
+"""
+
+#: JSON schema for the identify pass (mirrors :class:`ModelIdentification`).
+IDENTIFY_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["printed_codes", "label_visible", "confidence"],
+    "properties": {
+        "printed_codes": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "Every model, part and regulator code printed on the item or its label, "
+                "copied exactly (e.g. S3L46N, LY73PR, 2AE6S-0948). Empty when none is legible."
+            ),
+        },
+        "brand": {
+            "type": "string",
+            "nullable": True,
+            "description": "Manufacturer printed on the item or its label, or null.",
+        },
+        "product_type": {
+            "type": "string",
+            "nullable": True,
+            "description": "What kind of device the label belongs to, e.g. 'streaming stick'.",
+        },
+        "label_visible": {
+            "type": "boolean",
+            "description": "True when a printed label, rating plate or code is legible.",
+        },
+        "confidence": {
+            "type": "number",
+            "description": "0.0-1.0 confidence that the transcribed codes are read correctly.",
+        },
+    },
+}
+
+
+# --------------------------------------------------------------------------- #
+# Grounded model lookup (stage 2): printed codes → verified product facts
+# --------------------------------------------------------------------------- #
+#: Version stamped on the lookup ``VisionRequest`` (its own contract, like aspect fill).
+LOOKUP_PROMPT_VERSION = "v1"
+
+#: System prompt for the grounded lookup. ``google_search`` supplies the sources; the prompt
+#: decides what may be called a match, and the FCC/IC fallback is how an OCR slip is recovered.
+LOOKUP_SYSTEM_PROMPT = """\
+You verify what a printed model, part or regulator code identifies, using web search only.
+
+Rules that always apply:
+- Search the web for the candidate codes you are given. A code counts as matched only when a
+  published manufacturer page, retailer listing or regulator filing names that exact code.
+- A model number read off a photo may contain an OCR slip (M3N6RA for M3N5RA). If the model
+  number finds no match, search the FCC ID / IC ID printed alongside it instead: a regulator
+  filing names the real model. When that identifies the product, put the verified true model
+  or part number in mpn and the verified name in product_name, and set matched_code to the
+  exact candidate code that matched (the FCC ID) — it must be one of the candidate codes
+  listed in the request.
+- Never adapt a similar code into a match, and never invent a generation, a specification, an
+  MPN or a source. If nothing published names any candidate code, answer matched=false with
+  the other fields empty.
+- product_name is the manufacturer's own name for the product, including its generation when
+  the sources state one (e.g. "Amazon Fire TV Stick 4K Max (2nd generation)").
+- generation is how the sources number the model (e.g. "2nd generation (2020-2022)"), or null.
+- specs lists only facts the sources state: part number, connectivity, colour, dimensions,
+  power. No marketing copy and no guesses.
+- sources lists the http(s) URLs you actually relied on. A match needs at least one.
+- Return exactly one JSON object that matches the response schema. No markdown fences, no
+  prose before or after it.
+"""
+
+#: User prompt for the grounded lookup.
+LOOKUP_USER_PROMPT_TEMPLATE = """\
+Which product carries the printed code(s) below?
+
+Brand printed on the item: {brand}
+Candidate codes read from the label: {code_list}
+Product type seen in the photos: {product_type}
+
+Search the web for these codes and answer with the verified product name, generation, MPN and
+key specs, plus the source URLs you relied on. If no published source names a candidate code,
+answer matched=false.
+
+Return the JSON object now.
+"""
+
+#: JSON schema for the grounded lookup (mirrors :class:`ResolvedFacts`).
+LOOKUP_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["matched", "sources", "confidence"],
+    "properties": {
+        "matched": {
+            "type": "boolean",
+            "description": "True only when a published source names one of the candidate codes.",
+        },
+        "matched_code": {
+            "type": "string",
+            "nullable": True,
+            "description": "The exact candidate code that matched (the model number or FCC ID).",
+        },
+        "product_name": {
+            "type": "string",
+            "nullable": True,
+            "description": "The manufacturer's own product name, including generation.",
+        },
+        "brand": {
+            "type": "string",
+            "nullable": True,
+            "description": "The manufacturer of the matched product.",
+        },
+        "generation": {
+            "type": "string",
+            "nullable": True,
+            "description": "Model generation / year range as the sources state it.",
+        },
+        "mpn": {
+            "type": "string",
+            "nullable": True,
+            "description": "Verified manufacturer part number or true model number.",
+        },
+        "specs": ITEM_SPECIFICS_SCHEMA,
+        "sources": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "The http(s) URLs the match rests on.",
+        },
+        "confidence": {
+            "type": "number",
+            "description": "0.0-1.0 confidence that the matched product is this item.",
+        },
+    },
+}
+
+
 class PromptTemplateLike(Protocol):
     """The columns of ``prompt_templates`` that rendering needs (avoids a DB import).
 
@@ -297,6 +476,26 @@ class AspectFillPrompt:
     prompt_version: str = ASPECT_FILL_PROMPT_VERSION
 
 
+@dataclass(frozen=True, slots=True)
+class IdentifyPrompt:
+    """What the identify pass sends: the photos plus the code-transcription contract."""
+
+    system_prompt: str
+    user_prompt: str
+    response_schema: dict[str, Any]
+    prompt_version: str = IDENTIFY_PROMPT_VERSION
+
+
+@dataclass(frozen=True, slots=True)
+class LookupPrompt:
+    """What the grounded lookup sends: candidate codes and nothing else."""
+
+    system_prompt: str
+    user_prompt: str
+    response_schema: dict[str, Any]
+    prompt_version: str = LOOKUP_PROMPT_VERSION
+
+
 def build_response_schema() -> dict[str, Any]:
     """A fresh copy of :data:`RESPONSE_SCHEMA`, so callers cannot mutate the constant."""
     return copy.deepcopy(RESPONSE_SCHEMA)
@@ -310,6 +509,7 @@ def render_aspect_fill_prompt(
     product_code: str | None = None,
     item_specifics: dict[str, Any] | None = None,
     aspect_hints: tuple[AspectHint, ...] = (),
+    resolved_facts: ResolvedFacts | None = None,
 ) -> AspectFillPrompt:
     """Render the missing-aspects request for one product (bounded by the same caps).
 
@@ -317,6 +517,10 @@ def render_aspect_fill_prompt(
     :func:`app.services.ebay.taxonomy.constraints_for` returns). Only the first
     :data:`MAX_PROMPT_ASPECTS` are sent, and selection-only lists are capped at
     :data:`MAX_PROMPT_ASPECT_VALUES` values each, so the call stays small.
+
+    ``resolved_facts`` (the verified model, generation, MPN and specs) are handed over as
+    known detail, so a missing ``MPN`` or ``Model`` aspect is answered from the source the
+    grounded lookup found instead of being guessed.
     """
     hints = [hint for hint in aspect_hints if hint.name][:MAX_PROMPT_ASPECTS]
     aspect_lines = []
@@ -341,6 +545,17 @@ def render_aspect_fill_prompt(
     code_text = (product_code or "").strip()
     if code_text:
         details_lines.append(f"Product code (MPN): {code_text}")
+    facts = resolved_facts if (resolved_facts and resolved_facts.matched) else None
+    if facts is not None:
+        if facts.product_name:
+            details_lines.append(f"Verified product: {facts.product_name}")
+        if facts.generation:
+            details_lines.append(f"Verified generation: {facts.generation}")
+        if facts.mpn:
+            details_lines.append(f"Verified MPN: {facts.mpn}")
+        known_lines.extend(
+            f"- {name}: {value}" for name, value in facts.specs.items() if str(name).strip()
+        )
     details_block = "\n".join(details_lines) + ("\n" if details_lines else "")
 
     user_prompt = _safe_format(
@@ -357,6 +572,62 @@ def render_aspect_fill_prompt(
         system_prompt=ASPECT_FILL_SYSTEM_PROMPT.strip(),
         user_prompt=user_prompt,
         response_schema=copy.deepcopy(ASPECT_FILL_RESPONSE_SCHEMA),
+    )
+
+
+def render_identify_prompt(
+    *,
+    sku_code: str,
+    photo_count: int,
+    notes: str | None = None,
+) -> IdentifyPrompt:
+    """Render the identify pass for one product (photos are attached by the caller)."""
+    notes_block = ""
+    notes_text = (notes or "").strip()
+    if notes_text:
+        notes_block = (
+            "Seller's notes (they may name the code when the label is unreadable):\n"
+            f"{notes_text}\n"
+        )
+    user_prompt = _safe_format(
+        IDENTIFY_USER_PROMPT_TEMPLATE,
+        {
+            "sku_code": sku_code,
+            "photo_count": (
+                f"{photo_count} image" + ("" if photo_count == 1 else "s")
+                if photo_count
+                else "all shots"
+            ),
+            "notes_block": notes_block,
+        },
+    ).strip()
+    return IdentifyPrompt(
+        system_prompt=IDENTIFY_SYSTEM_PROMPT.strip(),
+        user_prompt=user_prompt,
+        response_schema=copy.deepcopy(IDENTIFY_RESPONSE_SCHEMA),
+    )
+
+
+def render_lookup_prompt(
+    *,
+    brand: str | None,
+    codes: Sequence[str],
+    product_type: str | None = None,
+) -> LookupPrompt:
+    """Render the grounded lookup for a set of printed codes (no photos are sent)."""
+    code_list = ", ".join(str(code).strip() for code in codes if str(code).strip())
+    user_prompt = _safe_format(
+        LOOKUP_USER_PROMPT_TEMPLATE,
+        {
+            "brand": (brand or "").strip() or "(not printed)",
+            "code_list": code_list or "(none)",
+            "product_type": (product_type or "").strip() or "(unknown)",
+        },
+    ).strip()
+    return LookupPrompt(
+        system_prompt=LOOKUP_SYSTEM_PROMPT.strip(),
+        user_prompt=user_prompt,
+        response_schema=copy.deepcopy(LOOKUP_RESPONSE_SCHEMA),
     )
 
 
@@ -530,6 +801,43 @@ def _aspects_block(context: ListingContext) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _identified_block(context: ListingContext) -> str:
+    """The verified facts a grounded lookup produced, as a prompt block.
+
+    Empty unless a lookup *matched*: the draft must never be told a model name the sources did
+    not confirm. The closing line is the guardrail that keeps photos authoritative for what is
+    in the box — a verified model page says nothing about which remote this unit ships with.
+    """
+    facts = context.resolved_facts
+    if facts is None or not facts.matched:
+        return ""
+    lines = [
+        "Verified product facts — a grounded web lookup matched these to the code printed on "
+        "the item:",
+    ]
+    if facts.product_name:
+        lines.append(f"- Product: {facts.product_name}")
+    if facts.brand:
+        lines.append(f"- Brand: {facts.brand}")
+    if facts.generation:
+        lines.append(f"- Generation: {facts.generation}")
+    if facts.mpn:
+        lines.append(f"- MPN: {facts.mpn}")
+    if facts.matched_code:
+        lines.append(f"- Matched code: {facts.matched_code}")
+    for name, value in facts.specs.items():
+        lines.append(f"- {name}: {value}")
+    if facts.sources:
+        lines.append(f"- Sources: {', '.join(facts.sources[:3])}")
+    lines.append(
+        "These facts govern the hardware: use the model, generation, MPN and specifications "
+        "exactly as given and never contradict them. What is included in the box, and the type "
+        "of any remote control (a basic non-voice remote versus a voice remote), must still be "
+        "verified strictly from the photos — describe only what the photos show."
+    )
+    return "\n".join(lines) + "\n"
+
+
 def render_prompt(template: PromptTemplateLike | None, context: ListingContext) -> RenderedPrompt:
     """Render the system prompt, user prompt and schema for one product.
 
@@ -543,6 +851,7 @@ def render_prompt(template: PromptTemplateLike | None, context: ListingContext) 
     )
     instructions = render_rule_instructions(rules, category_name=rule_category)
     aspect_block = _aspects_block(context)
+    identified_block = _identified_block(context)
 
     system_prompt = (getattr(template, "system_prompt", None) or SYSTEM_PROMPT).strip()
     user_template = getattr(template, "user_prompt_template", None) or USER_PROMPT_TEMPLATE
@@ -558,6 +867,7 @@ def render_prompt(template: PromptTemplateLike | None, context: ListingContext) 
             "product_code_block": _product_code_block(context, rules),
             "notes_block": _notes_block(context),
             "category_block": _category_block(context),
+            "identified_block": identified_block,
             "aspect_block": aspect_block,
             "rule_instructions": instructions,
         },
@@ -568,6 +878,11 @@ def render_prompt(template: PromptTemplateLike | None, context: ListingContext) 
         # category's requirements: the row is editable and long-lived, so it is appended rather
         # than re-seeded. Required aspects would otherwise be lost on every generation.
         user_prompt = f"{user_prompt}\n\n{aspect_block.strip()}".strip()
+
+    if identified_block and "{identified_block}" not in user_template:
+        # Same rule for the v5 verified-facts block: an older active template (v4 and earlier)
+        # keeps receiving the verified facts instead of silently drafting from the photos alone.
+        user_prompt = f"{user_prompt}\n\n{identified_block.strip()}".strip()
 
     schema = prepare_response_schema(
         getattr(template, "response_schema", None) or build_response_schema()
@@ -646,12 +961,22 @@ __all__ = [
     "CONDITION_WORDS",
     "DEFAULT_SEO_RULES",
     "DEFAULT_TITLE_MAX_CHARS",
+    "IDENTIFY_PROMPT_VERSION",
+    "IDENTIFY_RESPONSE_SCHEMA",
+    "IDENTIFY_SYSTEM_PROMPT",
+    "IDENTIFY_USER_PROMPT_TEMPLATE",
     "ITEM_SPECIFICS_SCHEMA",
+    "LOOKUP_PROMPT_VERSION",
+    "LOOKUP_RESPONSE_SCHEMA",
+    "LOOKUP_SYSTEM_PROMPT",
+    "LOOKUP_USER_PROMPT_TEMPLATE",
     "MAX_PROMPT_ASPECTS",
     "MAX_PROMPT_ASPECT_VALUES",
     "PROMPT_VERSION",
     "RESPONSE_SCHEMA",
     "AspectFillPrompt",
+    "IdentifyPrompt",
+    "LookupPrompt",
     "RenderedPrompt",
     "SEO_RULES_KEY",
     "SYSTEM_PROMPT",
@@ -661,6 +986,8 @@ __all__ = [
     "enforce_listing_rules",
     "normalise_seo_rules",
     "render_aspect_fill_prompt",
+    "render_identify_prompt",
+    "render_lookup_prompt",
     "render_prompt",
     "render_rule_instructions",
 ]

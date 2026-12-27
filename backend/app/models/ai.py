@@ -58,6 +58,10 @@ class AiGeneration(Base):
     )
 
     result: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
+    #: Verified facts (``ResolvedFacts``) the grounded lookup produced for this draft, so the
+    #: reviewer can see what the model was told and why (prompt v5). ``NULL`` when nothing was
+    #: verified — the draft then rests on the photos and the seller's notes alone.
+    resolved_facts: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
     raw_response: Mapped[str | None] = mapped_column(sa.Text)
     latency_ms: Mapped[int | None] = mapped_column(sa.Integer)
     input_tokens: Mapped[int | None] = mapped_column(sa.Integer)
@@ -74,6 +78,83 @@ class AiGeneration(Base):
         sa.Index("ix_ai_generations_product_created", "product_id", "created_at"),
         sa.Index("ix_ai_generations_input_hash", "input_hash"),
         sa.Index("ix_ai_generations_status", "status"),
+    )
+
+
+class AiIdentification(Base):
+    """The printed codes the identify pass read off one product's photo set.
+
+    Cached per ``(product, photo_digest, prompt_version)``: the identify call is a paid vision
+    call, and the same photos re-drafted (forced re-roll, new notes, new category) must not pay
+    for it again. A changed photo set changes ``photo_digest`` and re-identifies.
+    """
+
+    __tablename__ = "ai_identifications"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    product_id: Mapped[int] = mapped_column(
+        sa.ForeignKey("products.id", ondelete="CASCADE"), nullable=False
+    )
+    #: SHA-256 over the ordered ``sha256:revision`` list of the photos that were sent.
+    photo_digest: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(sa.String(16), nullable=False)
+    #: ``ModelIdentification.model_dump()`` — the codes as read, never an interpretation.
+    payload: Mapped[dict[str, Any]] = mapped_column(sa.JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+
+    __table_args__ = (
+        sa.UniqueConstraint(
+            "product_id",
+            "photo_digest",
+            "prompt_version",
+            name="uq_ai_identifications_product_photo_version",
+        ),
+        sa.Index("ix_ai_identifications_product_created", "product_id", "created_at"),
+    )
+
+
+class AiModelLookup(Base):
+    """Verified (or negatively answered) facts for one printed-code set.
+
+    ``lookup_key`` is :func:`app.services.model_lookup.compute_lookup_key` over the normalised
+    brand and candidate codes, so the same Fire Stick label photographed on two SKUs is one
+    paid search, not two. A **positive** row never expires (a product's real model does not
+    change); a **negative** row carries ``expires_at`` (``GEMINI_LOOKUP_NO_MATCH_TTL_DAYS``) so
+    a code that was undocumented last month is looked up again later.
+
+    ``brand`` and ``matched_code`` are stored normalised and indexed: a later unit whose label
+    shows only part of the code set (the model number without its FCC ID) still finds the
+    positive row it can trust.
+    """
+
+    __tablename__ = "ai_model_lookups"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+    lookup_key: Mapped[str] = mapped_column(sa.String(64), nullable=False)
+    #: Normalised brand that was searched, or ``""`` when the label named none.
+    brand: Mapped[str] = mapped_column(
+        sa.String(64), nullable=False, default="", server_default=""
+    )
+    #: The normalised candidate codes the lookup was asked about.
+    codes: Mapped[list[str] | None] = mapped_column(sa.JSON)
+    matched: Mapped[bool] = mapped_column(
+        sa.Boolean, nullable=False, default=False, server_default=sa.text("0")
+    )
+    matched_code: Mapped[str | None] = mapped_column(sa.String(64))
+    product_name: Mapped[str | None] = mapped_column(sa.String(255))
+    generation: Mapped[str | None] = mapped_column(sa.String(128))
+    mpn: Mapped[str | None] = mapped_column(sa.String(64))
+    confidence: Mapped[float | None] = mapped_column(sa.Float)
+    #: The full ``ResolvedFacts`` document (specs and sources included).
+    payload: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    #: ``NULL`` for a positive row (never expires); a negative row expires after the TTL.
+    expires_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+
+    __table_args__ = (
+        sa.UniqueConstraint("lookup_key", name="uq_ai_model_lookups_lookup_key"),
+        sa.Index("ix_ai_model_lookups_brand_matched_code", "brand", "matched_code"),
+        sa.Index("ix_ai_model_lookups_matched", "matched"),
     )
 
 

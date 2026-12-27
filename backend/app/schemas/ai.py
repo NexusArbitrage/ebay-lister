@@ -17,7 +17,7 @@ from app.schemas.common import UtcDatetime
 from app.schemas.product import ProductRead
 from app.services.ai_job_service import AiJob, AiJobItem, AiJobItemStatus, AiJobStatus
 from app.services.ai_service import GenerateOutcome, PromptPreview
-from app.services.vision.base import VisionResult
+from app.services.vision.base import ResolvedFacts, VisionResult
 
 
 class AiGenerationRead(BaseModel):
@@ -38,6 +38,8 @@ class AiGenerationRead(BaseModel):
     triggered_by: AiTrigger
 
     result: VisionResult | None = None
+    #: Verified facts the draft was written from (prompt v5). ``None`` when nothing was verified.
+    resolved_facts: ResolvedFacts | None = None
     raw_response: str | None = None
     latency_ms: int | None = None
     input_tokens: int | None = None
@@ -71,18 +73,24 @@ class GenerateResponse(BaseModel):
     cached: bool
     provider_calls: int
     succeeded: bool
-    #: Non-fatal problems from the grounding pass (eBay unreachable, no suggestions, aspect
-    #: auto-fill skipped/failed). The generation itself still succeeded.
+    #: The verified facts (product name, generation, MPN, sources) the draft was written from,
+    #: copied out of the generation row so the review card does not have to dig for them.
+    #: ``None`` when nothing was verified — the draft then rests on the photos and the notes.
+    resolved_facts: ResolvedFacts | None = None
+    #: Non-fatal problems (eBay unreachable, no suggestions, no printed code on the label, the
+    #: lookup matched nothing, aspect auto-fill skipped/failed). The generation still succeeded.
     warnings: list[str] = Field(default_factory=list)
 
     @classmethod
     def from_outcome(cls, outcome: GenerateOutcome) -> GenerateResponse:
+        generation = AiGenerationRead.model_validate(outcome.generation)
         return cls(
-            generation=AiGenerationRead.model_validate(outcome.generation),
+            generation=generation,
             product=ProductRead.model_validate(outcome.product),
             cached=outcome.cached,
             provider_calls=outcome.provider_calls,
             succeeded=outcome.succeeded,
+            resolved_facts=generation.resolved_facts,
             warnings=list(outcome.warnings),
         )
 

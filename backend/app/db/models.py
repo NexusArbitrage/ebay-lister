@@ -5,7 +5,7 @@ Alembic's ``env.py`` imports it before reading ``target_metadata``.
 """
 
 from app.db.base import Base
-from app.models.ai import AiGeneration, PromptTemplate
+from app.models.ai import AiGeneration, AiIdentification, AiModelLookup, PromptTemplate
 from app.models.backup import BackupRun
 from app.models.dispatch import DispatchUnit
 from app.models.ebay import (
@@ -53,6 +53,8 @@ MODEL_TABLES: tuple[str, ...] = (
     Photo.__tablename__,
     IngestionRun.__tablename__,
     AiGeneration.__tablename__,
+    AiIdentification.__tablename__,
+    AiModelLookup.__tablename__,
     PromptTemplate.__tablename__,
     PublishRun.__tablename__,
     PublishItem.__tablename__,
@@ -86,6 +88,8 @@ MODEL_TABLES: tuple[str, ...] = (
 
 __all__ = [
     "AiGeneration",
+    "AiIdentification",
+    "AiModelLookup",
     "AppSetting",
     "BackupRun",
     "Base",

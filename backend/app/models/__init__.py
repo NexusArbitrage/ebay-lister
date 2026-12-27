@@ -5,7 +5,7 @@ Importing this package registers every model on ``Base.metadata``; Alembic and
 ``tests/test_schema.py`` against :data:`app.db.models.MODEL_TABLES`.
 """
 
-from app.models.ai import AiGeneration, PromptTemplate
+from app.models.ai import AiGeneration, AiIdentification, AiModelLookup, PromptTemplate
 from app.models.dispatch import DispatchUnit
 from app.models.ebay import (
     EbayCategory,
@@ -41,6 +41,8 @@ from app.models.xero import XeroConnection, XeroDocument
 
 __all__ = [
     "AiGeneration",
+    "AiIdentification",
+    "AiModelLookup",
     "AppSetting",
     "DispatchUnit",
     "EbayCategory",

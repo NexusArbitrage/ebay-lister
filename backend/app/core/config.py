@@ -193,6 +193,17 @@ class Settings(BaseSettings):
     #: Soft guard: refuse to start new calls once today's attempts reach this.
     gemini_daily_call_budget: int = 200
     gemini_validate_model_on_startup: bool = True
+    # --- Printed-code identification + grounded lookup (prompt v5) -------- #
+    #: Run the identify → resolve pre-pass: read the model / FCC ID printed on the photos and
+    #: verify what it identifies with a grounded web search before the draft is written.
+    #: Off means the pipeline behaves exactly as it did before: photos and notes only.
+    gemini_model_lookup_enabled: bool = True
+    #: A grounded lookup answered below this confidence is discarded (the draft then rests on
+    #: the photos alone, with a warning).
+    gemini_lookup_min_confidence: float = 0.6
+    #: Days a *negative* lookup ("no published source names this code") is remembered. A
+    #: positive lookup never expires — a product's real model number does not change.
+    gemini_lookup_no_match_ttl_days: int = 30
 
     # --- eBay ------------------------------------------------------------
     ebay_env: str = "sandbox"

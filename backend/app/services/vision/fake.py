@@ -19,17 +19,24 @@ from app.core.config import Settings, get_settings
 from app.services.vision.base import (
     AspectFillResponse,
     AspectFillResult,
+    IdentifyResponse,
+    LookupResponse,
+    VisionGroundingUnsupportedError,
     VisionProvider,
     VisionProviderError,
     VisionRequest,
     VisionResponse,
     model_attempt_order,
     parse_aspect_fill_result,
+    parse_identification,
+    parse_lookup_result,
     parse_vision_result,
     run_with_resilience,
 )
 
-_ResponseT = TypeVar("_ResponseT", VisionResponse, AspectFillResponse)
+_ResponseT = TypeVar(
+    "_ResponseT", VisionResponse, AspectFillResponse, IdentifyResponse, LookupResponse
+)
 
 #: What the fake "sees" when no payload override is supplied. Deliberately naive copy so
 #: that :func:`~app.services.vision.prompts.enforce_listing_rules` has work to do in tests.
@@ -70,6 +77,30 @@ DEFAULT_ASPECT_FILL_PAYLOAD: dict[str, Any] = {
     ]
 }
 
+#: What the fake "reads" on the label photos. Empty by default: a test that wants the
+#: identify → resolve path to run scripts its own payload, so every other test keeps drafting
+#: from the photos alone and pays for one identify call and no lookup.
+DEFAULT_IDENTIFY_PAYLOAD: dict[str, Any] = {
+    "printed_codes": [],
+    "brand": None,
+    "product_type": None,
+    "label_visible": False,
+    "confidence": 0.0,
+}
+
+#: What the fake grounded lookup answers when no payload override is supplied: no match.
+DEFAULT_LOOKUP_PAYLOAD: dict[str, Any] = {
+    "matched": False,
+    "matched_code": None,
+    "product_name": None,
+    "brand": None,
+    "generation": None,
+    "mpn": None,
+    "specs": [],
+    "sources": [],
+    "confidence": 0.0,
+}
+
 
 class FakeVisionProvider(VisionProvider):
     """A provider that answers from :data:`DEFAULT_PAYLOAD`.
@@ -95,18 +126,43 @@ class FakeVisionProvider(VisionProvider):
         aspect_error_attempts: int = 0,
         aspect_transient_attempts: int = 0,
         latency_ms: int = 12,
+        identify_payload: dict[str, Any] | None = None,
+        lookup_payload: dict[str, Any] | None = None,
+        identify_error_attempts: int = 0,
+        identify_invalid_attempts: int = 0,
+        lookup_error_attempts: int = 0,
+        lookup_invalid_attempts: int = 0,
+        lookup_unsupported_attempts: int = 0,
     ) -> None:
         self._settings = settings or get_settings()
         self._payload = payload or DEFAULT_PAYLOAD
         self._aspect_payload = aspect_payload or DEFAULT_ASPECT_FILL_PAYLOAD
+        # Public and swappable: a test that scripts a second unit's label mid-test just
+        # reassigns it, without rebuilding the provider (which would reset the call counters).
+        self.identify_payload = (
+            identify_payload if identify_payload is not None else DEFAULT_IDENTIFY_PAYLOAD
+        )
+        self.lookup_payload = (
+            lookup_payload if lookup_payload is not None else DEFAULT_LOOKUP_PAYLOAD
+        )
         self.invalid_attempts = invalid_attempts
         self.error_attempts = error_attempts
         self.transient_attempts = transient_attempts
         self.aspect_error_attempts = aspect_error_attempts
         self.aspect_transient_attempts = aspect_transient_attempts
+        # The pre-pass knobs are per call type, so a test that scripts "the first draft fails"
+        # keeps meaning exactly that: the draft's counters are untouched by identify/lookup.
+        self.identify_error_attempts = identify_error_attempts
+        self.identify_invalid_attempts = identify_invalid_attempts
+        self.lookup_error_attempts = lookup_error_attempts
+        self.lookup_invalid_attempts = lookup_invalid_attempts
+        self.lookup_unsupported_attempts = lookup_unsupported_attempts
         self.latency_ms = latency_ms
+        #: Draft (``generate``) calls only, so existing failure scripts keep their numbering.
         self.calls = 0
         self.aspect_calls = 0
+        self.identify_calls = 0
+        self.lookup_calls = 0
 
     @property
     def default_model(self) -> str:
@@ -116,6 +172,8 @@ class FakeVisionProvider(VisionProvider):
         """Zero the call counters (tests assert on them, so they must be resettable)."""
         self.calls = 0
         self.aspect_calls = 0
+        self.identify_calls = 0
+        self.lookup_calls = 0
 
     def generate(self, request: VisionRequest) -> VisionResponse:
         return self._resilient(
@@ -183,6 +241,71 @@ class FakeVisionProvider(VisionProvider):
             output_tokens=len(raw) // 4,
         )
 
+    # -- printed-code identification (prompt v5) -------------------------- #
+    def identify(self, request: VisionRequest) -> IdentifyResponse:
+        return self._resilient(
+            lambda model: self._identify_attempt(request, model),
+            models=self._models_for(request),
+        )
+
+    def _identify_attempt(self, request: VisionRequest, model: str) -> IdentifyResponse:
+        self.identify_calls += 1
+        started = time.perf_counter()
+        if self.identify_calls <= self.identify_error_attempts:
+            raise VisionProviderError(
+                f"Fake identify transport failure (attempt {self.identify_calls})."
+            )
+        if self.identify_calls <= self.identify_error_attempts + self.identify_invalid_attempts:
+            raw = "I can see a label, but here it is in prose rather than JSON."
+        else:
+            raw = json.dumps(self.identify_payload)
+        result = parse_identification(raw)
+        elapsed_ms = int((time.perf_counter() - started) * 1000) + self.latency_ms
+        return IdentifyResponse(
+            result=result,
+            raw_response=raw,
+            latency_ms=elapsed_ms,
+            model=model,
+            provider=self.name,
+            input_tokens=len(request.user_prompt) // 4 + 258 * max(len(request.images), 1),
+            output_tokens=len(raw) // 4,
+        )
+
+    # -- grounded model lookup (prompt v5) -------------------------------- #
+    def lookup(self, request: VisionRequest) -> LookupResponse:
+        return self._resilient(
+            lambda model: self._lookup_attempt(request, model),
+            models=self._models_for(request),
+        )
+
+    def _lookup_attempt(self, request: VisionRequest, model: str) -> LookupResponse:
+        self.lookup_calls += 1
+        started = time.perf_counter()
+        if self.lookup_calls <= self.lookup_unsupported_attempts:
+            raise VisionGroundingUnsupportedError(
+                f"Fake model {model} cannot run a grounded lookup."
+            )
+        if self.lookup_calls <= self.lookup_error_attempts:
+            raise VisionProviderError(
+                f"Fake lookup transport failure (attempt {self.lookup_calls})."
+            )
+        if self.lookup_calls <= self.lookup_error_attempts + self.lookup_invalid_attempts:
+            raw = "According to a shop page, it is probably the newer version."
+        else:
+            raw = json.dumps(self.lookup_payload)
+        result = parse_lookup_result(raw)
+        elapsed_ms = int((time.perf_counter() - started) * 1000) + self.latency_ms
+        return LookupResponse(
+            result=result,
+            raw_response=raw,
+            latency_ms=elapsed_ms,
+            model=model,
+            provider=self.name,
+            input_tokens=len(request.user_prompt) // 4,
+            output_tokens=len(raw) // 4,
+            grounded=True,
+        )
+
     # -- shared retry plumbing ------------------------------------------- #
     def _models_for(self, request: VisionRequest) -> list[str]:
         """Try order: the requested (or default) model, then ``GEMINI_FALLBACK_MODEL``."""
@@ -206,4 +329,10 @@ class FakeVisionProvider(VisionProvider):
         )
 
 
-__all__ = ["DEFAULT_ASPECT_FILL_PAYLOAD", "DEFAULT_PAYLOAD", "FakeVisionProvider"]
+__all__ = [
+    "DEFAULT_ASPECT_FILL_PAYLOAD",
+    "DEFAULT_IDENTIFY_PAYLOAD",
+    "DEFAULT_LOOKUP_PAYLOAD",
+    "DEFAULT_PAYLOAD",
+    "FakeVisionProvider",
+]

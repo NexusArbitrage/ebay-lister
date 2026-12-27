@@ -1,4 +1,4 @@
-"""Schema-level guarantees: 37 tables, WAL, foreign keys and the seeded defaults."""
+"""Schema-level guarantees: 39 tables, WAL, foreign keys and the seeded defaults."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from sqlalchemy.exc import IntegrityError
 
 EXPECTED_TABLES = {
     "ai_generations",
+    "ai_identifications",
+    "ai_model_lookups",
     "app_settings",
     "backup_runs",
     "dispatch_units",
@@ -67,8 +69,8 @@ EXPECTED_SETTING_KEYS = {
 }
 
 
-def test_model_registry_declares_thirty_seven_tables() -> None:
-    assert len(MODEL_TABLES) == 37
+def test_model_registry_declares_thirty_nine_tables() -> None:
+    assert len(MODEL_TABLES) == 39
     assert set(MODEL_TABLES) == EXPECTED_TABLES
 
 
@@ -1810,6 +1812,75 @@ def test_dispatch_stages_0023_adds_and_drops_its_columns(tmp_path) -> None:
     indexes, columns, _table_sql = describe()
     assert "dispatched_at" in columns
     assert "ix_dispatch_units_channel_dispatched" in indexes
+
+
+def test_model_lookup_cache_0024_round_trips(tmp_path) -> None:
+    """``0024`` adds the two caches and ``ai_generations.resolved_facts``, and drops them."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "model_lookup_cache.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    def describe() -> tuple[set[str], set[str], set[str], str]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                tables = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                indexes = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                    )
+                }
+                generation_columns = {
+                    row[1]
+                    for row in connection.exec_driver_sql("PRAGMA table_info(ai_generations)")
+                }
+                lookup_sql = str(
+                    connection.exec_driver_sql(
+                        "SELECT group_concat(sql, ';') FROM sqlite_master "
+                        "WHERE type='table' AND name IN ('ai_model_lookups', 'ai_identifications')"
+                    ).scalar_one_or_none()
+                    or ""
+                )
+        finally:
+            local.dispose()
+        return tables, indexes, generation_columns, lookup_sql
+
+    command.upgrade(config, "head")
+    tables, indexes, generation_columns, lookup_sql = describe()
+    assert {"ai_identifications", "ai_model_lookups"} <= tables
+    assert "resolved_facts" in generation_columns
+    assert "ix_ai_model_lookups_brand_matched_code" in indexes
+    assert "ix_ai_identifications_product_created" in indexes
+    assert "uq_ai_model_lookups_lookup_key" in lookup_sql
+    assert "uq_ai_identifications_product_photo_version" in lookup_sql
+
+    command.downgrade(config, "0023")
+    tables, indexes, generation_columns, _lookup_sql = describe()
+    assert not ({"ai_identifications", "ai_model_lookups"} & tables)
+    assert "resolved_facts" not in generation_columns
+    assert "ix_ai_model_lookups_brand_matched_code" not in indexes
+    # The pre-existing AI audit trail is untouched by the downgrade.
+    assert "aux_provider_calls" in generation_columns
+
+    command.upgrade(config, "head")
+    tables, indexes, generation_columns, _lookup_sql = describe()
+    assert {"ai_identifications", "ai_model_lookups"} <= tables
+    assert "resolved_facts" in generation_columns
+    assert "ix_ai_model_lookups_matched" in indexes
 
 
 def test_ebay_category_conditions_0021_guards_uniqueness_and_positive_ids(engine) -> None:

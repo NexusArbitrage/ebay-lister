@@ -129,6 +129,25 @@ class VisionProviderError(VisionError):
         return self.status_code is None or self.status_code in RETRYABLE_STATUS_CODES
 
 
+class VisionGroundingUnsupportedError(VisionProviderError):
+    """The configured model cannot run a grounded (web-search) lookup.
+
+    Permanent by construction: retrying the same request cannot make the model support
+    ``google_search``, and moving to the fallback model would pay for a second refusal. The
+    caller degrades to the photo-only draft with a warning instead.
+    """
+
+    code = "VISION_GROUNDING_UNSUPPORTED"
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message)
+
+    @property
+    def retryable(self) -> bool:
+        """Never: an unsupported tool is a property of the model, not of the moment."""
+        return False
+
+
 class ItemSpecific(BaseModel):
     """One eBay aspect exactly as the response schema asks for it.
 
@@ -264,6 +283,152 @@ class AspectFillResult(BaseModel):
         return _flatten_item_specifics(value)
 
 
+#: Most printed codes one label is allowed to contribute to a lookup.
+MAX_PRINTED_CODES = 12
+
+#: Longest printed code accepted (an FCC ID with a grantee prefix is ~14 characters).
+MAX_CODE_CHARS = 32
+
+#: Most source URLs kept from one grounded lookup (the reviewer needs one or two to check).
+MAX_LOOKUP_SOURCES = 5
+
+
+class ModelIdentification(BaseModel):
+    """What the identify pass read off the photos: printed model/part/regulator codes.
+
+    Deliberately tiny and code-only: this pass answers *what is printed on the item*, never
+    what the item is. :mod:`app.services.model_lookup` turns the codes into verified facts
+    with a grounded web search, so a misread code can only cost a lookup, never a fact.
+    """
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    #: Codes exactly as printed (``S3L46N``, ``LY73PR``, ``2AE6S-0948``), no guesses.
+    printed_codes: list[str] = Field(default_factory=list)
+    brand: str | None = None
+    #: What kind of thing the label belongs to, e.g. ``streaming stick``.
+    product_type: str | None = None
+    #: Whether any printed label was legible at all (drives the "photograph the label" warning).
+    label_visible: bool = False
+    confidence: float = 0.0
+
+    @field_validator("printed_codes", mode="before")
+    @classmethod
+    def _normalise_codes(cls, value: Any) -> list[str]:
+        """Accept a list (or a comma/space separated string) and keep the plausible codes.
+
+        ``"none"``/``"n/a"`` answers and one-character noise are dropped, case is normalised
+        and duplicates collapse: the list is only ever used as lookup candidates.
+        """
+        if value is None:
+            return []
+        raw: list[Any]
+        if isinstance(value, str):
+            raw = re.split(r"[,\n;]+", value)
+        elif isinstance(value, (list, tuple)):
+            raw = list(value)
+        else:
+            return []
+        codes: list[str] = []
+        for entry in raw:
+            cleaned = " ".join(str(entry).split()).strip(" .,;:-")
+            if not cleaned or cleaned.lower() in {"none", "n/a", "na", "unknown", "n/a."}:
+                continue
+            if len(cleaned) < 2:
+                continue
+            code = cleaned.upper()[:MAX_CODE_CHARS]
+            if code not in codes:
+                codes.append(code)
+        return codes[:MAX_PRINTED_CODES]
+
+    @field_validator("brand", "product_type")
+    @classmethod
+    def _blank_to_none(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.split())
+        return cleaned or None
+
+    @field_validator("confidence")
+    @classmethod
+    def _clamp_confidence(cls, value: float) -> float:
+        return min(max(float(value), 0.0), 1.0)
+
+
+class ResolvedFacts(BaseModel):
+    """Verified facts about one item — the output of the grounded lookup and the cache row.
+
+    ``matched`` is ``False`` for a negative answer (the code matched nothing published). Every
+    other field is only trustworthy when ``matched`` is ``True``: the writer in
+    :mod:`app.services.model_lookup` refuses facts without a code match, a source URL, the
+    minimum confidence and a brand/name overlap.
+    """
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    matched: bool = False
+    #: The exact candidate code the lookup matched (the model number, or the FCC ID when the
+    #: printed model number turned out to be an OCR slip).
+    matched_code: str | None = None
+    product_name: str | None = None
+    brand: str | None = None
+    #: Generation / model year as the sources state it, e.g. ``2nd generation (2020)``.
+    generation: str | None = None
+    mpn: str | None = None
+    #: Verified specs (``Part Number``, ``Connectivity`` …) flattened to ``{name: value}``.
+    specs: dict[str, str] = Field(default_factory=dict)
+    sources: list[str] = Field(default_factory=list)
+    confidence: float = 0.0
+    #: The codes the lookup was asked about — kept so a partial-label cache hit can be traced.
+    queried_codes: list[str] = Field(default_factory=list)
+
+    @field_validator("matched_code", "product_name", "brand", "generation", "mpn")
+    @classmethod
+    def _blank_to_none(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = " ".join(value.split())
+        return cleaned or None
+
+    @field_validator("specs", mode="before")
+    @classmethod
+    def _normalise_specs(cls, value: Any) -> dict[str, str]:
+        return _flatten_item_specifics(value)
+
+    @field_validator("sources", mode="before")
+    @classmethod
+    def _normalise_sources(cls, value: Any) -> list[str]:
+        """Keep only http(s) URLs, deduplicated and capped: a source must be checkable."""
+        if value is None:
+            return []
+        raw = [value] if isinstance(value, str) else value
+        if not isinstance(raw, (list, tuple)):
+            return []
+        urls: list[str] = []
+        for entry in raw:
+            text = str(entry).strip()
+            if not text.lower().startswith(("http://", "https://")):
+                continue
+            if text not in urls:
+                urls.append(text[:500])
+        return urls[:MAX_LOOKUP_SOURCES]
+
+    @field_validator("queried_codes", mode="before")
+    @classmethod
+    def _normalise_queried_codes(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        raw = [value] if isinstance(value, str) else value
+        if not isinstance(raw, (list, tuple)):
+            return []
+        return [str(entry).strip().upper()[:MAX_CODE_CHARS] for entry in raw if str(entry).strip()]
+
+    @field_validator("confidence")
+    @classmethod
+    def _clamp_confidence(cls, value: float) -> float:
+        return min(max(float(value), 0.0), 1.0)
+
+
 @dataclass(frozen=True, slots=True)
 class ImageInput:
     """One photo handed to the provider (already downscaled to ``AI_IMAGE_MAX_DIMENSION``)."""
@@ -317,6 +482,10 @@ class ListingContext:
     #: aspects are cached — the first ingest therefore drafts blind, and regenerating after the
     #: operator picks a category is what fills the category-required specifics.
     aspect_hints: tuple[AspectHint, ...] = ()
+    #: Facts a grounded web lookup verified against the printed model/FCC code (prompt v5).
+    #: ``None`` when nothing was verified: the prompt then says nothing about a model, exactly
+    #: as it did before the lookup existed.
+    resolved_facts: ResolvedFacts | None = None
 
 
 def _sanitise_schema_node(node: Any, dropped: list[str], path: str) -> Any:
@@ -446,6 +615,40 @@ class AspectFillResponse:
     attempts: int = 1
 
 
+@dataclass(frozen=True, slots=True)
+class IdentifyResponse:
+    """A validated identify answer plus the telemetry the budget needs."""
+
+    result: ModelIdentification
+    raw_response: str
+    latency_ms: int
+    model: str
+    provider: str
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    attempts: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class LookupResponse:
+    """A validated grounded-lookup answer plus its telemetry.
+
+    ``grounded`` records whether the request actually carried the web-search tool: the schema
+    fallback retries without a ``response_schema`` but never without grounding, so a ``False``
+    here means the provider answered ungrounded and the facts must be discarded by the caller.
+    """
+
+    result: ResolvedFacts
+    raw_response: str
+    latency_ms: int
+    model: str
+    provider: str
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    attempts: int = 1
+    grounded: bool = True
+
+
 class VisionProvider(Protocol):
     """What ``ai_service`` needs from any provider (Gemini, the fake, a future model)."""
 
@@ -460,6 +663,14 @@ class VisionProvider(Protocol):
 
     def generate_aspects(self, request: VisionRequest) -> AspectFillResponse:  # pragma: no cover
         """Text-only call that answers missing item specifics (``images=()``)."""
+        ...
+
+    def identify(self, request: VisionRequest) -> IdentifyResponse:  # pragma: no cover
+        """Vision call that transcribes the model/part/regulator codes printed on the photos."""
+        ...
+
+    def lookup(self, request: VisionRequest) -> LookupResponse:  # pragma: no cover
+        """Grounded (web-search) call that verifies what a printed code identifies."""
         ...
 
 
@@ -512,7 +723,54 @@ def parse_aspect_fill_result(raw: str) -> AspectFillResult:
         ) from exc
 
 
-ResponseT = TypeVar("ResponseT", VisionResponse, AspectFillResponse)
+def _decode_json_object(raw: str) -> dict[str, Any]:
+    """Decode a model answer into a JSON object or raise ``VisionSchemaError``."""
+    if not raw or not raw.strip():
+        raise VisionSchemaError("The model returned an empty response.")
+    payload = strip_code_fence(raw)
+    try:
+        decoded = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        raise VisionSchemaError(f"The model returned invalid JSON: {exc.msg}") from exc
+    if not isinstance(decoded, dict):
+        raise VisionSchemaError("The model returned JSON that is not an object.")
+    return decoded
+
+
+def _validation_message(exc: ValidationError) -> str:
+    """The first Pydantic error as one readable line, in the shape the tests assert on."""
+    errors = exc.errors()
+    first = errors[0] if errors else {"msg": "invalid payload", "loc": ()}
+    location = ".".join(str(part) for part in first.get("loc", ())) or "result"
+    return f"The model response does not match the schema ({location}: {first.get('msg')})."
+
+
+def parse_identification(raw: str) -> ModelIdentification:
+    """Turn the identify pass's raw text into a :class:`ModelIdentification` or raise."""
+    decoded = _decode_json_object(raw)
+    try:
+        return ModelIdentification.model_validate(decoded)
+    except ValidationError as exc:
+        raise VisionSchemaError(_validation_message(exc)) from exc
+
+
+def parse_lookup_result(raw: str) -> ResolvedFacts:
+    """Turn the grounded lookup's raw text into :class:`ResolvedFacts` or raise.
+
+    Only the *shape* is validated here: whether the answer is trustworthy is
+    :func:`app.services.model_lookup.validate_facts`' job, because that needs the candidate
+    codes the request was built from.
+    """
+    decoded = _decode_json_object(raw)
+    try:
+        return ResolvedFacts.model_validate(decoded)
+    except ValidationError as exc:
+        raise VisionSchemaError(_validation_message(exc)) from exc
+
+
+ResponseT = TypeVar(
+    "ResponseT", VisionResponse, AspectFillResponse, IdentifyResponse, LookupResponse
+)
 
 #: Upper bound for one backoff sleep (seconds) when the caller configures none.
 MAX_BACKOFF_SECONDS = 12.0
@@ -762,15 +1020,23 @@ __all__ = [
     "ITEM_SPECIFICS_LIMIT",
     "ITEM_SPECIFICS_SCHEMA",
     "MAX_BACKOFF_SECONDS",
+    "MAX_CODE_CHARS",
+    "MAX_LOOKUP_SOURCES",
+    "MAX_PRINTED_CODES",
     "RETRYABLE_STATUS_CODES",
     "AspectFillResponse",
     "AspectFillResult",
     "AspectHint",
+    "IdentifyResponse",
     "ImageInput",
     "ItemSpecific",
     "ListingContext",
+    "LookupResponse",
+    "ModelIdentification",
+    "ResolvedFacts",
     "TITLE_HARD_LIMIT",
     "VisionError",
+    "VisionGroundingUnsupportedError",
     "VisionProvider",
     "VisionProviderError",
     "VisionRequest",
@@ -779,6 +1045,8 @@ __all__ = [
     "VisionSchemaError",
     "model_attempt_order",
     "parse_aspect_fill_result",
+    "parse_identification",
+    "parse_lookup_result",
     "parse_vision_result",
     "prepare_response_schema",
     "retry_after_seconds",

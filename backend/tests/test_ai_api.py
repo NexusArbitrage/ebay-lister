@@ -76,7 +76,7 @@ def test_generate_drafts_the_listing(client, inbox: Path) -> None:
     body = response.json()
     assert body["succeeded"] is True
     assert body["cached"] is False
-    assert body["provider_calls"] == 1
+    assert body["provider_calls"] == 2  # identify pre-pass + draft
     assert body["generation"]["status"] == "SUCCESS"
     assert body["generation"]["prompt_version"] == PROMPT_VERSION
     assert body["generation"]["result"]["title"].startswith("Vintage Band Graphic T-Shirt")
@@ -420,7 +420,7 @@ def test_generate_grounds_the_category_and_returns_grounding_warnings(
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["succeeded"] is True
-    assert body["provider_calls"] == 1
+    assert body["provider_calls"] == 2  # identify pre-pass + draft
     assert body["product"]["category_id"] == "15687"
     assert body["product"]["category_name"] == "Men's T-Shirts"
     assert body["product"]["category_path"] == "Clothing & Accessories > Men's T-Shirts"
@@ -436,7 +436,8 @@ def test_generate_grounds_the_category_and_returns_grounding_warnings(
         True,
     ]
     assert any("USED_GOOD replaced by USED_EXCELLENT" in warning for warning in body["warnings"])
-    assert body["generation"]["aux_provider_calls"] == 0
+    # The only auxiliary call is the identify pre-pass: no aspect-fill call was needed.
+    assert body["generation"]["aux_provider_calls"] == 1
     assert fake.suggestion_lookups == [
         {"q": "Vintage Band Graphic T-Shirt Black Cotton Short Sleeve Tee"}
     ]

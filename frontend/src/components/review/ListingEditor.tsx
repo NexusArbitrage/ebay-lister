@@ -19,6 +19,7 @@ import type {
 import { CategoryPicker } from "./CategoryPicker";
 import { ItemSpecificsEditor } from "./ItemSpecificsEditor";
 import { MoneyInput } from "./MoneyInput";
+import { VerifiedFacts } from "./VerifiedFacts";
 import { CompsPanel } from "../pricing/CompsPanel";
 import { MarginPanel } from "../pricing/MarginPanel";
 import type { ListingForm } from "./listingForm";
@@ -209,6 +210,8 @@ export function ListingEditor({
           </button>
         </div>
       </div>
+
+      <VerifiedFacts facts={product.latest_generation?.resolved_facts} />
 
       <section className="rounded-xl border border-slate-200 bg-white p-4">
         <label className="grid gap-1">

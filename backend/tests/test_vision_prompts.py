@@ -22,7 +22,7 @@ from app.services.listing_rules import (
     strip_markdown_and_emoji,
     tidy_listing_copy,
 )
-from app.services.vision.base import AspectHint, ListingContext, VisionResult
+from app.services.vision.base import AspectHint, ListingContext, ResolvedFacts, VisionResult
 from app.services.vision.prompts import (
     DEFAULT_SEO_RULES,
     MAX_PROMPT_ASPECT_VALUES,
@@ -543,8 +543,8 @@ def test_prompt_v3_carries_ram_label_decoding_and_accessory_free_title_rule() ->
 def test_prompt_v4_sends_the_condition_policy_on_every_surface() -> None:
     rendered = render_prompt(None, context(category_hints=(), notes="Vintage band tee"))
 
-    assert PROMPT_VERSION == "v4"
-    assert rendered.prompt_version == "v4"
+    assert PROMPT_VERSION == "v5"
+    assert rendered.prompt_version == "v5"
     assert 'USED_EXCELLENT (eBay\'s plain "Used")' in rendered.system_prompt
     assert "Never answer NEW, NEW_OTHER" in rendered.system_prompt
     assert "the photos alone never make an item new" in rendered.user_prompt
@@ -557,6 +557,81 @@ def test_prompt_v4_sends_the_condition_policy_on_every_surface() -> None:
     assert "Condition:" not in rendered.rule_instructions.replace(
         "- Condition: answer suggested_condition_code", ""
     )
+
+
+# --------------------------------------------------------------------------- #
+# Prompt v5 — verified facts from the grounded lookup, photos own what's included
+# --------------------------------------------------------------------------- #
+def verified_facts(**overrides: Any) -> ResolvedFacts:
+    """The facts a grounded lookup returns for a Fire Stick 4K Max label."""
+    payload: dict[str, Any] = {
+        "matched": True,
+        "matched_code": "LY73PR",
+        "product_name": "Amazon Fire TV Stick 4K Max (1st generation)",
+        "brand": "Amazon",
+        "generation": "1st generation (2021)",
+        "mpn": "LY73PR",
+        "specs": [{"name": "Connectivity", "value": "Wi-Fi 6"}],
+        "sources": ["https://www.amazon.co.uk/dp/B08MQZXN1X"],
+        "confidence": 0.84,
+    }
+    payload.update(overrides)
+    return ResolvedFacts.model_validate(payload)
+
+
+def test_prompt_v5_injects_the_verified_facts_and_keeps_the_photos_authoritative() -> None:
+    rendered = render_prompt(None, context(resolved_facts=verified_facts()))
+
+    assert PROMPT_VERSION == "v5"
+    assert "Verified product facts" in rendered.user_prompt
+    assert "- Product: Amazon Fire TV Stick 4K Max (1st generation)" in rendered.user_prompt
+    assert "- Generation: 1st generation (2021)" in rendered.user_prompt
+    assert "- MPN: LY73PR" in rendered.user_prompt
+    assert "- Connectivity: Wi-Fi 6" in rendered.user_prompt
+    assert "- Sources: https://www.amazon.co.uk/dp/B08MQZXN1X" in rendered.user_prompt
+    # Inclusion and the remote type stay a photo question, in the block and in the system prompt.
+    assert "verified strictly from the photos" in rendered.user_prompt
+    assert "a basic non-voice remote versus a voice remote" in rendered.system_prompt
+    assert "never claim a remote, feature or accessory you cannot see" in rendered.system_prompt
+
+
+def test_no_verified_facts_means_no_facts_block() -> None:
+    matched = render_prompt(None, context(resolved_facts=verified_facts(matched=False)))
+
+    assert "Verified product facts" not in matched.user_prompt
+    assert "Verified product facts" not in render_prompt(None, context()).user_prompt
+
+
+def test_a_template_without_the_facts_placeholder_still_receives_them() -> None:
+    """A v4 row stays active until re-seeded, so the block is appended rather than dropped."""
+    rendered = render_prompt(
+        StoredTemplate(), context(resolved_facts=verified_facts())
+    )
+
+    assert rendered.user_prompt.startswith("SKU-0001 | 2 images |  | ")
+    assert "Verified product facts" in rendered.user_prompt
+    assert rendered.user_prompt.endswith("describe only what the photos show.")
+
+
+def test_the_identify_and_lookup_prompt_contracts_render() -> None:
+    from app.services.vision.prompts import (
+        IDENTIFY_RESPONSE_SCHEMA,
+        LOOKUP_RESPONSE_SCHEMA,
+        render_identify_prompt,
+        render_lookup_prompt,
+    )
+
+    identify = render_identify_prompt(sku_code="SKU-0001", photo_count=2, notes="label on back")
+    lookup = render_lookup_prompt(brand="Amazon", codes=["LY73PR", "2AE6S-0948"])
+
+    assert identify.response_schema == IDENTIFY_RESPONSE_SCHEMA
+    assert "2 images" in identify.user_prompt
+    assert "label on back" in identify.user_prompt
+    assert "transcribe what is printed, character by character" in identify.system_prompt
+    assert lookup.response_schema == LOOKUP_RESPONSE_SCHEMA
+    assert "LY73PR, 2AE6S-0948" in lookup.user_prompt
+    assert "FCC ID / IC ID" in lookup.system_prompt
+    assert "at least one" in lookup.system_prompt
 
 
 def test_accessory_title_clauses_drop_trailing_descriptors_and_keep_remotes() -> None:

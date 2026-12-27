@@ -20,12 +20,19 @@ from typing import Any
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.services.vision.base import (
+    MAX_LOOKUP_SOURCES,
     AspectFillResponse,
+    IdentifyResponse,
+    LookupResponse,
+    VisionGroundingUnsupportedError,
     VisionProviderError,
     VisionRequest,
     VisionResponse,
+    VisionSchemaError,
     model_attempt_order,
     parse_aspect_fill_result,
+    parse_identification,
+    parse_lookup_result,
     parse_vision_result,
     retry_after_seconds,
     run_with_resilience,
@@ -81,6 +88,22 @@ def _provider_error(exc: BaseException) -> VisionProviderError:
     )
 
 
+def _looks_like_unsupported_grounding(message: str) -> bool:
+    """Whether a failure says this model cannot run the web-search tool at all."""
+    text = message.lower()
+    if "google_search" not in text and "search" not in text and "tool" not in text:
+        return False
+    return "not supported" in text or "unsupported" in text or "not available" in text
+
+
+def _looks_like_schema_tool_conflict(message: str) -> bool:
+    """Whether a failure says ``response_schema`` cannot be combined with the search tool."""
+    text = message.lower()
+    schema_named = "response_schema" in text or "response schema" in text
+    tool_named = "google_search" in text or "tool" in text
+    return schema_named and tool_named
+
+
 class GeminiVisionProvider:
     """``VisionProvider`` backed by ``client.models.generate_content``."""
 
@@ -89,6 +112,10 @@ class GeminiVisionProvider:
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings or get_settings()
         self._client: Any | None = None
+        #: Models that answered "response_schema cannot be combined with a tool". Learned at
+        #: runtime, per process: once a model has refused the schema, the lookup sends the
+        #: schema-less grounded request straight away instead of paying for the refusal again.
+        self._lookup_schema_blocked: set[str] = set()
 
     @property
     def default_model(self) -> str:
@@ -237,6 +264,168 @@ class GeminiVisionProvider:
             input_tokens=getattr(usage, "prompt_token_count", None),
             output_tokens=getattr(usage, "candidates_token_count", None),
         )
+
+    # -- printed-code identification (prompt v5) -------------------------- #
+    def identify(self, request: VisionRequest) -> IdentifyResponse:
+        """Vision call that transcribes the codes printed on the label photos."""
+        return run_with_resilience(
+            lambda model: self._attempt_identify(request, model),
+            models=self._models_for(request),
+            max_retries=self._settings.gemini_max_retries,
+            fallback_max_retries=self._settings.gemini_fallback_max_retries,
+            backoff_seconds=self._settings.gemini_retry_backoff_seconds,
+            max_backoff_seconds=self._settings.gemini_retry_max_backoff_seconds,
+            jitter=self._settings.gemini_retry_jitter,
+        )
+
+    def _attempt_identify(self, request: VisionRequest, model: str) -> IdentifyResponse:
+        from google.genai import types
+
+        client = self._client_or_raise()
+        contents: list[Any] = [types.Part.from_text(text=request.user_prompt)]
+        contents.extend(
+            types.Part.from_bytes(data=image.read_bytes(), mime_type=image.mime_type)
+            for image in request.images
+        )
+        config = types.GenerateContentConfig(
+            system_instruction=request.system_prompt,
+            temperature=(
+                self._settings.gemini_temperature
+                if request.temperature is None
+                else request.temperature
+            ),
+            response_mime_type="application/json",
+            response_schema=request.response_schema,
+        )
+
+        started = time.perf_counter()
+        try:
+            response = client.models.generate_content(model=model, contents=contents, config=config)
+        except Exception as exc:  # noqa: BLE001 - surface as a classified provider error
+            raise _provider_error(exc) from exc
+        latency_ms = int((time.perf_counter() - started) * 1000)
+
+        raw = self._raw_text(response)
+        result = parse_identification(raw)
+        usage = getattr(response, "usage_metadata", None)
+        return IdentifyResponse(
+            result=result,
+            raw_response=raw,
+            latency_ms=latency_ms,
+            model=model,
+            provider=self.name,
+            input_tokens=getattr(usage, "prompt_token_count", None),
+            output_tokens=getattr(usage, "candidates_token_count", None),
+        )
+
+    # -- grounded model lookup (prompt v5) -------------------------------- #
+    def lookup(self, request: VisionRequest) -> LookupResponse:
+        """Web-grounded call: which product carries the printed code?
+
+        ``google_search`` is attached to the request, so the answer rests on pages the model
+        actually read. Whether ``response_schema`` may travel with a tool is not guaranteed by
+        the Developer API: a refusal naming both is remembered for the model and the retry goes
+        out schema-less (JSON is still requested by mime type). A model that cannot ground at
+        all raises :class:`VisionGroundingUnsupportedError`, which is permanent — no retry, no
+        fallback model, just a warning on the draft.
+        """
+        return run_with_resilience(
+            lambda model: self._attempt_lookup(request, model),
+            models=self._models_for(request),
+            max_retries=self._settings.gemini_max_retries,
+            fallback_max_retries=self._settings.gemini_fallback_max_retries,
+            backoff_seconds=self._settings.gemini_retry_backoff_seconds,
+            max_backoff_seconds=self._settings.gemini_retry_max_backoff_seconds,
+            jitter=self._settings.gemini_retry_jitter,
+        )
+
+    def _lookup_config(self, request: VisionRequest, *, with_schema: bool) -> Any:
+        """The grounded request config: the search tool always, the schema when it is allowed."""
+        from google.genai import types
+
+        options: dict[str, Any] = {
+            "system_instruction": request.system_prompt,
+            "temperature": (
+                self._settings.gemini_temperature
+                if request.temperature is None
+                else request.temperature
+            ),
+            "response_mime_type": "application/json",
+            "tools": [types.Tool(google_search=types.GoogleSearch())],
+        }
+        if with_schema:
+            options["response_schema"] = request.response_schema
+        return types.GenerateContentConfig(**options)
+
+    def _attempt_lookup(self, request: VisionRequest, model: str) -> LookupResponse:
+        from google.genai import types
+
+        client = self._client_or_raise()
+        with_schema = bool(request.response_schema) and model not in self._lookup_schema_blocked
+        contents = [types.Part.from_text(text=request.user_prompt)]
+        config = self._lookup_config(request, with_schema=with_schema)
+
+        started = time.perf_counter()
+        try:
+            response = client.models.generate_content(
+                model=model, contents=contents, config=config
+            )
+        except Exception as exc:  # noqa: BLE001 - surface as a classified provider error
+            message = _describe(exc)
+            if _looks_like_unsupported_grounding(message):
+                raise VisionGroundingUnsupportedError(
+                    f"{model} cannot run a grounded lookup: {message}"
+                ) from exc
+            if with_schema and _looks_like_schema_tool_conflict(message):
+                # Remember the refusal and let the retry loop re-send without the schema: this
+                # metered refusal is counted as the attempt, like any other paid attempt.
+                self._lookup_schema_blocked.add(model)
+                logger.warning(
+                    "Grounded lookup for %s rejected response_schema; retrying without it: %s",
+                    model,
+                    message,
+                )
+                raise VisionSchemaError(
+                    "The grounded lookup request was refused with a response schema; retrying "
+                    "without it."
+                ) from exc
+            raise _provider_error(exc) from exc
+        latency_ms = int((time.perf_counter() - started) * 1000)
+
+        raw = self._raw_text(response)
+        result = parse_lookup_result(raw)
+        sources = list(result.sources)
+        for uri in self._grounding_sources(response):
+            if uri not in sources:
+                sources.append(uri)
+        result = result.model_copy(update={"sources": sources[:MAX_LOOKUP_SOURCES]})
+        usage = getattr(response, "usage_metadata", None)
+        return LookupResponse(
+            result=result,
+            raw_response=raw,
+            latency_ms=latency_ms,
+            model=model,
+            provider=self.name,
+            input_tokens=getattr(usage, "prompt_token_count", None),
+            output_tokens=getattr(usage, "candidates_token_count", None),
+            # Grounding is attached to every attempt: the schema is what falls back, not the tool.
+            grounded=True,
+        )
+
+    @staticmethod
+    def _grounding_sources(response: Any) -> list[str]:
+        """The web pages the grounding metadata says the answer came from."""
+        urls: list[str] = []
+        for candidate in getattr(response, "candidates", None) or []:
+            metadata = getattr(candidate, "grounding_metadata", None)
+            for chunk in getattr(metadata, "grounding_chunks", None) or []:
+                web = getattr(chunk, "web", None)
+                uri = getattr(web, "uri", None)
+                if not isinstance(uri, str) or not uri.startswith(("http://", "https://")):
+                    continue
+                if uri not in urls:
+                    urls.append(uri)
+        return urls[:MAX_LOOKUP_SOURCES]
 
     @staticmethod
     def _raw_text(response: Any) -> str:

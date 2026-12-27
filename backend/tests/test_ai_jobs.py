@@ -117,7 +117,7 @@ def test_run_job_generates_every_product(db, client, inbox: Path) -> None:
     assert finished.completed == 2
     assert finished.succeeded == 2
     assert finished.failed == 0
-    assert finished.provider_calls == 2
+    assert finished.provider_calls == 4  # identify + draft for each of the two products
     assert finished.error_code is None
     assert finished.started_at is not None and finished.finished_at is not None
     assert [item.status for item in finished.items] == [ai_job_service.AiJobItemStatus.SUCCESS] * 2
@@ -154,7 +154,7 @@ def test_non_draft_products_are_rejected_without_a_model_call(db, client, inbox:
     assert finished.items[0].generation_id is None
     assert finished.items[1].status is ai_job_service.AiJobItemStatus.SUCCESS
     assert len(generations()) == 1
-    assert finished.provider_calls == 1
+    assert finished.provider_calls == 2  # identify pre-pass + draft
 
 
 def test_run_job_keeps_going_after_a_rejected_product(db, client, inbox: Path) -> None:
@@ -273,8 +273,8 @@ def test_job_grounds_categories_and_counts_aux_calls(db, client, inbox: Path) ->
 
     assert finished.status is ai_job_service.AiJobStatus.DONE
     assert finished.items[0].status is ai_job_service.AiJobItemStatus.SUCCESS
-    assert finished.items[0].provider_calls == 2  # vision call + aspect fill
-    assert finished.provider_calls == 2
+    assert finished.items[0].provider_calls == 3  # identify pre-pass + draft + aspect fill
+    assert finished.provider_calls == 3
     assert len(fake.suggestion_lookups) == 1
     with get_session_factory()() as session:
         product = session.get(Product, seeded.product_id)
@@ -284,4 +284,4 @@ def test_job_grounds_categories_and_counts_aux_calls(db, client, inbox: Path) ->
         assert product.item_specifics.get("Brand") == "Nike"
         generation = session.scalar(select(AiGeneration).order_by(AiGeneration.id))
         assert generation is not None
-        assert generation.aux_provider_calls == 1
+        assert generation.aux_provider_calls == 2  # identify pre-pass + aspect fill

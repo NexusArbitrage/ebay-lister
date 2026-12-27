@@ -82,7 +82,10 @@ def test_generate_writes_a_successful_generation(client, inbox: Path) -> None:
 
     assert outcome.succeeded is True
     assert outcome.cached is False
-    assert outcome.provider_calls == 1
+    # Two calls: the identify pre-pass reads no code off the fake label, so no lookup is made,
+    # and the draft itself is the second call.
+    assert outcome.provider_calls == 2
+    assert outcome.generation.aux_provider_calls == 1
     assert outcome.generation.status is AiGenerationStatus.SUCCESS
     assert outcome.generation.triggered_by is AiTrigger.MANUAL
     assert outcome.generation.provider == "fake"
@@ -153,7 +156,9 @@ def test_calls_today_counts_attempts_not_products(client, inbox: Path) -> None:
     generate(seeded.product_id)  # cache hit: no new provider call
 
     with session() as db:
-        assert ai_service.calls_today(db) == 1
+        # One identify call + one draft call, both charged to the single generation row; the
+        # second run hits both caches and spends nothing.
+        assert ai_service.calls_today(db) == 2
         assert db.scalar(select(func.count()).select_from(AiGeneration)) == 1
 
 
@@ -186,8 +191,8 @@ def test_provider_failure_is_recorded_on_the_generation(client, inbox: Path) -> 
     assert outcome.generation.status is AiGenerationStatus.ERROR
     assert outcome.generation.error_code == "VISION_PROVIDER_ERROR"
     assert outcome.generation.result is None
-    # 1 first attempt + GEMINI_MAX_RETRIES retries, all of them paid calls.
-    assert outcome.provider_calls == get_settings().gemini_max_retries + 1
+    # 1 identify call + (1 first attempt + GEMINI_MAX_RETRIES retries), all of them paid.
+    assert outcome.provider_calls == 1 + get_settings().gemini_max_retries + 1
     assert outcome.product.title is None
     assert len(generation_rows()) == 1
     # A failed attempt never poisons the cache.
@@ -201,7 +206,7 @@ def test_schema_violation_is_retried_then_succeeds(client, inbox: Path) -> None:
     outcome = generate(seeded.product_id, provider=flaky)
 
     assert outcome.succeeded is True
-    assert outcome.provider_calls == 2
+    assert outcome.provider_calls == 3  # identify + 1 invalid draft + 1 good draft
     assert outcome.generation.error_code is None
 
 
@@ -212,7 +217,7 @@ def test_transient_503_is_retried_then_succeeds(client, inbox: Path) -> None:
     outcome = generate(seeded.product_id, provider=flaky)
 
     assert outcome.succeeded is True
-    assert outcome.provider_calls == 3
+    assert outcome.provider_calls == 4  # identify + 2 transient drafts + 1 good draft
     assert outcome.generation.model == flaky.default_model
     assert outcome.generation.error_code is None
 
@@ -230,9 +235,10 @@ def test_fallback_model_takes_over_when_the_primary_keeps_answering_503(
     outcome = generate(seeded.product_id, provider=flaky, settings=settings)
 
     assert outcome.succeeded is True
-    assert outcome.provider_calls == 5
+    assert outcome.provider_calls == 6  # identify + the five draft attempts
     assert outcome.generation.model == "fake-fallback"
     assert outcome.generation.error_code is None
+    # ``calls`` counts draft calls only, so the identify pre-pass does not shift the script.
     assert flaky.calls == 5
 
 
@@ -250,8 +256,9 @@ def test_a_fallback_model_that_also_fails_records_every_paid_attempt(
     assert outcome.succeeded is False
     assert outcome.generation.status is AiGenerationStatus.ERROR
     assert outcome.generation.error_code == "VISION_PROVIDER_ERROR"
-    # 1 + GEMINI_MAX_RETRIES on the primary, 1 + GEMINI_FALLBACK_MAX_RETRIES on the fallback.
-    assert outcome.provider_calls == (settings.gemini_max_retries + 1) + (
+    # 1 identify call + ((1 + GEMINI_MAX_RETRIES) on the primary + (1 +
+    # GEMINI_FALLBACK_MAX_RETRIES) on the fallback), every one of them a paid call.
+    assert outcome.provider_calls == 1 + (settings.gemini_max_retries + 1) + (
         settings.gemini_fallback_max_retries + 1
     )
 
@@ -583,9 +590,10 @@ def test_grounding_assigns_the_top_leaf_suggestion_and_stores_candidates(
         "USED_GOOD replaced by USED_EXCELLENT" in warning for warning in outcome.warnings
     )
     assert not any("mapped to" in warning for warning in outcome.warnings)
-    # Brand was already answered, so no auxiliary provider call was spent.
-    assert outcome.provider_calls == 1
-    assert (outcome.generation.aux_provider_calls or 0) == 0
+    # Brand was already answered, so no aspect-fill call was spent: the only auxiliary call is
+    # the identify pre-pass, and the draft itself is the second call.
+    assert outcome.provider_calls == 2
+    assert outcome.generation.aux_provider_calls == 1
 
 
 
@@ -724,11 +732,11 @@ def test_aspect_fill_answers_missing_required_aspect_and_counts_aux_budget(
     assert outcome.succeeded is True
     # Only the requested missing aspects are merged; colour/material/type are ignored.
     assert outcome.product.item_specifics == {"Brand": "Nike"}
-    assert outcome.generation.aux_provider_calls == 1
-    assert outcome.provider_calls == 2
+    assert outcome.generation.aux_provider_calls == 2  # identify pre-pass + aspect fill
+    assert outcome.provider_calls == 3
     assert provider.aspect_calls == 1
     with session() as db:
-        assert ai_service.calls_today(db) == 2  # main row + aux call
+        assert ai_service.calls_today(db) == 3  # main row + the two aux calls
 
 
 #: A leaf category whose MPN aspect is published under its long name (e.g. cat ``184979``).
@@ -770,7 +778,7 @@ def test_aspect_fill_stores_an_mpn_alias_answer_under_the_requested_name(
     assert outcome.succeeded is True
     assert outcome.product.item_specifics["Manufacturer Part Number"] == "010-02060"
     assert "MPN" not in outcome.product.item_specifics
-    assert outcome.generation.aux_provider_calls == 1
+    assert outcome.generation.aux_provider_calls == 2  # identify pre-pass + aspect fill
     assert provider.aspect_calls == 1
 
 
@@ -785,10 +793,10 @@ def test_aspect_fill_provider_failure_degrades_to_a_warning(client, inbox: Path)
 
     assert outcome.succeeded is True
     assert "Brand" not in outcome.product.item_specifics
-    assert outcome.generation.aux_provider_calls == settings.gemini_max_retries + 1
+    assert outcome.generation.aux_provider_calls == 1 + settings.gemini_max_retries + 1
     assert any("Aspect auto-fill failed" in warning for warning in outcome.warnings)
     with session() as db:
-        assert ai_service.calls_today(db) == 1 + settings.gemini_max_retries + 1
+        assert ai_service.calls_today(db) == 1 + 1 + settings.gemini_max_retries + 1
 
 
 def test_aspect_fill_is_skipped_when_the_budget_is_spent(client, inbox: Path) -> None:

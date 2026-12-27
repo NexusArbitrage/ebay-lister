@@ -429,6 +429,33 @@ written twice and the model's raw JSON is always kept for auditing (`raw_respons
   version and the SEO rules all feed the hash. Re-generating an unchanged product returns the
   stored draft with `cached: true` and costs no call; `{"force": true}` always rerolls, and
   editing a rule invalidates the cache because the rules are part of the hash.
+* **Printed codes become verified facts (prompt `v5`).** Before the draft is written, a
+  two-stage pre-pass runs (`gemini_model_lookup_enabled`, on by default):
+  1. **identify** — a vision call transcribes the model / part / FCC / IC codes printed on the
+     photos, character by character, and never interprets them;
+  2. **resolve** — a grounded (`google_search`) call verifies what that code identifies, with
+     the FCC/IC ID used as the fallback when a model number was misread (an OCR slip such as
+     `M3N6RA` for `M3N5RA`).
+
+  Both answers are cached: `ai_identifications` per `(product, photo digest, identify prompt)`
+  and `ai_model_lookups` per brand + code set (`lookup_key`). A positive lookup never expires,
+  a negative one expires after `GEMINI_LOOKUP_NO_MATCH_TTL_DAYS` (30), and a later unit whose
+  label shows only part of the code set (no FCC ID in frame) still reuses the facts verified
+  for the full set. Facts enter the prompt only through `model_lookup.validate_facts` — a
+  matched candidate code, at least `GEMINI_LOOKUP_MIN_CONFIDENCE` (0.6), a real source URL and
+  a brand/name overlap — so a plausible-looking name can never be smuggled into the copy. The
+  verified name, generation, MPN and specs are woven into the prompt (and the aspect-fill
+  prompt) as “Verified product facts…”, while included items and the type of any remote stay a
+  photo question. The facts are kept on `ai_generations.resolved_facts` and shown in the
+  review editor's **Verified facts** card with their sources.
+* **Every pre-pass failure is a warning, never a failed draft.** No label photo, no printed
+  code, no published match, a rejected match, an ungrounded model or an exhausted budget all
+  degrade to the photo-and-notes draft with a message the reviewer sees — for example
+  *“No printed model number found — photograph the label for verified specifics.”* The
+  identify and lookup calls count against `GEMINI_DAILY_CALL_BUDGET` (recorded on
+  `ai_generations.aux_provider_calls`, never a second generation row), and the pre-pass gives
+  way before the draft: with a budget of one call per day, nothing is identified and the draft
+  still runs.
 * **Failures are data.** A provider error or a non-JSON reply is retried with exponential
   backoff and jitter (`GEMINI_MAX_RETRIES`, `GEMINI_RETRY_BACKOFF_SECONDS`,
   `GEMINI_RETRY_MAX_BACKOFF_SECONDS`, `GEMINI_RETRY_JITTER`), honouring a `Retry-After` hint;

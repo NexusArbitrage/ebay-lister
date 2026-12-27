@@ -109,6 +109,11 @@ os.environ.update(
         "EBAY_PAYMENT_POLICY_ID": "",
         "EBAY_RETURN_POLICY_ID": "",
         "GEMINI_MODEL": "gemini-3.5-flash-lite",
+        # Printed-code identify → resolve pre-pass (prompt v5): pinned so a developer's .env
+        # cannot switch it off (or change the guardrail) for the suite.
+        "GEMINI_MODEL_LOOKUP_ENABLED": "true",
+        "GEMINI_LOOKUP_MIN_CONFIDENCE": "0.6",
+        "GEMINI_LOOKUP_NO_MATCH_TTL_DAYS": "30",
         # Vision retries: a zero backoff means the failure paths a test exercises never sleep,
         # and a blank fallback model keeps a developer's .env from changing the recorded model.
         "GEMINI_MAX_RETRIES": "2",
@@ -213,6 +218,10 @@ _MUTABLE_TABLES = (
     "vinted_accounts",
     "vinted_sync_runs",
     "photos",
+    # The identify / lookup caches: a verified code set must not leak into the next test, or a
+    # test that expects a paid lookup would silently read its neighbour's cached answer.
+    "ai_identifications",
+    "ai_model_lookups",
     "ai_generations",
     "publish_items",
     "product_status_history",
