@@ -6,8 +6,8 @@ they can prove the two properties the module exists for:
 * **Call shape** — one page of inventory items, one offer lookup per SKU (eBay refuses to page
   the offer collection without a ``sku``), one page of orders, and a hard stop at
   ``EBAY_SYNC_MAX_PAGES``.
-* **State rules** — a sold-out listing becomes ``SOLD``, an ended offer becomes ``ENDED``, a
-  quantity eBay omitted is left alone instead of being written as zero, and one rejected SKU
+* **State rules** — a sold-out listing becomes ``SOLD``, even when the bulk item collection
+  still reports a stale ``1``, an ended offer becomes ``ENDED``, a quantity eBay omitted is
   lookup is reported without costing the rest of the run.
 
 Rows are seeded straight into the session (a product, its SKU and its listing) because a service
@@ -325,6 +325,132 @@ def test_sync_marks_a_sold_out_listing_as_sold_when_the_item_omits_availability(
     assert listing.offer_status is OfferStatus.SOLD
     assert listing.quantity == 0
     assert listing.quantity_sold == 1
+
+
+def test_sync_marks_a_sold_out_listing_as_sold_when_the_bulk_item_count_is_stale(
+    db_session, fake, sync_client
+) -> None:
+    """The bulk item collection still says ``1``; the offer the same run fetched knows better."""
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", 1)]
+    # Exactly what a sold-out test sale left behind: PUBLISHED at 0, OUT_OF_STOCK, one sold.
+    fake.all_offers = [
+        _offer("SKU-0001", available_quantity=0, listing_status="OUT_OF_STOCK", sold_quantity=1)
+    ]
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert product.status is ProductStatus.SOLD
+    assert product.sold_at is not None
+    # Sold out means no units are left to advertise, whatever the stale count said.
+    assert product.quantity == 0
+    assert outcome.products_updated == 1
+    listing = _listing_row(db_session, product)
+    assert listing.offer_status is OfferStatus.SOLD
+    assert listing.quantity == 0
+    assert listing.quantity_sold == 1
+
+
+def test_a_second_catalogue_sync_keeps_a_sold_out_row_sold_with_a_stale_item_count(
+    db_session, fake, sync_client
+) -> None:
+    """Run twice: the second catalogue sync must not undo the sale the first one recorded."""
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", 1)]
+    fake.all_offers = [
+        _offer("SKU-0001", available_quantity=0, listing_status="OUT_OF_STOCK", sold_quantity=1)
+    ]
+
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+    assert product.status is ProductStatus.SOLD
+
+    second = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert second.changes_recorded == 0
+    assert second.conflicts == 0
+    assert product.status is ProductStatus.SOLD
+    assert product.quantity == 0
+    listing = _listing_row(db_session, product)
+    assert listing.offer_status is OfferStatus.SOLD
+    assert listing.quantity == 0
+    assert listing.quantity_sold == 1
+
+
+def test_sync_never_republishes_a_sold_row_from_a_stale_item_count(
+    db_session, fake, sync_client
+) -> None:
+    """An offer that says nothing about stock leaves a SOLD row exactly where it is."""
+    settings, client = sync_client
+    product = _seed(
+        db_session,
+        sku="SKU-0001",
+        quantity=0,
+        status=ProductStatus.SOLD,
+        offer_status=OfferStatus.SOLD,
+    )
+    # The bulk collection claims a unit back, but it also carries no availableQuantity and no
+    # listing status: nothing here proves the listing is sellable again.
+    fake.inventory_items = [_item("SKU-0001", 1)]
+    fake.all_offers = [_offer("SKU-0001", sold_quantity=1)]
+
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert product.status is ProductStatus.SOLD
+    assert product.quantity == 0
+    listing = _listing_row(db_session, product)
+    assert listing.offer_status is OfferStatus.SOLD
+    assert listing.quantity == 0
+
+
+def test_sync_republishes_a_sold_row_when_the_offer_reports_stock_back(
+    db_session, fake, sync_client
+) -> None:
+    """The one thing that may publish a SOLD row again is the offer carrying stock."""
+    settings, client = sync_client
+    product = _seed(
+        db_session,
+        sku="SKU-0001",
+        quantity=0,
+        status=ProductStatus.SOLD,
+        offer_status=OfferStatus.SOLD,
+    )
+    # The seller restocked on eBay: the offer itself now advertises two units.
+    fake.inventory_items = [_item("SKU-0001", 2)]
+    fake.all_offers = [
+        _offer("SKU-0001", available_quantity=2, listing_status="ACTIVE", sold_quantity=1)
+    ]
+
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert product.status is ProductStatus.PUBLISHED
+    assert product.quantity == 2
+    listing = _listing_row(db_session, product)
+    assert listing.offer_status is OfferStatus.PUBLISHED
+    assert listing.quantity == 2
+    assert listing.quantity_sold == 1
+
+
+@pytest.mark.parametrize(
+    ("item_quantity", "offer_quantity", "expected"),
+    [
+        (1, 0, 0),  # A stale bulk count can never inflate stock above the offer's own count.
+        (3, 5, 3),  # Neither side can raise the other: the smaller of the two wins.
+        (5, None, 5),  # Only the item block answered.
+        (None, 4, 4),  # Only the offer answered.
+        (None, None, None),  # eBay told us nothing, so nothing is written.
+    ],
+)
+def test_ebay_quantity_reconciles_the_item_block_with_the_offer(
+    item_quantity: int | None, offer_quantity: int | None, expected: int | None
+) -> None:
+    assert (
+        inventory_sync._ebay_quantity(
+            _item("SKU-0001", item_quantity), _offer("SKU-0001", available_quantity=offer_quantity)
+        )
+        == expected
+    )
 
 
 def test_sync_reads_the_quantity_from_the_offer_when_the_item_omits_it(

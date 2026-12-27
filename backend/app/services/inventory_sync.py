@@ -111,6 +111,9 @@ SKIP_NO_SKU: Final = "NO_SKU"
 #: eBay listing statuses (``listing.listingStatus``) that mean the listing is gone.
 EXTERNALLY_ENDED_LISTING_STATUSES = frozenset({"ENDED", "INACTIVE"})
 
+#: ``listing.listingStatus`` of a published listing whose stock has run out.
+LISTING_STATUS_OUT_OF_STOCK: Final = "OUT_OF_STOCK"
+
 
 @dataclass(frozen=True, slots=True)
 class SyncSkip:
@@ -742,6 +745,7 @@ def _apply_product(
     """Write one product's eBay state onto ``products`` and its ``product_listings`` row."""
     offer = _primary_offer(product_offers, product)
     ebay_quantity = _ebay_quantity(item, offer)
+    offer_available = inventory.offer_available_quantity(offer)
     ebay_price_cents, ebay_currency = _offer_price(offer)
     raw_offer_status = _raw_offer_status(offer)
     ebay_listing_status = _offer_listing_status(offer)
@@ -752,13 +756,41 @@ def _apply_product(
     # still counts it. The larger of the two keeps both signals honest without double counting.
     sold_count = max(units_sold, inventory.offer_listing_sold_quantity(offer) or 0)
     # eBay keeps the offer published while the count reaches zero, so "published at 0 units
-    # after some sold" is the one shape that is really a SOLD listing.
-    sold_out = status is OfferStatus.PUBLISHED and ebay_quantity == 0 and sold_count > 0
+    # after some sold" is the one shape that is really a SOLD listing. The offer proves it
+    # three ways — its own ``availableQuantity: 0``, an ``OUT_OF_STOCK`` listing status, or a
+    # count of zero — and any one of them is enough: the bulk ``GET /inventory_item``
+    # collection has been seen still reporting ``1`` for a listing that had sold out, so that
+    # count must never be the reason a sale is passed over.
+    sold_out = (
+        status is OfferStatus.PUBLISHED
+        and sold_count > 0
+        and (
+            ebay_quantity == 0
+            or offer_available == 0
+            or ebay_listing_status == LISTING_STATUS_OUT_OF_STOCK
+        )
+    )
     # A product we believed was live, which eBay now knows nothing about: worth reporting,
     # but never a reason to abort the run or to blank the stored numbers.
     missing = offer is None and item is None and not sync_error and _claims_ebay_presence(product)
 
     listing = _listing_row(db, product, marketplace_id, offer_id)
+
+    # Only the offer itself bringing stock back may republish a listing eBay has already sold
+    # out. A stale item count, an offer that stays silent and a missing offer all leave it
+    # SOLD, so consecutive catalogue syncs can neither undo a sale nor flip the row back and
+    # forth between SOLD and LIVE.
+    restocked = offer_available is not None and offer_available > 0
+    if (
+        listing is not None
+        and listing.offer_status is OfferStatus.SOLD
+        and status in (OfferStatus.PUBLISHED, None)
+        and not restocked
+    ):
+        sold_out = True
+    if sold_out:
+        # Nothing is left to sell: a stale count must not put units back on a sold-out row.
+        ebay_quantity = 0
 
     # A listing we believed was PUBLISHED that eBay now reports UNPUBLISHED (or with a dead
     # listingStatus) ended on eBay, not a refresh crash — treating it as ENDED keeps it out of
@@ -971,7 +1003,7 @@ def _apply_product(
     product.last_ebay_sync_at = now
 
     previous_status = product.status
-    if _apply_status(db, product, status, sold_out=sold_out, now=now):
+    if _apply_status(db, product, status, sold_out=sold_out, restocked=restocked, now=now):
         product_updated = True
         recorded += _record_status_change(
             db, run_id, product, listing, previous_status, now=now
@@ -1319,6 +1351,7 @@ def _apply_status(
     status: OfferStatus | None,
     *,
     sold_out: bool,
+    restocked: bool,
     now: datetime,
 ) -> bool:
     """Move the product's status when eBay's answer says it moved (audited, ``actor=EBAY``)."""
@@ -1350,6 +1383,19 @@ def _apply_status(
             db, product, ProductStatus.SOLD, reason="Sold out on eBay", actor=StatusActor.EBAY
         )
         product.sold_at = product.sold_at or now
+        return True
+
+    if product.status is ProductStatus.SOLD:
+        if not restocked:
+            # A sold row stays sold: only the offer reporting stock back may publish it again.
+            return False
+        approval_service.record_status(
+            db,
+            product,
+            ProductStatus.PUBLISHED,
+            reason="Back in stock on eBay",
+            actor=StatusActor.EBAY,
+        )
         return True
 
     if product.status in (ProductStatus.PUBLISHING, ProductStatus.PUBLISH_FAILED):
@@ -1437,19 +1483,25 @@ def _offer_listing_status(offer: dict[str, Any] | None) -> str:
 
 
 def _ebay_quantity(item: dict[str, Any] | None, offer: dict[str, Any] | None) -> int | None:
-    """Units eBay says are left for one SKU: the item's availability block, else the offer's.
+    """Units eBay says are left for one SKU, from the item block and the offer's own count.
 
     ``GET /sell/inventory/v1/inventory_item`` is the documented source
     (``availability.shipToLocationAvailability.quantity``), but the collection a catalogue sync
-    walks has been observed without that block — which used to leave every sold-out test sale
-    looking live, because ``None`` is not ``0``. The offer the same run already looked up
-    carries ``availableQuantity``, so it is the fallback that costs nothing; both missing still
-    means "eBay told us nothing" and nothing is written.
+    walks has been observed both without that block — which used to leave every sold-out sale
+    looking live, because ``None`` is not ``0`` — and still reporting a stale ``1`` for a
+    listing whose offer had already sold out. The offer the same run already looked up carries
+    ``availableQuantity``, so the two are reconciled here: when both are present the smaller
+    wins, which keeps a stale bulk count from inflating stock above what the offer will still
+    sell. One present is the answer; both missing means "eBay told us nothing" and nothing is
+    written.
     """
-    quantity = inventory.availability_quantity(item)
-    if quantity is not None:
-        return quantity
-    return inventory.offer_available_quantity(offer)
+    item_quantity = inventory.availability_quantity(item)
+    offer_quantity = inventory.offer_available_quantity(offer)
+    if item_quantity is not None and offer_quantity is not None:
+        return min(item_quantity, offer_quantity)
+    if item_quantity is not None:
+        return item_quantity
+    return offer_quantity
 
 
 def _offer_price(offer: dict[str, Any] | None) -> tuple[int | None, str]:
