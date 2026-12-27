@@ -1065,6 +1065,141 @@ ends a missing listing with the id/ad cleanup.
 | Resolve a `PRICE` conflict with `PULL_LOCALLY` / `PUSH_LOCAL` | pull: product + listing ancestor updated (0 calls); push: 1 `bulkUpdatePriceQuantity` call, `PUSHED_TO_EBAY` |
 | Single sync of a DRAFT/refresh-pending row | `200` with `skipped[]` and `ebay_calls=0`, no eBay requests |
 
+## Vinted via Dotb (ROADMAP P2-12) — mirror, invoicing, payouts
+
+Vinted is read through the **Dotb Public REST API v1** and never written to: every row below is a
+local mirror or a local accounting record, and the only route that talks to Dotb is
+`POST /api/v1/vinted/sync`. The whole feature is **dormant until `DOTB_API_TOKEN` is set** (a blank
+token means `GET /vinted/sync/status` reports `configured=false` and no Dotb call is ever made) and
+every write method on the provider raises `VintedWriteDisabledError` **before the socket** while
+`VINTED_WRITE_ENABLED=false` / `VINTED_DIRECT_PUBLISH_ENABLED=false`. Three migrations carry it:
+`0018_vinted_orders_and_invoicing`, `0019_vinted_invoicing_and_vat_treatments` and
+`0020_vinted_payouts_and_dispatch_channel`.
+
+**The mirror (Phase 1A)** — `vinted_accounts`, `vinted_orders`, `vinted_order_items`,
+`vinted_events`, `vinted_sync_runs`:
+
+* **`POST /vinted/sync` is the one sync path** (`app/services/vinted/sync.py`): accounts, then
+  orders over the `VINTED_SYNC_LOOKBACK_DAYS` window (re-reading `VINTED_SYNC_OVERLAP_DAYS` before
+  its start, so a late status change at the boundary is never missed), one `GET /orders/{id}`
+  refresh per new or changed order (capped by `VINTED_MAX_ORDER_REFRESHES`, which keeps a 60-day
+  backfill inside Dotb's 60 requests/minute budget), then events. It reports `dotb_calls`,
+  `accounts_synced`, `orders_fetched`/`created`/`upserted`, `items_upserted`/`removed`,
+  `products_linked`, `events_fetched`/`processed`/`ignored`/`failed`, `orders_cleared`,
+  `invoices_issued`, `credit_notes_issued` and `dispatch_units_recorded`, and stores its run row.
+  A body of `{"lookback_days": N}` overrides the window. `409` when the token lacks a read scope,
+  `422` when the token is blank or the lookback is out of range, `502` when Dotb errors.
+* **Lifecycle** is derived locally (`VintedOrderLifecycle`): `IN_TRANSIT` → `DELIVERED_HOLD`
+  (inside `VINTED_CLEAR_HOLD_DAYS`, with `estimated_clear_at` stamped) → `CLEARED_AVAILABLE` →
+  `WITHDRAWN` once a payout batches the order, with `RETURNED_REFUNDED` and `CANCELLED` beside it.
+* **Events** arrive two ways and dedupe on one key: the poller's `GET /events` and the dormant
+  Standard Webhooks receiver `POST /vinted/webhooks/dotb` (signature verified against
+  `DOTB_WEBHOOK_SECRET`, `event_id` from the body's `id` with the `webhook-id` header as fallback,
+  `401` on a bad signature, `422` while the secret is blank). The receiver stores and acknowledges;
+  the next sync processes what it stored.
+* **Pull-only by default:** `VINTED_BACKGROUND_SYNC_MINUTES=0` means no timer
+  (`app/workers/vinted_sync.py`) — Dotb is read when the operator presses **Sync** on `/vinted`.
+
+**VAT invoicing (Phase 1B)** — `vinted_invoices`, driven by `app_settings['accounting.seller_identity']`
+and `app_settings['accounting.vinted_invoicing']` (both editable on `/settings`):
+
+* **Numbering and PDFs:** `VIN-…` invoices and `VCN-…` credit notes from independent counters, the
+  seller block frozen into `seller_snapshot`, and the stored snapshot rendered by
+  `GET /vinted/invoices/{invoice_number}/pdf` — so a reprint is identical even after the settings
+  change. `uq_vinted_invoices_order_doc` makes an order invoice once and credit at most once.
+* **VAT resolution, failing safe to `STANDARD`:** the order-item override
+  (`PATCH /vinted/orders/{dotb_order_id}/items/{dotb_order_item_id}`, refused `409` once the order
+  has an invoice) → `products.vat_treatment` → `accounting.vinted_invoicing.zero_rated_catalog_ids`
+  → the default. A VAT-registered seller left at `vat_rate_pct` 0 falls back to the UK 20% standard
+  rate; an unregistered seller charges none. A line whose SKU resolves to no catalogue product puts
+  the order on a VAT-review hold (`hold_unlinked_for_vat_review`) rather than guessing.
+* **Generation:** `POST /vinted/invoices/generate` issues every due invoice (or just the named
+  `dotb_order_ids`), reports its `skipped[]` reasons and, in the same run, the one linked credit
+  note owed for any invoiced order since refunded or cancelled;
+  `POST /vinted/invoices/{invoice_number}/credit-note` does one by hand. The tax point is the
+  clearing date (cash basis), not the order date.
+
+**Payout ledger (Phase 2A)** — `vinted_payouts`, `vinted_payout_adjustments`,
+`vinted_orders.vinted_payout_id` / `withdrawn_at`:
+
+* **No payout is ever pulled from Dotb.** A withdrawal is recorded either **by hand**
+  (`POST /vinted/payouts`) or from **the bank's own CSV** (`POST /vinted/payouts/import/preview`
+  then `POST /vinted/payouts/import`), and the cleared orders it batches are proposed by `EXACT`,
+  then `FIFO`, then `SUBSET_SUM` matching (`POST /vinted/payouts/match-preview` proposes without
+  writing). A withdrawal that does not reconcile is refused (`409`), a duplicate bank line is caught
+  by `row_hash`, and the CSV export (`GET /vinted/payouts/{payout_id}/export.csv`) carries the
+  `RECONCILIATION` trailer.
+* **Balance and VAT views** are 0-call reads: `GET /vinted/balance` (per currency: in transit,
+  delivered hold, unbatched cleared, withdrawn) and `GET /vinted/vat-summary` (tax-point VAT by rate
+  and treatment, with `pending_tax_point` and `uninvoiced_cleared`; `409` when the window spans
+  several currencies unless `currency` is given).
+
+**The 22 routes** (all under `/api/v1`; **only** `POST /vinted/sync` reads Dotb):
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/vinted/accounts` | mirrored Vinted accounts |
+| GET | `/vinted/sync/status` | configuration flags, mirror counts, last run, invoice counts |
+| POST | `/vinted/sync` | the one Dotb read (accounts, orders, per-order refreshes, events) |
+| GET | `/vinted/orders` | `?lifecycle_state=&status=&account_id=&from=&to=&q=&limit=&offset=`, newest first |
+| GET | `/vinted/orders/{dotb_order_id}` | order + items (with the resolved VAT treatment) + events + invoice/credit note + `vat_review_hold` |
+| GET | `/vinted/events` | `?status=&event_type=&limit=&offset=` |
+| POST | `/vinted/webhooks/dotb` | dormant Standard Webhooks receiver (`401` bad signature, `422` while the secret is blank) |
+| GET | `/vinted/invoices` | `?doc_type=&dotb_order_id=&limit=&offset=` |
+| GET | `/vinted/invoices/{invoice_number}` | one document with its frozen lines |
+| GET | `/vinted/invoices/{invoice_number}/pdf` | `application/pdf` rendered from the stored snapshot |
+| POST | `/vinted/invoices/generate` | issue due invoices + owed credit notes → `{issued, credit_notes, skipped}` (`409` while invoicing is off) |
+| POST | `/vinted/invoices/{invoice_number}/credit-note` | issue one credit note (`409` if already credited, or the document is not an invoice) |
+| PATCH | `/vinted/orders/{dotb_order_id}/items/{dotb_order_item_id}` | set or clear the VAT treatment override (`409` once invoiced) |
+| GET | `/vinted/balance` | per-currency in-transit / delivered-hold / unbatched-cleared / withdrawn buckets |
+| GET | `/vinted/vat-summary` | `?from=&to=&currency=` tax-point VAT by rate |
+| GET | `/vinted/payouts` | recorded withdrawals, newest first |
+| POST | `/vinted/payouts` | record a manual withdrawal (`404` unknown order, `409` unreconciled / already batched) |
+| GET | `/vinted/payouts/{payout_id}` | one withdrawal with its orders and adjustments |
+| GET | `/vinted/payouts/{payout_id}/export.csv` | the withdrawal as `text/csv` + `RECONCILIATION` trailer |
+| POST | `/vinted/payouts/match-preview` | propose the orders a withdrawal would batch (0 writes) |
+| POST | `/vinted/payouts/import/preview` | preview a bank CSV against the cleared orders (0 writes, `422` unparseable) |
+| POST | `/vinted/payouts/import` | record the confirmed CSV lines (`404`/`409`/`422`) |
+
+**Dispatch side (Phase 2B).** Vinted parcels share the one queue with eBay: `dispatch_units.channel`
+is `EBAY` or `VINTED`, `POST /api/v1/dispatch/vinted/refresh` re-derives the `VINTED` rows from the
+local mirror (**0 Dotb calls**), and a pickable line whose SKU has no catalogue product is listed in
+the `unlinked_vinted_items` panel on `/dispatch` with a count. The dispatch payloads stay money-free
+by contract (`app/schemas/dispatch.py`, asserted by `tests/test_dispatch_api.py`).
+
+**Frontend.** `/vinted` (`VintedOrdersPage`) has three tabs — orders, payouts, VAT — with the
+`VintedSyncBar`, `VintedKpiBar`, the order drawer (items, VAT override, invoice, credit note, PDF
+link) and the `ImportBankCsvDialog` / `RecordWithdrawalDialog`; `/dispatch` adds the
+`UnlinkedVintedPanel` above the queue.
+
+**Configuration** (`backend/.env`; every key has a safe default, a blank token keeps the feature
+dormant):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DOTB_API_TOKEN` | *(blank)* | Dotb API token (dashboard → Settings → API tokens); blank = unconfigured, no Dotb call is ever made |
+| `DOTB_API_BASE_URL` | `https://dotb.io/api/public/v1` | the Dotb Public REST API v1 base URL |
+| `DOTB_WEBHOOK_SECRET` | *(blank)* | Standard Webhooks signing secret (`whsec_…`) for `POST /vinted/webhooks/dotb`; blank refuses every delivery |
+| `DOTB_API_SCOPES` | `accounts_read orders_read items_read` | informational — the scopes the token holds, shown on `/vinted` |
+| `VINTED_WRITE_ENABLED` | `false` | master gate for any write back to Vinted; every write raises before the socket |
+| `VINTED_DIRECT_PUBLISH_ENABLED` | `false` | the second gate, for direct publishing — also off |
+| `VINTED_REQUEST_TIMEOUT_SECONDS` | `30` | seconds per HTTP phase for Dotb calls |
+| `VINTED_SYNC_LOOKBACK_DAYS` | `60` | how far back a sync walks `/orders` |
+| `VINTED_SYNC_OVERLAP_DAYS` | `2` | extra days re-read before the window start |
+| `VINTED_CLEAR_HOLD_DAYS` | `14` | days a delivered order stays `DELIVERED_HOLD` |
+| `VINTED_MAX_ORDER_REFRESHES` | `50` | cap on per-order `GET /orders/{id}` refreshes in one sync |
+| `VINTED_BACKGROUND_SYNC_MINUTES` | `0` | minutes between background syncs; `0` = pull-only |
+
+The seller identity, the invoicing switches and counters, the VAT rate, the zero-rated catalogue
+ids and the invoice prefixes live in `app_settings` (`accounting.seller_identity`,
+`accounting.vinted_invoicing`, editable on `/settings`), not in env.
+
+**Tests** (all offline — no Dotb call is ever made): `tests/vinted_factory.py` and
+`test_vinted_{client,mapper,signing,sync,api,invoicing,payouts,dispatch}.py`, 165 tests in total.
+**Nothing here has been exercised against live Dotb yet**, there is no Vinted listing mirror
+(`GET /items`) so a Vinted sale never decrements `products.quantity`, and Vinted payouts have no
+Xero path — see `ROADMAP.md`, P2-12.
+
 ## eBay Finances — payouts and fee breakdown (ROADMAP P9)
 
 The Finances page (`/finances`) answers "what did each eBay payout actually earn?" without
@@ -1653,5 +1788,23 @@ before the first label from the orphan tray on `/ingest`.
 | 6 | R2 image upload + eBay inventory/offer publish (dry-run + live) | **done** |
 | 7 | Inventory management: sync, inline price/quantity edits, drawer copy edits, end listing, dispatch pick list | **done** |
 
-Phase 2 (webhooks, per-marketplace listing state) is scaffolded in the schema only.
+The pre-live priorities that landed on top of those steps (`ROADMAP.md` carries the detail, and
+every one of them is documented in a section above):
+
+| Item | Scope | Status |
+|---|---|---|
+| P1 | Category-required item specifics validation + AI auto-fill | **done** |
+| P5 | COGS, net margin calculator and eBay UK sold comps | **done** |
+| P6 | Promoted Listings Standard (campaign link, ad rate, non-fatal publish hook) | **done** |
+| P7 | Stale stock end & recreate (search refresh) | **done** |
+| P8 | Two-way Seller Hub sync (manual eBay edits reconcile back) | **done** |
+| P9 | eBay Finances: payouts and fee breakdown | **done** |
+| P2-9 | Direct, manual-only Xero integration (replaces LinkMyBooks) | **done** |
+| P2-11 | Automated daily SQLite backups to a private R2 bucket | **done** |
+| P2-12 | Vinted via Dotb: read-only mirror, VAT invoicing, payout ledger, unified dispatch | **done** through Phase 2B — the live Dotb smoke sync, the listing mirror and payouts → Xero are open |
+| — | Dispatch overhaul: label ≠ dispatch, bulk packed dispatch, Pick & Pack sheet | **Phase 1 done**; Phase 2 (bulk label PDF) deferred; Phase 3 (hand-over reconciliation) not scoped |
+| — | Staff Roles & Accounts: auth, owner/staff roles, route gating, parcel audit trail | **not started** (scoped in `ROADMAP.md`) |
+
+Phase 2 (webhooks, per-marketplace listing state) is scaffolded in the schema only. The one-user,
+no-auth assumption still holds until *Staff Roles & Accounts* is built.
 

@@ -1,7 +1,9 @@
 # Pre-Live Roadmap — What Ships Before Real Inventory
 
-> **Status:** P1–P9, P2-9 and P2-11 are implemented. The *Completed Baseline* plus those priorities
-> describe what the code does today, and this file records what remains before live inventory.
+> **Status:** P1–P9, P2-9, P2-11 and P2-12 are implemented (P2-12 through Phase 2B; its live
+> validation and the listing mirror are still open below). The *Completed Baseline* plus those
+> priorities describe what the code does today, and this file records what remains before live
+> inventory.
 > **Companion docs:** `PLAN.md` is the Phase 1 build plan (source of truth for what was built),
 > `README.md` documents the shipped behaviour, endpoint by endpoint.
 
@@ -94,6 +96,27 @@ are additive. Each priority is independently shippable and independently testabl
       lacks Browse approval. The default comps phrase (`comp_query`) is the brand plus the opening
       ~8 title words — no SEO tail, no internal `product_code` — and the panel's search box (or
       `q` / `{"query": …}` on the routes) lets the owner override it without editing the title.
+
+- [x] **P6 — Promoted Listings Standard (campaign link, per-listing ad rate, publish hook):**
+      Sell Marketing API v1 behind the same estimate-first discipline: an opt-in campaign link, a
+      per-listing bid percentage (`NULL` = account default, `0` = opt out, `2.0–100.0`), and a
+      **non-fatal** ad stage after publishing. — shipped as migration `0011_promoted_listings`
+      (`products.ad_rate_pct` with `ck_products_ad_rate_pct_range`, `product_listings.ad_id` /
+      `ad_rate_pct` / `ad_status`, `publish_runs.ad_summary`, and
+      `app_settings['ebay.promoted_listings']` seeded with a `0.0` account default, no campaign
+      and `auto_advertise=false`), `app/services/ebay/marketing.py` (`plan_ads`,
+      `create_ads`/`remove_ads`/`read_ads`/`update_ad_rate`, `apply_ads`,
+      `remove_ads_for_products`, `sync_ads` on
+      `bulk_create_ads_by_inventory_reference` / `bulk_delete_ads_by_inventory_reference`, the
+      `AD_CAMPAIGN_NOT_CONFIGURED` / `MARKETING_SCOPE_MISSING` guards), the `sell.marketing`
+      OAuth tier (widest set, then the pre-P6 core set, then the publisher-only set),
+      `GET`/`PUT /api/v1/marketing/campaign` + `POST /api/v1/marketing/campaign/{verify,ensure}`
+      + `POST /api/v1/marketing/ads[/sync]`, `POST`/`DELETE /api/v1/inventory/{product_id}/ad`
+      and `POST /api/v1/inventory/{product_id}/ads/sync` (1 counted call each), `ad_calls` priced
+      into `POST /publish/estimate`, the ad-rate field in `/review`, the inventory drawer, the
+      margin quote and batch assign, the Settings → *Promoted Listings* card, and
+      `tests/test_marketing_service.py` / `test_marketing_api.py` / `test_publish_ads.py`.
+      An upgraded install spends **0** extra calls until a campaign is linked and advertised.
 
 - [x] **P7 — Stale Stock End & Recreate (Search Refresh):** Withdraw a live offer and republish
       the same offer (new `listingId`, fresh "listed" timestamp) for stock that has gone stale in
@@ -190,6 +213,80 @@ are additive. Each priority is independently shippable and independently testabl
       `tests/xero_factory.py` + `test_xero_{client,payload,service,api}.py`. Dormant by default:
       `XERO_PUSH_ENABLED=false`, blank credentials and an unverified mapping refuse every push.
 
+- [x] **P2-12 — Vinted via Dotb (read-only mirror, VAT invoicing, cash-basis payout ledger,
+      unified dispatch):** mirror Vinted accounts, orders, items and events from the Dotb Public
+      REST API v1, issue the VAT invoices and credit notes locally, reconcile withdrawals against
+      cleared orders, and pick Vinted parcels beside eBay ones on the one shelf walk. — shipped as
+      migrations `0018_vinted_orders_and_invoicing` (`vinted_accounts`, `vinted_orders`,
+      `vinted_order_items`, `vinted_events`, `vinted_sync_runs`, plus the
+      `accounting.seller_identity` / `accounting.vinted_invoicing` seeds),
+      `0019_vinted_invoicing_and_vat_treatments` (`vinted_invoices` with its frozen line snapshot
+      and the per-item `STANDARD` / `ZERO` VAT treatment), and
+      `0020_vinted_payouts_and_dispatch_channel` (`vinted_payouts`,
+      `vinted_payout_adjustments`, `vinted_orders.vinted_payout_id` / `withdrawn_at` and
+      `dispatch_units.channel`), `app/services/vinted/` (`dotb.py` client on
+      `DOTB_API_BASE_URL` with metering, `transport.py`, `signing.py` Standard Webhooks verify,
+      `mapper.py` payload → mirror, `errors.py` typed codes, `sync.py` the one sync path,
+      `dispatch.py` the local Vinted pick rows, `invoicing.py` + `invoice_pdf.py` the VAT ledger
+      and PDFs, `payouts.py` + `bank_csv.py` the cash-basis ledger and bank-CSV import,
+      `vat_summary.py`), `app/services/vinted_service.py` (0-call reads),
+      `app/workers/vinted_sync.py` (`VINTED_BACKGROUND_SYNC_MINUTES=0` — pull-only by default),
+      the 22 `/api/v1/vinted/*` routes (only `POST /vinted/sync` reads Dotb) plus the unified
+      `/api/v1/dispatch*` queue, the `/vinted` page (orders | payouts | VAT tabs, KPI bar, sync
+      bar, order drawer, bank-CSV import and manual-withdrawal dialogs) and the
+      `UnlinkedVintedPanel` on `/dispatch`, and `tests/vinted_factory.py` +
+      `test_vinted_{client,mapper,signing,sync,api,invoicing,payouts,dispatch}.py` (165 tests, all
+      offline). **Dormant by default and never yet exercised live:** `DOTB_API_TOKEN` is blank,
+      every write method on the provider raises `VintedWriteDisabledError` before the socket
+      (`VINTED_WRITE_ENABLED=false`, `VINTED_DIRECT_PUBLISH_ENABLED=false`), and the webhook
+      receiver refuses every delivery until `DOTB_WEBHOOK_SECRET` is set.
+
+## Vinted via Dotb (ROADMAP P2-12) — what is shipped and what is not
+
+The Vinted side is **fixture-tested, not live-tested**: the mapper, the sync, the invoicing and
+the payout ledger are covered by 165 offline tests against `tests/vinted_factory.py`, but no Dotb
+payload has ever reached them and every `vinted_*` table is still empty. Phases 1A–2B are in
+`main`; what follows is the honest list of what is left.
+
+- [x] **Phase 1A — read-only mirror:** accounts, orders, order items and events, one sync path
+      (`POST /vinted/sync`), the local `IN_TRANSIT` / `DELIVERED_HOLD` / `CLEARED_AVAILABLE` /
+      `RETURNED_REFUNDED` / `CANCELLED` lifecycle with `VINTED_CLEAR_HOLD_DAYS`, the dormant
+      Standard Webhooks receiver (`POST /vinted/webhooks/dotb`, deduped on the same Dotb event id
+      the poller sees) and the `/vinted` orders tab.
+- [x] **Phase 1B — local VAT invoicing:** invoice and credit-note numbering
+      (`VIN`/`VCN` prefixes), the `accounting.seller_identity` seller block frozen into
+      `seller_snapshot`, three-tier VAT resolution failing safe to `STANDARD`, the per-item
+      override (`409` once invoiced), the hold for VAT review on unlinked lines, and the
+      stored-snapshot PDF reprint (`GET /vinted/invoices/{invoice_number}/pdf`, 0 Dotb calls).
+- [x] **Phase 2A — cash-basis payout ledger:** manual withdrawals and confirmed bank-CSV imports
+      (`EXACT` / `FIFO` / `SUBSET_SUM` matching, `RECONCILIATION` CSV trailer, duplicate `row_hash`
+      protection), the tax point stamped on the clearing date, and the `GET /vinted/vat-summary`
+      rate table plus the `GET /vinted/balance` buckets.
+- [x] **Phase 2B — Vinted on the unified dispatch queue:** `dispatch_units.channel = VINTED` rows
+      derived from the local mirror (`POST /dispatch/vinted/refresh`, 0 Dotb calls), a catalogue
+      SKU join, and the unlinked-items panel for pickable Vinted lines with no shelf position.
+
+Remaining:
+
+- [ ] **First live Dotb smoke sync:** put `DOTB_API_TOKEN` in `backend/.env`, restart the API and
+      run `POST /api/v1/vinted/sync` (accounts → orders → per-order refresh → events), then
+      `POST /api/v1/dispatch/vinted/refresh`. Success means mirrored accounts/orders/items/events
+      land, `GET /vinted/sync/status` reports `configured=true` with the call count, `VINTED`
+      dispatch rows appear for pickable lines, and the unlinked panel lists anything whose SKU has
+      no catalogue product. This is the gate that proves the fixture-shaped mapper survives real
+      Dotb payloads; whatever it rejects gets fixed before any further Vinted work.
+- [ ] **Vinted listing mirror (`GET /items`) + cross-channel stock sync / cross-listing:** there is
+      no Vinted inventory mirror today — a Vinted sale never decrements `products.quantity`, and
+      there is no price/quantity write path back to Dotb. Scope the item mirror, the SKU ↔ `items`
+      join, stock decrement on a mirrored sale, and only then un-stub the ten write methods
+      (guarded by `VINTED_WRITE_ENABLED` / `VINTED_DIRECT_PUBLISH_ENABLED`, which stay `false`
+      until live reads are verified).
+- [ ] **Vinted payouts → Xero push:** Vinted appears nowhere in `xero_service.py`,
+      `app/services/xero/` or `app/api/v1/xero.py`. A Vinted withdrawal is a local ledger row with
+      a CSV export only; pushing it needs the same gates the eBay payout push has (disabled flag,
+      connected organisation, verified mapping, reconciled payout, local + remote duplicate
+      checks) plus a Vinted-specific mapping decision (marketplace fee / postage / VAT lines).
+
 ## Dispatch Overhaul — Three Phases
 
 The warehouse surface is being rebuilt in three shippable phases. Phase 1 is done; Phase 2 is
@@ -233,6 +330,45 @@ download); Phase 3 is deliberately unscoped until Phase 1 has been used for a re
       against the marketplace and the carrier once Phase 1 has run for a real week — a bulk
       hand-over manifest, an "unmatched label" report and returns/refund linkage. This phase gets
       its own scope before it is built; Phase 1 is what this roadmap commits to today.
+
+## Staff Roles & Accounts (not yet scoped)
+
+The app is still **one user, one machine, no auth**: `app/api/deps.py` exposes only `DbSession`,
+`SettingsDep`, `StorageDep`, `EbayClientDep`, `BackupStoreDep`, `XeroClientDep` and
+`VintedClientDep` — no identity dependency, no `users` / `roles` / `sessions` table, no login
+screen, and `app/core/exceptions.py` maps `403 → FORBIDDEN` without a single route raising it.
+Everything here is greenfield (nothing half-built to finish, and nothing to salvage); it is
+written down now so the dispatch-only role is designed against the boundary that **already
+exists** rather than against a new one. Separate from Dispatch Overhaul Phase 3, which is
+hand-over reconciliation, not access control.
+
+- [ ] **Authentication + `users` / `roles` schema:** a `users` table (email, password hash,
+      `role` = `OWNER` | `STAFF`, `is_active`, `created_at`, `last_login_at`) and a session table
+      (opaque id, expiry, revocable) behind one FastAPI dependency — `current_user` — that every
+      gated router depends on, with a local-only `POST /auth/login` / `POST /auth/logout` /
+      `GET /auth/me`. One `OWNER` row seeded by migration with a forced first-login password
+      change; no public sign-up route and no third-party identity provider.
+- [ ] **Two roles, one boundary that already holds:** `owner` keeps every surface (`/review`,
+      `/labels`, `/ingest`, `/publish`, `/inventory`, `/vinted`, `/finances`, `/settings`, and
+      every eBay, Xero and backup route); `staff` is restricted **strictly** to the unified
+      dispatch queue. The contract is already in the code: `app/schemas/dispatch.py` carries **no
+      money field on purpose**, and `tests/test_dispatch_api.py` asserts the exact response key
+      sets, walks every payload with `_assert_no_money_keys` and forbids the dispatch surface from
+      importing `finances`, `xero`, `invoicing` or `payouts` — so a dispatch-only role can be
+      enforced by route gating alone, with **no change to any dispatch payload**.
+- [ ] **Route gating across the API and the UI:** a role dependency on every router except
+      `/health`, `/config` (the non-secret snapshot) and the nine dispatch routes (`GET /dispatch`,
+      `POST /dispatch/vinted/refresh`, `POST /dispatch/packed/dispatch`, and the
+      pick/unpick/pack/unpack/dispatch/undispatch stamps); a `staff` session that reaches anything
+      else gets a typed `403 FORBIDDEN` in the existing error envelope. Read-only `/media`
+      thumbnails stay reachable to both roles because dispatch rows carry `thumbnail_url`. The
+      frontend renders the nav from one `GET /auth/me` read: the staff shell shows `/dispatch`
+      only, and every other route redirects rather than merely hiding the link.
+- [ ] **Audit trail of who stamped each parcel:** `dispatch_units.picked_by` / `packed_by` /
+      `dispatched_by` (nullable FK to `users.id`, `NULL` for the eBay `FULFILLED` sync stamp and
+      for pre-auth rows) written by every stamp route, shown as an actor column on the queue and
+      the Pick & Pack sheet, plus a read-only "who moved what today" list for the owner. Stamps
+      stay idempotent: a repeated pick keeps the original actor and timestamp.
 
 ## Production Cutover Checklist
 
