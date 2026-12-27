@@ -2,10 +2,11 @@
 
 Three jobs, all free of the network and of FastAPI so they can be tested on their own:
 
-* **Keys** — :func:`normalise_code`, :func:`candidate_codes` and
+* **Keys** — :func:`strip_code_prefix`, :func:`normalise_code`, :func:`candidate_codes` and
   :func:`compute_lookup_key` turn "what the identify pass read off the label" into the
   canonical cache key, so the same Fire Stick label photographed on two SKUs is one paid
-  search.
+  search. The label wording (``FCC ID:``, ``MODEL NO:``) is dropped first, so a transcript can
+  never key a code differently from the value a lookup answers with.
 * **Cache** — one row per product photo set in ``ai_identifications`` and one row per code set
   in ``ai_model_lookups``. A positive lookup never expires; a negative one expires after
   ``GEMINI_LOOKUP_NO_MATCH_TTL_DAYS``. :func:`find_cached_lookup` also honours a **partial
@@ -84,10 +85,36 @@ _STOPWORDS = frozenset(
 #: Separators that carry no meaning in a printed code (``2AE6S-0948`` == ``2AE6S0948``).
 _CODE_NOISE = re.compile(r"[^A-Z0-9]")
 
+#: Label keywords that *name* a code instead of being part of it. They are only removed when an
+#: explicit separator follows (``FCC: X``, ``P/N: X``), or — for the multi-word forms a rating
+#: plate actually prints — when whitespace does (``FCC ID X``, ``MODEL NO. X``, ``PART NO. X``).
+#: A bare code therefore survives untouched: ``IC2000``, ``PN50`` and ``MPN500`` are not keywords
+#: followed by a separator, so they are never cut down to ``2000`` / ``50`` / ``500``.
+_CODE_PREFIX = re.compile(
+    r"^(?:"
+    r"(?:FCC\s*ID|IC\s*ID|MODEL\s*NO|PART\s*NO)\s*\.?\s*[:#\-]\s*"
+    r"|(?:FCC\s*ID|IC\s*ID|MODEL\s*NO|PART\s*NO)\s*\.?\s+"
+    r"|(?:FCC|IC|MODEL|PART|MPN|P/N)\s*[:#\-]\s*"
+    r")",
+    re.IGNORECASE,
+)
+
 
 def normalise_code(value: str | None) -> str:
     """Comparison/key form of a printed code: upper-case ``A-Z0-9`` only."""
     return _CODE_NOISE.sub("", str(value or "").upper())
+
+
+def strip_code_prefix(value: str | None) -> str:
+    """A printed code without the label wording that introduced it.
+
+    ``"FCC ID: 2A4DH-6392"`` → ``"2A4DH-6392"`` and ``"MODEL NO. M3N6RA"`` → ``"M3N6RA"``, so a
+    transcript with the label wording still yields the code the lookup answers with. A code that
+    merely *starts* like a keyword (``IC2000``, ``PN50``) has no separator or space after it and
+    is returned unchanged.
+    """
+    cleaned = " ".join(str(value or "").split())
+    return _CODE_PREFIX.sub("", cleaned, count=1).strip(" .,;:-")
 
 
 def normalise_brand(value: str | None) -> str:
@@ -96,18 +123,27 @@ def normalise_brand(value: str | None) -> str:
 
 
 def code_keys(codes: Sequence[str]) -> tuple[str, ...]:
-    """The normalised, deduplicated, sorted keys of a candidate-code list."""
-    keys = {normalise_code(code) for code in codes}
+    """The normalised, deduplicated, sorted keys of a candidate-code list.
+
+    Label wording is dropped here too (:func:`strip_code_prefix`), so ``["MODEL NO: LY73PR"]``,
+    ``["LY73PR"]`` and a lookup answer naming either form all key to the same code.
+    """
+    keys = {normalise_code(strip_code_prefix(code)) for code in codes}
     keys.discard("")
     return tuple(sorted(keys))
 
 
 def candidate_codes(identification: ModelIdentification) -> tuple[str, ...]:
-    """The codes worth searching for, as printed (model numbers and regulator IDs alike)."""
+    """The codes worth searching for, as printed (model numbers and regulator IDs alike).
+
+    The label wording in front of a code (``FCC ID:``, ``MODEL NO:``, ``P/N:``) is dropped, so
+    ``FCC ID: 2A4DH-6392`` is searched for, keyed on and guarded as ``2A4DH-6392`` — the form a
+    grounded lookup answers with when it matches on the regulator ID of an OCR-slipped label.
+    """
     seen: set[str] = set()
     ordered: list[str] = []
     for code in identification.printed_codes:
-        cleaned = " ".join(str(code).split()).strip(" .,;:-").upper()
+        cleaned = strip_code_prefix(code).upper()
         key = normalise_code(cleaned)
         if not key or key in seen:
             continue
@@ -150,7 +186,7 @@ def validate_facts(
     """
     if not facts.matched:
         return "the lookup found no published match"
-    matched = normalise_code(facts.matched_code)
+    matched = normalise_code(strip_code_prefix(facts.matched_code))
     if not matched:
         return "the lookup named no code it matched"
     if matched not in set(code_keys(candidates)):
@@ -333,7 +369,9 @@ def store_lookup(
     row.brand = normalise_brand(brand)
     row.codes = list(codes)
     row.matched = verified is not None
-    row.matched_code = normalise_code(verified.matched_code) if verified else None
+    row.matched_code = (
+        normalise_code(strip_code_prefix(verified.matched_code)) if verified else None
+    )
     row.product_name = (verified.product_name or None) if verified else None
     row.generation = (verified.generation or None) if verified else None
     row.mpn = (verified.mpn or None) if verified else None
@@ -389,5 +427,6 @@ __all__ = [
     "photo_digest",
     "store_identification",
     "store_lookup",
+    "strip_code_prefix",
     "validate_facts",
 ]

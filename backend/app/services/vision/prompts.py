@@ -280,6 +280,8 @@ Rules that always apply:
   MPN, FCC ID, IC ID) and for any code moulded or printed on the housing.
 - Copy each code exactly as printed, including dashes (for example 2AE6S-0948). Ignore serial
   numbers (S/N), MAC addresses, Wi-Fi passwords, barcodes and the QR SKU label.
+- Give the code alone, without the wording printed in front of it: 2A4DH-6392 rather than
+  "FCC ID: 2A4DH-6392", M3N6RA rather than "MODEL NO: M3N6RA".
 - If a label is visible but you cannot read a code reliably, leave it out of printed_codes
   rather than guessing: a wrong code costs a paid web search and verifies nothing.
 - label_visible is true only when a printed label, rating plate or moulded code is legible.
@@ -313,7 +315,9 @@ IDENTIFY_RESPONSE_SCHEMA: dict[str, Any] = {
             "items": {"type": "string"},
             "description": (
                 "Every model, part and regulator code printed on the item or its label, "
-                "copied exactly (e.g. S3L46N, LY73PR, 2AE6S-0948). Empty when none is legible."
+                "copied exactly (e.g. S3L46N, LY73PR, 2AE6S-0948) and without the label "
+                "wording in front of it (2A4DH-6392, not 'FCC ID: 2A4DH-6392'). Empty when "
+                "none is legible."
             ),
         },
         "brand": {

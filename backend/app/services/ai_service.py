@@ -448,7 +448,9 @@ def _resolve_lookup(
 
     Nothing enters the draft unverified: a cached positive row is reused, a fresh answer must
     pass :func:`app.services.model_lookup.validate_facts`, and every other outcome (no match,
-    rejected, unsupported, transport failure, no budget) becomes a warning with no facts.
+    rejected, unsupported, transport failure, no budget) becomes a warning with no facts. Only a
+    genuine no-match is cached (as a negative row for ``ttl_days``); a guardrail rejection is
+    logged and warned about but never cached, because it indicts the transcript, not the product.
     """
     codes = model_lookup.candidate_codes(identification)
     if not codes:
@@ -467,6 +469,13 @@ def _resolve_lookup(
             )
             return hit.facts, spent
         warnings.append(model_lookup.MSG_LOOKUP_UNMATCHED.format(code=codes[0]))
+        logger.warning(
+            "Model lookup for product %s reused the cached no-match for %s (row %s, expires %s)",
+            product.id,
+            list(codes),
+            hit.row.id,
+            hit.row.expires_at,
+        )
         return None, spent
 
     if not _budget_headroom(db, settings, already_spent=spent):
@@ -510,18 +519,28 @@ def _resolve_lookup(
         min_confidence=settings.gemini_lookup_min_confidence,
     )
     if reason is not None:
-        # Cache the refusal as a negative row (with the TTL) so the same bad answer is not paid
-        # for again, and tell the reviewer why the code did not become a fact.
-        model_lookup.store_lookup(
-            db,
-            brand=brand,
-            codes=codes,
-            facts=facts.model_copy(update={"matched": False}),
-            ttl_days=ttl_days,
-        )
         if facts.matched:
+            # The lookup *did* answer, and the guardrail refused the answer: the transcript is
+            # what is wrong (a misread code, a code the label never showed), not the product.
+            # Warn and leave the code set uncached, so the next read of the label — and the next
+            # re-run — can still verify it instead of being refused for a month by a negative row.
+            logger.warning(
+                "Model lookup for product %s was rejected: %s (codes=%s, matched_code=%s)",
+                product.id,
+                reason,
+                list(codes),
+                facts.matched_code,
+            )
             warnings.append(model_lookup.MSG_LOOKUP_REJECTED.format(code=codes[0], reason=reason))
         else:
+            # A genuine "nothing published matches this code": remember it (with the TTL) so the
+            # same search is not paid for again, and tell the reviewer why the code is not a fact.
+            model_lookup.store_lookup(db, brand=brand, codes=codes, facts=facts, ttl_days=ttl_days)
+            logger.warning(
+                "Model lookup for product %s found no published match for %s",
+                product.id,
+                list(codes),
+            )
             warnings.append(model_lookup.MSG_LOOKUP_UNMATCHED.format(code=codes[0]))
         return None, spent
 

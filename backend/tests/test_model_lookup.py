@@ -148,6 +148,75 @@ def test_candidate_codes_keep_the_printed_form_and_drop_noise() -> None:
     assert model_lookup.candidate_codes(identification) == ("LY73PR", "2AE6S-0948", "12")
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        # The wording a rating plate prints in front of a code is not part of the code.
+        ("FCC ID: 2A4DH-6392", "2A4DH-6392"),
+        ("FCC ID 2A4DH-6392", "2A4DH-6392"),
+        ("IC ID: 24273-6392", "24273-6392"),
+        ("IC ID 24273-6392", "24273-6392"),
+        ("MODEL NO: M3N6RA", "M3N6RA"),
+        ("MODEL NO. M3N6RA", "M3N6RA"),
+        ("PART NO: LY73PR", "LY73PR"),
+        ("PART NO. LY73PR", "LY73PR"),
+        ("FCC: AUQI-7436", "AUQI-7436"),
+        ("IC: 1849A-7436", "1849A-7436"),
+        ("MODEL: M3N6RA", "M3N6RA"),
+        ("MPN: LY73PR", "LY73PR"),
+        ("P/N: LY73PR", "LY73PR"),
+        # A code that merely starts like a keyword has no separator after it and is left alone.
+        ("IC2000", "IC2000"),
+        ("PN50", "PN50"),
+        ("MPN500", "MPN500"),
+        ("MODEL2000", "MODEL2000"),
+        ("LY73PR", "LY73PR"),
+        ("S3L46N", "S3L46N"),
+    ],
+)
+def test_the_label_wording_is_stripped_but_a_bare_code_is_not(raw: str, expected: str) -> None:
+    stripped = model_lookup.strip_code_prefix(raw)
+
+    assert stripped == expected
+    assert model_lookup.normalise_code(stripped) == model_lookup.normalise_code(expected)
+
+
+def test_candidate_codes_drop_the_label_wording_from_a_real_transcript() -> None:
+    """SKU-0044's label as the identify pass actually transcribed it."""
+    identification = ModelIdentification.model_validate(
+        {
+            "printed_codes": [
+                "M3N6RRA",
+                "FCC ID: 2A4DH-6392",
+                "IC ID: 24273-6392",
+                "MODEL NO: M3N6RA",
+                "P/N: LY73PR",
+                "IC2000",
+            ],
+            "label_visible": True,
+        }
+    )
+
+    # The regulator IDs and the model number survive as the codes a lookup answers with; the
+    # bare code that only looks like a keyword keeps all of its characters.
+    assert model_lookup.candidate_codes(identification) == (
+        "M3N6RRA",
+        "2A4DH-6392",
+        "24273-6392",
+        "M3N6RA",
+        "LY73PR",
+        "IC2000",
+    )
+
+
+def test_a_transcript_with_the_label_wording_keys_the_same_lookup() -> None:
+    """The same label read with or without its wording is one paid search, not two."""
+    plain = model_lookup.compute_lookup_key("Amazon", FIRE_STICK_CODES)
+    prefixed = model_lookup.compute_lookup_key("Amazon", ["MODEL NO: LY73PR", "FCC ID: 2AE6S-0948"])
+
+    assert prefixed == plain
+
+
 def test_an_identification_accepts_a_comma_separated_string_and_clamps_confidence() -> None:
     identification = ModelIdentification.model_validate(
         {"printed_codes": "S3L46N, 2A4DH-6392", "label_visible": True, "confidence": 4.2}
@@ -405,7 +474,7 @@ def test_a_second_unit_with_a_partial_label_skips_the_lookup(client, inbox: Path
     provider = fire_stick_provider()
     generate(full.product_id, provider=provider)
 
-    provider._identify_payload = {
+    provider.identify_payload = {
         **FIRE_STICK_IDENTIFY,
         "printed_codes": ["LY73PR"],  # the FCC ID is out of frame on this unit
     }
@@ -429,7 +498,9 @@ def test_an_ocr_slipped_model_number_is_recovered_through_its_fcc_id(client, inb
     provider = fire_stick_provider(
         identify_payload={
             **FIRE_STICK_IDENTIFY,
-            "printed_codes": ["M3N6RA", "2A4DH-6392"],
+            # The label as the identify pass really transcribed it: the wording in front of each
+            # code, and a doubled R in the model number.
+            "printed_codes": ["M3N6RRA", "FCC ID: 2A4DH-6392", "IC ID: 24273-6392"],
         },
         lookup_payload={
             **FIRE_STICK_LOOKUP,
@@ -451,6 +522,11 @@ def test_an_ocr_slipped_model_number_is_recovered_through_its_fcc_id(client, inb
     assert facts["product_name"] == "Amazon Fire TV Stick 4K (3rd generation)"
     assert "- MPN: M3N5RA" in provider.draft_requests[0].user_prompt
     assert lookup_rows()[0].matched_code == "2A4DH6392"  # stored normalised for partial hits
+    # The lookup was asked about codes, never about the label wording in front of them.
+    assert (
+        "Candidate codes read from the label: M3N6RRA, 2A4DH-6392, 24273-6392"
+        in provider.lookup_requests[0].user_prompt
+    )
 
 
 def test_an_unverified_code_is_a_warning_and_is_remembered_as_a_negative(
@@ -497,7 +573,35 @@ def test_a_match_outside_the_candidate_codes_is_discarded(client, inbox: Path) -
         for warning in outcome.warnings
     )
     assert "Verified product facts" not in provider.draft_requests[0].user_prompt
-    assert lookup_rows()[0].matched is False
+    # A rejection blames the transcript, not the product: nothing is cached for it.
+    assert lookup_rows() == []
+
+
+def test_a_rejected_match_does_not_poison_the_code_set_for_a_month(client, inbox: Path) -> None:
+    """SKU-0044: a garbled transcript must not block the code set from being verified later."""
+    seeded = seed_product(client, inbox)
+    provider = fire_stick_provider(
+        lookup_payload={**FIRE_STICK_LOOKUP, "matched_code": "M3N5RA"},  # not on this label
+    )
+
+    rejected = generate(seeded.product_id, provider=provider)
+
+    assert rejected.succeeded is True
+    assert rejected.generation.resolved_facts is None
+    assert lookup_rows() == []  # no negative row, so no 30-day TTL to wait out
+    assert provider.lookup_calls == 1
+
+    # The same code set looked up again answers properly: the facts land and the row is positive.
+    provider.lookup_payload = {**FIRE_STICK_LOOKUP}
+    recovered = generate(seeded.product_id, provider=provider, force=True)
+
+    assert recovered.succeeded is True
+    facts = recovered.generation.resolved_facts
+    assert facts is not None
+    assert facts["mpn"] == "LY73PR"
+    assert provider.lookup_calls == 2  # the retry really was a second paid lookup
+    rows = lookup_rows()
+    assert len(rows) == 1 and rows[0].matched is True and rows[0].expires_at is None
 
 
 def test_unsupported_grounding_degrades_to_the_photo_only_draft(client, inbox: Path) -> None:
