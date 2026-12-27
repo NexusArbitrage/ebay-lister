@@ -100,7 +100,9 @@ def test_generate_writes_a_successful_generation(client, inbox: Path) -> None:
     assert outcome.product.brand == "Screen Stars"
     assert outcome.product.category_name == "Men's T-Shirts"
     assert outcome.product.item_specifics["Type"] == "T-Shirt"
-    assert outcome.product.condition_code == "USED_GOOD"
+    # The fake vision model suggests USED_GOOD; the notes state no condition, so the policy
+    # normalises the granular guess to plain Used (condition id 3000).
+    assert outcome.product.condition_code == "USED_EXCELLENT"
     assert outcome.product.ai_generated_at is not None
 
 
@@ -574,9 +576,13 @@ def test_grounding_assigns_the_top_leaf_suggestion_and_stores_candidates(
     # Draft specifics were narrowed to the new leaf (Brand/Size) + Brand/MPN.
     assert set(outcome.product.item_specifics) == {"Brand", "Size"}
 
-    # The suggested USED_GOOD is not permitted in 15687; it collapsed to USED_EXCELLENT.
+    # The fake suggests USED_GOOD and the notes state no condition: the policy normalises it to
+    # plain Used, which 15687 permits, so the reviewer gets the override warning and no mapping.
     assert outcome.product.condition_code == "USED_EXCELLENT"
-    assert any("mapped to USED_EXCELLENT" in warning for warning in outcome.warnings)
+    assert any(
+        "USED_GOOD replaced by USED_EXCELLENT" in warning for warning in outcome.warnings
+    )
+    assert not any("mapped to" in warning for warning in outcome.warnings)
     # Brand was already answered, so no auxiliary provider call was spent.
     assert outcome.provider_calls == 1
     assert (outcome.generation.aux_provider_calls or 0) == 0
@@ -843,3 +849,110 @@ def test_cache_hit_spends_zero_ebay_calls_and_keeps_a_manual_category(
     assert len(fake.requests) == requests_after_first
     assert second.product.category_id == "15687"
     assert second.product.category_source == "manual"
+
+
+# --------------------------------------------------------------------------- #
+# Condition policy (PLAN.md §5 / D17): notes decide, everything else is plain Used
+# --------------------------------------------------------------------------- #
+def condition_payload(code: str | None) -> dict:
+    """The default fake answer with one condition grade, so the policy can be driven."""
+    return {**DEFAULT_PAYLOAD, "suggested_condition_code": code}
+
+
+def test_a_new_condition_in_the_notes_reaches_the_product(
+    client, inbox: Path
+) -> None:
+    seeded = seed_product(client, inbox, notes="condition: new, unworn with tags")
+    _fake, ebay_client, settings = gb_ebay()
+
+    outcome = generate(seeded.product_id, settings=settings, ebay_client=ebay_client)
+
+    # The notes said new, so the model's USED_GOOD guess is overridden — and 15687 permits NEW.
+    assert outcome.product.condition_code == "NEW"
+    assert any("USED_GOOD replaced by NEW" in warning for warning in outcome.warnings)
+    assert not any("mapped to" in warning for warning in outcome.warnings)
+
+
+def test_a_photo_only_new_guess_becomes_plain_used_with_a_warning(
+    client, inbox: Path
+) -> None:
+    seeded = seed_product(client, inbox)
+    _fake, ebay_client, settings = gb_ebay()
+    provider = FakeVisionProvider(payload=condition_payload("NEW"))
+
+    outcome = generate(
+        seeded.product_id, provider=provider, settings=settings, ebay_client=ebay_client
+    )
+
+    # Photos alone can never make an item new: the grade is dropped to eBay's plain "Used".
+    assert outcome.product.condition_code == "USED_EXCELLENT"
+    assert any(
+        "Condition NEW replaced by USED_EXCELLENT" in warning for warning in outcome.warnings
+    )
+    assert not any("mapped to" in warning for warning in outcome.warnings)
+
+
+def test_a_for_parts_guess_stands_when_the_notes_are_silent(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    _fake, ebay_client, settings = gb_ebay()
+    provider = FakeVisionProvider(payload=condition_payload("FOR_PARTS_OR_NOT_WORKING"))
+
+    outcome = generate(
+        seeded.product_id, provider=provider, settings=settings, ebay_client=ebay_client
+    )
+
+    assert outcome.product.condition_code == "FOR_PARTS_OR_NOT_WORKING"
+    assert not any("replaced by" in warning for warning in outcome.warnings)
+
+
+def test_a_granular_guess_is_normalised_to_plain_used_when_the_notes_are_silent(
+    client, inbox: Path
+) -> None:
+    seeded = seed_product(client, inbox)
+    _fake, ebay_client, settings = gb_ebay()
+    provider = FakeVisionProvider(payload=condition_payload("USED_GOOD"))
+
+    outcome = generate(
+        seeded.product_id, provider=provider, settings=settings, ebay_client=ebay_client
+    )
+
+    assert outcome.product.condition_code == "USED_EXCELLENT"
+    assert any(
+        "USED_GOOD replaced by USED_EXCELLENT" in warning for warning in outcome.warnings
+    )
+
+
+def test_a_manual_condition_is_never_rewritten_by_the_policy(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox, notes="condition: new")
+    _fake, ebay_client, settings = gb_ebay()
+    with session() as db:
+        product = ai_service.get_product(db, seeded.product_id)
+        product.condition_code = "USED_GOOD"
+        db.commit()
+
+    outcome = generate(seeded.product_id, settings=settings, ebay_client=ebay_client)
+
+    assert outcome.product.condition_code == "USED_GOOD"
+
+
+def test_the_re_apply_path_uses_the_policy_as_well(client, inbox: Path) -> None:
+    """``apply_result`` is also the cache-reuse path, so it must not trust the suggestion."""
+    seeded = seed_product(client, inbox, notes="small repair at the left cuff")
+    result = VisionResult.model_validate(condition_payload("NEW"))
+
+    with session() as db:
+        product = ai_service.get_product(db, seeded.product_id)
+        ai_service.apply_result(db, product, result)
+
+        assert product.condition_code == "USED_EXCELLENT"
+
+
+def test_the_re_apply_path_honours_a_new_condition_in_the_notes(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox, notes="brand new in sealed box")
+    result = VisionResult.model_validate(condition_payload("USED_GOOD"))
+
+    with session() as db:
+        product = ai_service.get_product(db, seeded.product_id)
+        ai_service.apply_result(db, product, result)
+
+        assert product.condition_code == "NEW"

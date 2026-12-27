@@ -28,7 +28,7 @@ def test_config_exposes_non_secret_defaults(client) -> None:
     assert body["marketplace_id"] == "EBAY_US"
     assert body["currency"] == "USD"
     assert body["listing_format"] == "fixed_price"
-    assert body["default_condition"] == "USED_GOOD"
+    assert body["default_condition"] == "USED_EXCELLENT"
     assert body["bulk_chunk_size"] == 25
     assert body["vision_model"] == "gemini-3.5-flash-lite"
     assert body["label_layout"] == "avery_5160"

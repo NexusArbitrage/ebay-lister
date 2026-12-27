@@ -86,7 +86,7 @@ os.environ.update(
         "EBAY_MARKETPLACE_ID": "EBAY_US",
         "EBAY_CATEGORY_TREE_ID": "0",
         "EBAY_LISTING_FORMAT": "fixed_price",
-        "EBAY_DEFAULT_CONDITION": "USED_GOOD",
+        "EBAY_DEFAULT_CONDITION": "USED_EXCELLENT",
         "EBAY_DEFAULT_CURRENCY": "USD",
         "EBAY_BULK_CHUNK_SIZE": "25",
         "EBAY_MAX_IMAGES_PER_LISTING": "12",

@@ -435,7 +435,7 @@ def test_generate_grounds_the_category_and_returns_grounding_warnings(
         False,
         True,
     ]
-    assert any("mapped to USED_EXCELLENT" in warning for warning in body["warnings"])
+    assert any("USED_GOOD replaced by USED_EXCELLENT" in warning for warning in body["warnings"])
     assert body["generation"]["aux_provider_calls"] == 0
     assert fake.suggestion_lookups == [
         {"q": "Vintage Band Graphic T-Shirt Black Cotton Short Sleeve Tee"}

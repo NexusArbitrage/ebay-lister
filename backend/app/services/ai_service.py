@@ -39,7 +39,7 @@ from app.db.enums import AiGenerationStatus, AiTrigger, PhotoStatus
 from app.models.ai import AiGeneration
 from app.models.photo import Photo
 from app.models.product import Product
-from app.services import image_service, prompt_service, settings_service
+from app.services import condition_policy, image_service, prompt_service, settings_service
 from app.services.ebay import metadata, taxonomy
 from app.services.ebay.client import EbayClient
 from app.services.ebay.errors import EbayError
@@ -79,11 +79,10 @@ MAX_JOB_PRODUCTS = 20
 #: Statuses that consumed a provider call today (the budget counts real attempts).
 BUDGET_STATUSES = (AiGenerationStatus.SUCCESS, AiGenerationStatus.ERROR)
 
-#: Vision prompt codes that differ from eBay's Inventory ``ConditionEnum`` spellings.
-CONDITION_ALIASES: dict[str, str] = {
-    "NEW_WITH_DEFECTS": "NEW_OTHER",
-    "FOR_PARTS": "FOR_PARTS_OR_NOT_WORKING",
-}
+#: Vision prompt codes that differ from eBay's Inventory ``ConditionEnum`` spellings. The map
+#: itself lives in :mod:`app.services.condition_policy`; it is re-exported here for the callers
+#: that already imported it from this module.
+CONDITION_ALIASES: dict[str, str] = condition_policy.CONDITION_ALIASES
 
 #: Warning text when grounding cannot run because there are no eBay credentials.
 MSG_CATEGORY_NOT_ASSIGNED_UNCONFIGURED = (
@@ -382,7 +381,9 @@ def apply_result(
     overwritten here**: the category is owned by :func:`ground_category` (AI) or by the human
     edit endpoints, so a cached/rolled-back generation cannot clobber a manual pick. The only
     category write is a name hint for a still-category-less draft. The condition is set only
-    when the owner has not chosen one yet — a human decision always wins.
+    when the owner has not chosen one yet — a human decision always wins — and when it is set
+    the grade comes from :func:`condition_policy.choose_condition` (notes first, plain Used
+    otherwise), never straight from the model's suggestion.
     """
     product.title = result.title
     product.description = result.description
@@ -402,9 +403,16 @@ def apply_result(
         )
 
     if not (product.condition_code or "").strip():
-        chosen = condition_code if condition_code is not None else result.suggested_condition_code
-        if chosen:
-            product.condition_code = chosen
+        if condition_code is not None:
+            product.condition_code = condition_code
+        else:
+            # The cache-reuse and re-apply paths never reconciled a category, so the policy
+            # decides here too: notes first, then the model's used grade, then plain Used.
+            product.condition_code = condition_policy.choose_condition(
+                product.notes,
+                result.suggested_condition_code,
+                default_code=get_settings().ebay_default_condition,
+            ).code
 
     product.ai_generated_at = utcnow()
     db.flush()
@@ -513,24 +521,14 @@ def reconcile_condition(
     """Map a condition code onto the leaf category's allowed grades → ``(code, changed)``.
 
     An empty option list (unwarmed cache / eBay unreachable) returns the code untouched. A
-    code the category publishes keeps its spelling; a granular used grade collapses to
-    ``USED_EXCELLENT`` (eBay's plain "Used") when allowed — an honest downgrade — and anything
-    else falls back to ``USED_EXCELLENT`` or the first permitted grade. Never raises: the
-    publish path's ``resolve_condition`` remains the hard gate.
+    code the category publishes keeps its spelling; anything else falls back to a used grade
+    before it ever falls back to ``options[0]`` — see
+    :func:`condition_policy.reconcile_order`, which owns the order (plain "Used" first, then
+    the granular used grades, then for-parts, and New only when the category publishes nothing
+    else). ``category_id`` is kept for the callers' diagnostics; it plays no part in the choice.
+    Never raises: the publish path's ``resolve_condition`` remains the hard gate.
     """
-    code = str(requested or "").strip()
-    if not code or not options:
-        return (code or None), False
-    allowed = {option.condition_code for option in options}
-    aliased = CONDITION_ALIASES.get(code, code)
-    if aliased in allowed:
-        return aliased, aliased != code
-    if aliased in metadata.COLLAPSIBLE_USED_ENUMS and metadata.USED_EXCELLENT_ENUM in allowed:
-        return metadata.USED_EXCELLENT_ENUM, True
-    if metadata.USED_EXCELLENT_ENUM in allowed:
-        return metadata.USED_EXCELLENT_ENUM, True
-    chosen = options[0].condition_code
-    return chosen, chosen != code
+    return condition_policy.reconcile_order(requested, options)
 
 
 def _condition_options_for(
@@ -866,16 +864,25 @@ def generate_for_product(
         specifics = taxonomy.canonicalise_specifics(constraints, specifics)
 
     condition_code: str | None = None
-    if not (product.condition_code or "").strip() and result.suggested_condition_code:
+    if not (product.condition_code or "").strip():
+        # The condition is policy, not a suggestion: the seller's notes are the only source that
+        # can say New, everything else lands on plain Used (see ``condition_policy``).
+        decision = condition_policy.choose_condition(
+            product.notes,
+            result.suggested_condition_code,
+            default_code=settings.ebay_default_condition,
+        )
+        if decision.overrode_suggestion:
+            warnings.append(
+                f"Condition {decision.suggested} replaced by {decision.code} — {decision.reason}."
+            )
         options = _condition_options_for(
             category_id, db=db, ebay_client=client, settings=settings, warnings=warnings
         )
-        reconciled, changed = reconcile_condition(
-            result.suggested_condition_code, options, category_id=category_id
-        )
+        reconciled, changed = reconcile_condition(decision.code, options, category_id=category_id)
         if changed and reconciled:
             warnings.append(
-                f"Condition {result.suggested_condition_code} mapped to {reconciled} — "
+                f"Condition {decision.code} mapped to {reconciled} — "
                 f"category {category_id} accepts {metadata.describe_conditions(options)}."
             )
         condition_code = reconciled

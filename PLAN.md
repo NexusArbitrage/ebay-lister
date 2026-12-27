@@ -37,7 +37,7 @@
 | D14 | **No auth** in Phase 1; server binds `127.0.0.1`; CORS limited to the Vite origin. | Explicitly out of scope, documented risk. |
 | D15 | All timestamps stored **UTC**; UI renders local. | eBay returns UTC; avoids DST bugs in webhook processing. |
 | D16 | Vision + storage sit behind **Protocol interfaces** (`VisionProvider`, `ObjectStorage`, `EbayClient`) resolved by a factory from env. | Tests use fakes; swap Gemini→other model or R2→S3 without touching services. |
-| D17 | **`FIXED_PRICE` only**, quantity 1 per SKU (unique physical item). **Condition is chosen in the review UI**, defaulting to `EBAY_DEFAULT_CONDITION` (`USED_GOOD`). | Matches the single-used-item workflow. |
+| D17 | **`FIXED_PRICE` only**, quantity 1 per SKU (unique physical item). **Condition is a policy, not a suggestion:** the seller's notes are the only source that can say a new tier (`NEW` / `NEW_OTHER`), anything else defaults to `EBAY_DEFAULT_CONDITION` (`USED_EXCELLENT` — eBay's plain "Used", id 3000), the model's suggestion survives only when it is more conservative (for-parts), and the reviewer can still override it in the review UI. | Matches the single-used-item workflow and never invents a new-tier grade from photos; plain "Used" is the one used grade nearly every leaf category publishes (a granular default is what produced `25021`/`25002` on run 9). |
 | D18 | **Label-first ingest contract:** a photo containing a valid SKU QR **always** closes the current product and opens a new one bound to that SKU; subsequent photos attach to it until the next QR photo. | Deterministic grouping rule; the operational workflow that guarantees ordering is documented in §11. |
 
 ---
@@ -541,7 +541,7 @@ Seeded by `scripts/seed_prompt.py` as `name='listing', version='v1', provider='g
 | status | must be `DRAFT` | `status` |
 | title | 1–80 chars, non-blank | `title` |
 | price | `price_cents > 0` | `price` |
-| condition | `condition_code` set (UI default `USED_GOOD`) | `condition_code` |
+| condition | `condition_code` set (backend default `USED_EXCELLENT`, notes may set a new tier) | `condition_code` |
 | category | `category_id` present **and** exists in `ebay_categories` | `category_id` |
 | photos | ≥ 1 photo with `status != EXCLUDED` | `photos` |
 | policies | fulfillment/payment/return + `merchant_location_key` resolvable from cache/env | `policies` |
@@ -643,7 +643,7 @@ The read side is local; the write side is priced per action.
 | Route | Page |
 |---|---|
 | `/` → redirect `/review` | — |
-| `/review` | Review Queue: photo carousel, editable title/description/specifics, price, **condition (defaults `USED_GOOD`)**, **optional storage bin**, Approve, `j/k` + `a` shortcuts, filters |
+| `/review` | Review Queue: photo carousel, editable title/description/specifics, price, **condition (defaults `USED_EXCELLENT`)**, **optional storage bin**, Approve, `j/k` + `a` shortcuts, filters |
 | `/labels` | Create SKU batch, preview codes, download label PDF |
 | `/ingest` | Watcher status, manual scan, run history, orphan tray + assign |
 | `/publish` | Estimate calls, dry-run, live run progress, per-item eBay errors, published table |
@@ -755,7 +755,7 @@ EBAY_MERCHANT_LOCATION_KEY=
 EBAY_FULFILLMENT_POLICY_ID=
 EBAY_PAYMENT_POLICY_ID=
 EBAY_RETURN_POLICY_ID=
-EBAY_DEFAULT_CONDITION=USED_GOOD     # selectable per item in the review UI
+EBAY_DEFAULT_CONDITION=USED_EXCELLENT  # eBay's plain "Used"; selectable per item in the review UI
 EBAY_DEFAULT_CURRENCY=USD            # GBP for EBAY_GB
 EBAY_BULK_CHUNK_SIZE=25              # eBay hard max
 EBAY_MAX_RETRIES=3
@@ -846,7 +846,7 @@ code edits.
 **Build:** `listing_service` draft assembly, `approval_service` rules per §4.4 (**`storage_bin` never required**),
 PATCH/approve/unapprove endpoints, photo reorder/primary/exclude, `/review-queue`, `/stats`, `/media` wiring;
 `ReviewQueuePage` (photo carousel, inline-editable title/description, `ItemSpecificsEditor`, `MoneyInput`,
-condition select defaulting to `USED_GOOD`, **optional storage-bin input**, Approve with inline 422 errors,
+condition select defaulting to `USED_EXCELLENT`, **optional storage-bin input**, Approve with inline 422 errors,
 `j/k`/`a` shortcuts, filters, bulk "Generate AI" button).
 **Definition of Done:** editing title + price + **(optionally)** bin persists across reload; Approve on a product with
 **no storage bin succeeds** and flips to `APPROVED`; Approve on a product missing a price returns 422 with a field-level
@@ -920,7 +920,9 @@ Switching to `EBAY_GB` / `GBP` is an `.env` + `POST /sync/categories` change onl
 ### 10.2 Listing format & condition
 - **`FIXED_PRICE` only** (`EBAY_LISTING_FORMAT=fixed_price`, `ListingFormat.FIXED_PRICE`); auctions are out of scope.
 - Quantity fixed at **1** per SKU (unique physical item); column retained for the future.
-- **Condition is selected in the review UI**, defaulting to `EBAY_DEFAULT_CONDITION=USED_GOOD`; the per-category condition
+- **Condition is a policy, then a review-UI choice**: the seller's notes are the only source that can set a new
+  tier (`NEW` / `NEW_OTHER`); with no condition in the notes the draft gets `EBAY_DEFAULT_CONDITION=USED_EXCELLENT`
+  (eBay's plain "Used", id 3000) and the reviewer can override it in the review UI. The per-category condition
   list is validated against the cached taxonomy where available.
 
 ### 10.3 Business policies

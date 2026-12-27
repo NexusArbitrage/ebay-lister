@@ -5,8 +5,9 @@
  * (`app/db/enums.py` keeps only the code) and is the **fallback** list: once a leaf category is
  * chosen, both editors read that category's real permits from
  * `GET /api/v1/ebay/categories/{id}/conditions` (see `useConditionOptions`) and render eBay's
- * own labels instead. `USED_GOOD` stays the default because that is what the plan's label-first
- * workflow mostly shoots.
+ * own labels instead. `USED_EXCELLENT` stays the default because it is eBay's plain "Used"
+ * (condition id 3000) — the one used grade nearly every leaf category publishes, so a draft can
+ * never be rejected with 25021/25002 just for carrying a granular grade.
  */
 
 export const TITLE_MAX_CHARS = 80;
@@ -26,7 +27,7 @@ export const CONDITION_OPTIONS: ConditionOption[] = [
   { value: "FOR_PARTS_OR_NOT_WORKING", label: "For parts or not working" },
 ];
 
-export const DEFAULT_CONDITION_CODE = "USED_GOOD";
+export const DEFAULT_CONDITION_CODE = "USED_EXCELLENT";
 
 /** One row of `GET /ebay/categories/{id}/aspects` (the fields the editor needs). */
 export interface EbayAspectRow {

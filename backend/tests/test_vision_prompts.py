@@ -523,13 +523,11 @@ def test_enforcement_tidies_model_copy_before_the_code_footer() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Prompt v3 guardrails
+# Prompt v3 guardrails (still carried forward by v4)
 # --------------------------------------------------------------------------- #
 def test_prompt_v3_carries_ram_label_decoding_and_accessory_free_title_rule() -> None:
     rendered = render_prompt(None, context(category_hints=()))
 
-    assert PROMPT_VERSION == "v3"
-    assert rendered.prompt_version == "v3"
     assert "-R / trailing R = ECC Registered RDIMM" in rendered.system_prompt
     assert "-L / trailing L = LRDIMM" in rendered.system_prompt
     assert "never SO-DIMM or consumer Desktop DIMM" in rendered.user_prompt
@@ -537,6 +535,28 @@ def test_prompt_v3_carries_ram_label_decoding_and_accessory_free_title_rule() ->
     assert "no accessory mentions" in rendered.response_schema["properties"]["title"]["description"]
     assert "- Accessory-free title:" in rendered.rule_instructions
     assert "- Server memory:" in rendered.rule_instructions
+
+
+# --------------------------------------------------------------------------- #
+# Prompt v4 guardrails — condition comes from the notes, default is plain Used
+# --------------------------------------------------------------------------- #
+def test_prompt_v4_sends_the_condition_policy_on_every_surface() -> None:
+    rendered = render_prompt(None, context(category_hints=(), notes="Vintage band tee"))
+
+    assert PROMPT_VERSION == "v4"
+    assert rendered.prompt_version == "v4"
+    assert 'USED_EXCELLENT (eBay\'s plain "Used")' in rendered.system_prompt
+    assert "Never answer NEW, NEW_OTHER" in rendered.system_prompt
+    assert "the photos alone never make an item new" in rendered.user_prompt
+    assert "decide the condition code" in rendered.user_prompt
+    assert "- Condition: answer suggested_condition_code" in rendered.rule_instructions
+    description = rendered.response_schema["properties"]["suggested_condition_code"]["description"]
+    assert "USED_EXCELLENT" in description
+    assert "never make an item new" in description
+    # The copy guardrails are untouched: the condition rule never asks for a condition claim.
+    assert "Condition:" not in rendered.rule_instructions.replace(
+        "- Condition: answer suggested_condition_code", ""
+    )
 
 
 def test_accessory_title_clauses_drop_trailing_descriptors_and_keep_remotes() -> None:

@@ -40,7 +40,7 @@ from app.services.vision.base import (
 
 #: Version stamped on ``ai_generations.prompt_version``; bump when the contract changes
 #: (it is part of the input hash, so a bump invalidates every cached draft).
-PROMPT_VERSION = "v3"
+PROMPT_VERSION = "v4"
 
 #: Caps for the rendered aspect block: a large category publishes 60+ aspects, and pasting all
 #: of them (with every allowed value) would cost more prompt tokens than the photos.
@@ -78,6 +78,10 @@ Rules that always apply:
   the accessory; a remote control that is part of the product name is fine.
 - Describe what a buyer needs to decide: what it is, what it fits, the visible features,
   the material and colour, and anything included.
+- Condition comes from the seller's notes, never from the photos. Photos show wear, not
+  provenance, so answer USED_EXCELLENT (eBay's plain "Used") unless the notes say the item is
+  new (NEW / NEW_OTHER) or name a lower used or for-parts grade. Never answer NEW, NEW_OTHER
+  or NEW_WITH_DEFECTS from the photos alone.
 - Return exactly one JSON object that matches the response schema. No markdown fences, no
   prose before or after it.
 """
@@ -121,7 +125,9 @@ How to write it:
    values, use one of them verbatim. Use "Does not apply" only when an aspect truly cannot be
    known.
 5. suggested_condition_code: one of NEW, NEW_OTHER, NEW_WITH_DEFECTS, USED_EXCELLENT,
-   USED_GOOD, USED_ACCEPTABLE, FOR_PARTS.
+   USED_GOOD, USED_ACCEPTABLE, FOR_PARTS. Use USED_EXCELLENT (eBay's plain "Used") unless the
+   seller's notes state a new-tier condition (NEW, NEW_OTHER) or name a lower used or for-parts
+   grade; the photos alone never make an item new.
 6. confidence: 0.0-1.0, honestly reflecting how clearly the photos identify the item.
 
 Examples of the standard (British English, plain text, "- " bullets):
@@ -183,6 +189,11 @@ RESPONSE_SCHEMA: dict[str, Any] = {
         "suggested_condition_code": {
             "type": "string",
             "nullable": True,
+            "description": (
+                "eBay condition grade. USED_EXCELLENT (plain 'Used') unless the seller's notes "
+                "state a new-tier condition or name a lower used / for-parts grade; the photos "
+                "alone never make an item new."
+            ),
             "enum": [
                 "NEW",
                 "NEW_OTHER",
@@ -436,6 +447,12 @@ def render_rule_instructions(
         "emoji."
     )
 
+    lines.append(
+        "- Condition: answer suggested_condition_code from the seller's notes, not from the "
+        'photos — USED_EXCELLENT (eBay\'s plain "Used") unless the notes state the item is '
+        "new or name a lower used / for-parts grade. Photos alone never make an item new."
+    )
+
     return "\n".join(lines)
 
 
@@ -474,7 +491,11 @@ def _notes_block(context: ListingContext) -> str:
     notes = (context.notes or "").strip()
     if not notes:
         return ""
-    return f"Seller's notes — treat as fact, they beat your own reading of the photos:\n{notes}\n"
+    return (
+        f"Seller's notes — treat as fact, they beat your own reading of the photos:\n{notes}\n"
+        "Where the notes state a condition (new, new other, for parts, a used grade), they "
+        "decide the condition code; the photos never make an item new.\n"
+    )
 
 
 def _category_block(context: ListingContext) -> str:
