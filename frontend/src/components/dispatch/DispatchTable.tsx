@@ -1,16 +1,21 @@
 /**
- * The unified dispatch table — one shelf-walk list across eBay and Vinted.
+ * The unified dispatch table — the printed Pick & Pack sheet.
  *
- * Rows arrive in the server's shelf-walk order (natural bin order, unassigned last, oldest
- * parcel first inside a bin); this only adds a bin heading where the bin changes and never
- * re-sorts, so the paper printout can never disagree with the screen. Each row shows what to
- * pull, which parcel it is for and the fulfillment basics the backend joined locally: the
+ * Rows are ordered **by bin** (natural order, unassigned last; the server's stage/age order is
+ * kept inside one bin) and then grouped under a bin heading, so a picker walks the shelves once.
+ * The same order is used on screen and on paper: this sorts the rows it is given and never
+ * re-queries, so the printout can never disagree with the screen. Each row shows what to pull,
+ * where it lives, who it is for and the fulfillment basics the backend joined locally: the
  * queue carries no price, no fee and no payout anywhere.
  *
  * Every row carries one **stage** badge and the button that moves it forward — *Picked* →
  * *Packed* → *Dispatched* — plus the undo for the stage it is in, because a stage is a stamp
  * and a mis-tap must always be correctable. A parcel eBay already reports `FULFILLED` arrives
- * here *Dispatched* with its carrier and tracking number filled in, 0 calls spent.
+ * here *label ready* with its carrier and tracking number filled in, 0 calls spent — and still
+ * on the list, because buying the postage is not handing the parcel over.
+ *
+ * On paper the action buttons disappear and a `☐ Picked / ☐ Packed` column appears instead, so
+ * one printed sheet is the whole shelf walk.
  */
 
 import { Fragment } from "react";
@@ -25,7 +30,7 @@ interface PickGroup {
   rows: DispatchItem[];
 }
 
-/** Consecutive rows sharing a bin, for the shelf-walk headings (never re-sorts). */
+/** Consecutive rows sharing a bin, for the shelf-walk headings. */
 function groupByBin(rows: DispatchItem[]): PickGroup[] {
   const groups: PickGroup[] = [];
   for (const row of rows) {
@@ -38,6 +43,24 @@ function groupByBin(rows: DispatchItem[]): PickGroup[] {
     groups.push({ key: `${bin ?? "unassigned"}-${row.unit_id}`, bin, rows: [row] });
   }
   return groups;
+}
+
+/**
+ * Natural bin order, the same walk the backend sorts by: `A-2` before `A-10`, unassigned last.
+ *
+ * Compared chunk by chunk so a number inside the label counts as a number; anything without a
+ * bin sorts after everything that has one.
+ */
+function compareBins(left: string | null, right: string | null): number {
+  if (left === right) return 0;
+  if (!left) return 1;
+  if (!right) return -1;
+  return left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" });
+}
+
+/** The rows in bin order — a stable sort, so the server's stage/age order survives per bin. */
+function inBinOrder(rows: DispatchItem[]): DispatchItem[] {
+  return [...rows].sort((left, right) => compareBins(left.storage_bin, right.storage_bin));
 }
 
 /** `2026-12-10T14:03:00Z` → `10 Dec 14:03`, or `—` when the feed omitted the date. */
@@ -114,7 +137,7 @@ export function DispatchTable({
         <p className="px-4 py-6 text-sm text-slate-500">
           {loading
             ? "Loading the pick list…"
-            : "Nothing waiting. Sync eBay from the Inventory page or Vinted from the Vinted page and every sold SKU appears here with its bin; a parcel stays on this list until it is dispatched, and eBay's own tracking marks it dispatched for you."}
+            : "Nothing waiting. Sync eBay from the Inventory page or Vinted from the Vinted page and every sold SKU appears here with its bin; a parcel stays on this list until it is dispatched — a bought label only marks it label ready."}
         </p>
       </section>
     );
@@ -126,20 +149,24 @@ export function DispatchTable({
         <table className="w-full min-w-[960px] text-sm">
           <thead className="bg-slate-50 text-left text-[11px] uppercase tracking-wide text-slate-500">
             <tr>
-              <th className="px-4 py-2 font-medium">Parcel</th>
+              {/* Print-only tick column: one sheet, no phone needed. */}
+              <th className="hidden px-2 py-2 text-center font-medium print:table-cell">
+                Done
+              </th>
+              <th className="px-4 py-2 font-medium">Parcel / bin</th>
               <th className="px-3 py-2 font-medium">Pull</th>
               <th className="px-3 py-2 font-medium">Ship to</th>
-              <th className="px-3 py-2 text-right font-medium">To pick</th>
+              <th className="px-3 py-2 text-right font-medium">Qty</th>
               <th className="px-3 py-2 text-right font-medium">Available</th>
               <th className="px-3 py-2" data-print="hide" />
             </tr>
           </thead>
           <tbody>
-            {groupByBin(items).map((group) => (
+            {groupByBin(inBinOrder(items)).map((group) => (
               <Fragment key={group.key}>
                 <tr className="border-t border-slate-200 bg-slate-50/80">
                   <td
-                    colSpan={6}
+                    colSpan={7}
                     className="px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-600"
                   >
                     {group.bin ? `Bin ${group.bin}` : "No bin — not put away yet"}
@@ -174,8 +201,10 @@ export function DispatchTable({
       <p className="border-t border-slate-100 px-4 py-2 text-[11px] text-slate-400">
         One row per order and SKU, in shelf-walk order: natural bin order (A-2 before A-10),
         unassigned last, oldest parcel first inside a bin. Available is the product&rsquo;s current
-        quantity, so a red number means the shelf cannot cover the pick. Picking never changes
-        stock, and this screen never shows a price, a fee or a payout.
+        quantity, so a red number means the shelf cannot cover the pick. A bold count is more than
+        one unit from the same bin. Printing prints this sheet — bin order, tick boxes, buyer,
+        postcode and tracking — for the rows on screen. Picking never changes stock, and this
+        screen never shows a price, a fee or a payout.
       </p>
     </section>
   );
@@ -210,9 +239,14 @@ function DispatchRow({
         busy ? "opacity-60" : picked ? "bg-slate-50/60" : "hover:bg-slate-50"
       }`}
     >
+      {/* Print only: the tick boxes a picker fills in with a pen. */}
+      <td className="hidden px-2 py-2 text-center align-middle text-[11px] leading-5 text-slate-600 print:table-cell">
+        <span className="block">☐ Picked</span>
+        <span className="block">☐ Packed</span>
+      </td>
       <td className="px-4 py-2">
         <div className="flex items-center gap-2">
-          <span className="grid h-9 w-9 shrink-0 place-items-center overflow-hidden rounded-md bg-slate-100 text-[10px] text-slate-400">
+          <span className="grid h-11 w-11 shrink-0 place-items-center overflow-hidden rounded-md bg-slate-100 text-[10px] text-slate-400">
             {row.thumbnail_url ? (
               <img
                 src={absoluteMediaUrl(row.thumbnail_url)}
@@ -225,7 +259,13 @@ function DispatchRow({
             )}
           </span>
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span
+                className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-white"
+                title={row.storage_bin ? `Bin ${row.storage_bin}` : "No bin assigned"}
+              >
+                {row.storage_bin || "—"}
+              </span>
               <span
                 className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ring-1 ring-inset ${CHANNEL_STYLES[row.channel]}`}
               >
@@ -250,12 +290,34 @@ function DispatchRow({
           {row.title || "Untitled item"}
         </p>
         <p className="truncate font-mono text-[11px] text-slate-400">{row.sku_code}</p>
+        <span
+          className={`mt-1 inline-block rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ring-1 ring-inset ${
+            row.label_ready
+              ? "bg-emerald-50 text-emerald-700 ring-emerald-100"
+              : "bg-amber-50 text-amber-800 ring-amber-200"
+          }`}
+          title={
+            row.label_ready
+              ? "A label exists for this parcel (bought on the marketplace)"
+              : "No label on record yet — buy one before this goes out"
+          }
+        >
+          {row.label_ready ? "Label ready" : "No label"}
+        </span>
       </td>
       <td className="max-w-[240px] px-3 py-2">
-        <p className="truncate text-[12px] text-slate-700" title={row.buyer_name ?? undefined}>
+        <p
+          className="truncate text-[12px] font-semibold text-slate-800"
+          title={row.buyer_name ?? undefined}
+        >
           {row.buyer_name || "—"}
+          {row.buyer_postcode ? (
+            <span className="ml-1 font-mono text-[11px] font-semibold text-slate-600">
+              {row.buyer_postcode}
+            </span>
+          ) : null}
         </p>
-        <p className="truncate text-[11px] text-slate-400">
+        <p className="truncate font-mono text-[11px] text-slate-700">
           {[row.carrier_name, row.tracking_code].filter(Boolean).join(" · ") || "No carrier yet"}
         </p>
         <p className="text-[11px] text-slate-400">
@@ -275,8 +337,19 @@ function DispatchRow({
           ) : null}
         </p>
       </td>
-      <td className="px-3 py-2 text-right text-base font-semibold tabular-nums text-slate-800">
-        {row.to_pick}
+      <td
+        className={`px-3 py-2 text-right text-base font-semibold tabular-nums ${
+          row.to_pick > 1 ? "text-amber-700" : "text-slate-800"
+        }`}
+        title={row.to_pick > 1 ? `Pull ${row.to_pick} units from this bin` : undefined}
+      >
+        {row.to_pick > 1 ? (
+          <span className="rounded bg-amber-100 px-1.5 py-0.5 ring-1 ring-inset ring-amber-200">
+            {row.to_pick}×
+          </span>
+        ) : (
+          row.to_pick
+        )}
       </td>
       <td
         className={`px-3 py-2 text-right text-base font-semibold tabular-nums ${

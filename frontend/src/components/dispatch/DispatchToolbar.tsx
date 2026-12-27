@@ -1,10 +1,11 @@
 /**
- * The dispatch queue's toolbar — channel filter, the stage tabs and the two local actions.
+ * The dispatch queue's toolbar — channel filter, the stage tabs and the local actions.
  *
  * Everything here is a local control: filtering by channel or stage only re-reads
  * `GET /dispatch`, `Refresh Vinted` re-derives the Vinted rows from the mirror (0 Dotb calls —
- * the mirror sync lives on the Vinted page), and `Print` hands the page to the browser's print
- * dialog so the shelf walk can go on paper.
+ * the mirror sync lives on the Vinted page), `Dispatch all packed` stamps every boxed parcel in
+ * one tap (idempotent, 0 calls, and it reports anything that went out with no label) and
+ * `Print` hands the page to the browser's print dialog so the shelf walk can go on paper.
  *
  * The stage tabs replace the old "Show picked (last 7 days)" checkbox: the queue's default is
  * every parcel that has **not** been dispatched yet, so ticking *Picked* keeps the row on screen
@@ -21,7 +22,9 @@ interface DispatchToolbarProps {
   queue: DispatchQueue;
   loading: boolean;
   refreshing: boolean;
+  bulkBusy: boolean;
   onRefreshVinted: () => void;
+  onDispatchPacked: () => void;
   onReload: () => void;
   onPrint: () => void;
 }
@@ -36,7 +39,7 @@ const STAGES: { id: DispatchStageFilter; label: string; hint: string }[] = [
   {
     id: "ACTIVE",
     label: "Active",
-    hint: "Every parcel that has not been dispatched yet — to pick, picked or packed",
+    hint: "Every parcel that has not been dispatched yet — to pick, picked or packed, in bin order",
   },
   { id: "OPEN", label: "To pick", hint: "Nothing pulled off the shelf yet" },
   { id: "PICKED", label: "Picked", hint: "Pulled, waiting to be boxed" },
@@ -53,12 +56,15 @@ export function DispatchToolbar({
   queue,
   loading,
   refreshing,
+  bulkBusy,
   onRefreshVinted,
+  onDispatchPacked,
   onReload,
   onPrint,
 }: DispatchToolbarProps) {
   const ebay = queue.by_channel.EBAY ?? 0;
   const vinted = queue.by_channel.VINTED ?? 0;
+  const labelsReady = Math.max(0, queue.total - queue.labels_pending);
   return (
     <section className="mb-4 flex flex-wrap items-center justify-between gap-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -114,8 +120,23 @@ export function DispatchToolbar({
           {queue.short > 0 ? (
             <span className="font-semibold text-rose-600"> · {queue.short} short</span>
           ) : null}
+          {` · ${labelsReady} label ready · ${queue.labels_pending} no label`}
           {ebay + vinted > 0 ? ` · ${ebay} eBay + ${vinted} Vinted` : null}
         </p>
+        <button
+          type="button"
+          onClick={onDispatchPacked}
+          disabled={bulkBusy || loading || queue.packed === 0}
+          title={
+            queue.packed === 0
+              ? "Nothing is packed yet — pack a parcel first"
+              : "Stamp every packed parcel as dispatched in one tap (local, idempotent, 0 calls)"
+          }
+          data-print="hide"
+          className="rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-sm font-medium text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
+        >
+          {bulkBusy ? "Dispatching…" : `Dispatch all packed (${queue.packed})`}
+        </button>
         <button
           type="button"
           onClick={onRefreshVinted}

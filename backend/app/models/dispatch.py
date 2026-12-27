@@ -15,14 +15,18 @@ Deliberate details:
 * **Three stamps make one stage (migration 0023).** ``picked_at`` → ``packed_at`` →
   ``dispatched_at``, each set once and never overwritten, always read in that order
   (:attr:`DispatchUnit.stage`). ``stage`` is **derived, never stored**, so the stamps stay the
-  single source of truth. The eBay orders feed stamps ``dispatched_at`` itself when it reports
-  the order ``FULFILLED``, carrying the carrier and tracking number it was given.
+  single source of truth. All three are the operator's: an eBay ``FULFILLED`` no longer writes
+  ``dispatched_at`` (migration 0025) — it writes ``label_purchased_at``, because buying the
+  postage and handing the parcel over are two different facts.
 * **``sku_code`` is snapshotted.** The row survives even if the product's listing copy changes;
   it is only ever used for the order-level uniqueness key and for diagnostics.
 * **``channel`` (migration 0020) is ``EBAY`` or ``VINTED``.** Phase 2A writes ``EBAY`` rows
   only; Phase 2B adds the Vinted source and the unified ``/api/v1/dispatch`` queue. The
   order-id column keeps its historical name ``ebay_order_id`` (the finances COGS join and the
   existing pick-list UI read it) and is also reachable as :attr:`DispatchUnit.order_ref`.
+* **A label is orthogonal to the stage (migration 0025).** ``label_purchased_at`` says eBay
+  reported the order ``FULFILLED``; ``buyer_name`` / ``buyer_postcode`` are the ``shipTo`` the
+  same feed carried. None of the three is a stage stamp, and no operator tap clears the label.
 """
 
 from __future__ import annotations
@@ -72,11 +76,19 @@ class DispatchUnit(Base):
     picked_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     #: Set when the parcel was boxed (migration 0023); never earlier than ``picked_at``.
     packed_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
-    #: Set when the parcel left — by the operator or by the orders feed (``FULFILLED``).
+    #: Set when the parcel left — only ever by the operator. A feed ``FULFILLED`` no longer
+    #: writes this: buying the postage is not the same as handing the parcel over.
     dispatched_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    #: Set when eBay reported the order/line ``FULFILLED`` — a label exists (migration 0025).
+    #: Never cleared by a tap, because it is a marketplace fact rather than an operator stamp.
+    label_purchased_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     #: What the feed said about the shipment; both stay ``None`` until eBay reports one.
     carrier_name: Mapped[str | None] = mapped_column(sa.String(64))
     tracking_code: Mapped[str | None] = mapped_column(sa.String(128))
+    #: The ``shipTo`` the orders feed already carried (migration 0025) — what the printed
+    #: Pick & Pack sheet puts on the parcel. ``None`` until a feed or mirror names one.
+    buyer_name: Mapped[str | None] = mapped_column(sa.String(128))
+    buyer_postcode: Mapped[str | None] = mapped_column(sa.String(16))
     created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         sa.DateTime, nullable=False, default=utcnow, onupdate=utcnow

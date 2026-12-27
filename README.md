@@ -257,22 +257,25 @@ data/
 | POST | `/api/v1/inventory/{product_id}/ad` | apply the resolved Promoted Listings rate to a live listing → `{item, ad, outcome, code, message, ebay_calls}`; skips/refusals are typed `409` (`NO_RATE`, `RATE_ZERO`, `NO_LISTING_ID`, `STATUS_LOCKED`, `AD_CAMPAIGN_NOT_CONFIGURED`, `MARKETING_SCOPE_MISSING`) | 1 (0 on a skip) |
 | DELETE | `/api/v1/inventory/{product_id}/ad` | remove the listing's ad by inventory reference (`product_listings.ad_status` → `REMOVED`); `409 NO_AD` when nothing is on record | 1 (0 on a skip) |
 | POST | `/api/v1/inventory/{product_id}/ads/sync` | read `adId` / bid % / status back from eBay and mirror them locally | 1 |
-| POST | `/api/v1/inventory/sync/estimate` | `{product_ids? (≤ 25), include_untracked?, include_orders?}` → per-row eligible/skip plan + `inventory_calls`/`offer_lookups`/`orders_calls`/`ebay_calls`; **0 calls**, the sync dialog quotes with it | 0 |
+| POST | `/api/v1/inventory/sync/estimate` | `{product_ids? (≤ 25), include_untracked?, include_orders?}` → per-row eligible/skip plan + `inventory_calls`/`offer_lookups`/`orders_calls`/`label_calls`/`ebay_calls`; **0 calls**, the sync dialog quotes with it | 0 |
 | GET | `/api/v1/inventory/sync/runs` | newest-first `inventory_sync_runs` audit rows (scope, trigger, status, counts, calls) | 0 |
 | GET | `/api/v1/inventory/sync/runs/{run_id}` | one run plus the `listing_sync_changes` rows it wrote (`404` when unknown) | 0 |
-| POST | `/api/v1/inventory/sync` | `{product_ids? (≤ 25), include_untracked?, include_orders?}` → catalogue (item pages + offer lookups only for app-linked SKUs unless `include_untracked`, + orders unless `include_orders: false`) or selected batch; 3-way merge, drift flags, missing-listing grace, `skipped[]`/`conflicts`/`drift_detected`/`missing_listings` in the response | catalogue `item pages + linked SKUs + orders`; selected `2 × rows (+1 orders)` |
+| POST | `/api/v1/inventory/sync` | `{product_ids? (≤ 25), include_untracked?, include_orders?}` → catalogue (item pages + offer lookups only for app-linked SKUs unless `include_untracked`, + orders unless `include_orders: false`) or selected batch; 3-way merge, drift flags, missing-listing grace, `skipped[]`/`conflicts`/`drift_detected`/`missing_listings`/`dispatch_units`/`label_calls` in the response | catalogue `item pages + linked SKUs + orders (+ label lookups)`; selected `2 × rows (+1 orders)` |
 | POST | `/api/v1/inventory/{product_id}/sync` | reconcile one listing (2 calls without the orders feed); a protected row returns `skipped[]` with **0 calls** instead of `409` | 2, or 3 with orders |
 | GET | `/api/v1/inventory/{product_id}/changes` | the product's change ledger, oldest first, plus `open_count` (resolution `CONFLICT`) | 0 |
 | POST | `/api/v1/inventory/changes/{change_id}/resolve` | `{action}` = `ACKNOWLEDGE` / `PULL_LOCALLY` / `PUSH_LOCAL` / `MARK_ENDED` → updated change + refreshed item + calls spent; `409 SYNC_CHANGE_NOT_OPEN` when already resolved | 0 (pull/ack/end), 1 (price/qty push), 2 (copy push) |
-| GET | `/api/v1/inventory/dispatch` | the open picks (one row per order and SKU, shelf-walk order: natural bin order, unassigned last, oldest parcel first inside a bin) + `total`/`units`/`orders`/`short`; **eBay-only** since Phase 2B | 0 |
-| POST | `/api/v1/inventory/dispatch/{unit_id}/pick` | stamp `picked_at`; idempotent (`already_picked`) and reports `remaining`; **eBay-scoped** since Phase 2B (`404` on a Vinted id) | 0 |
 
-**Unified dispatch queue (Phase 2B) — eBay + Vinted, 0 outbound calls, no money fields**
+**Unified dispatch queue (Phase 2B + overhaul Phase 1) — eBay + Vinted, 0 outbound calls, no money fields**
+
+The legacy `/inventory/dispatch` routes are **gone** (dispatch overhaul Phase 1): `GET
+/inventory/dispatch` now falls through to `/inventory/{product_id}` and is refused as an
+unparseable id, and the pick routes do not exist. This queue is the only pick list.
 
 | Method | Path | Purpose | Calls |
 |---|---|---|---|
-| GET | `/api/v1/dispatch` | one shelf-walk list across `EBAY` + `VINTED` (`channel`, `stage` = `OPEN`/`PICKED`/`PACKED`/`DISPATCHED`/`ALL` — blank means every parcel not yet dispatched, `limit` ≤ 500): `total`/`open_total`/`units`/`orders`/`short`/`picked`/`by_channel`/`truncated`, each row with `order_ref`, `storage_bin`, `to_pick`, `available`, `picked_at`/`packed_at`/`dispatched_at`/`stage` and the locally-joined fulfillment basics (`thumbnail_url`, `buyer_name`, `account_login`, `shipping_deadline_date`, `carrier_name`, `tracking_code`, `shipping_label_url`), plus `unlinked_vinted_count`/`unlinked_vinted_items` (pickable Vinted lines with no catalogue SKU, capped at 50) | 0 |
+| GET | `/api/v1/dispatch` | one shelf-walk list across `EBAY` + `VINTED` (`channel`, `stage` = `OPEN`/`PICKED`/`PACKED`/`DISPATCHED`/`ALL` — blank means every parcel not yet dispatched, `limit` ≤ 500): `total`/`open_total`/`units`/`orders`/`short`/`picked`/`packed`/`labels_pending`/`by_channel`/`truncated`, each row with `order_ref`, `storage_bin`, `to_pick`, `available`, `picked_at`/`packed_at`/`dispatched_at`/`label_purchased_at`/`stage` and the locally-joined fulfillment basics (`thumbnail_url`, `buyer_name`, `buyer_postcode`, `account_login`, `shipping_deadline_date`, `carrier_name`, `tracking_code`, `shipping_label_url`, `label_ready`), plus `unlinked_vinted_count`/`unlinked_vinted_items` (pickable Vinted lines with no catalogue SKU, capped at 50) | 0 |
 | POST | `/api/v1/dispatch/vinted/refresh` | re-derive the `VINTED` rows from the **local mirror** → `{written, open_total, unlinked_vinted_count, unlinked_vinted_items}`; never calls Dotb (the mirror sync stays `POST /vinted/sync`) | 0 |
+| POST | `/api/v1/dispatch/packed/dispatch` | "Dispatch all packed": stamp `dispatched_at` on every `PACKED` parcel (optional `channel`) → `{dispatched, already, skipped, without_label, remaining}`; unpacked rows are counted in `skipped` and never advanced, and a parcel with no label is dispatched anyway and reported in `without_label` | 0 |
 | POST | `/api/v1/dispatch/{unit_id}/pick` | stamp `picked_at` on either channel; idempotent (`already_picked`), reports `remaining`; never touches stock | 0 |
 | POST | `/api/v1/dispatch/{unit_id}/unpick` | clear `picked_at` — and the pack/dispatch stamps it implied; idempotent (`already_open`), reports `remaining` | 0 |
 | POST | `/api/v1/dispatch/{unit_id}/pack` | stamp `packed_at` (backfills `picked_at`); → `{item, already, stage, remaining}` | 0 |
@@ -765,20 +768,21 @@ The review queue's sidebar has the same bin autocomplete plus an **Unassigned on
 **The dispatch pick list answers a different question.** `quantity_sold` says *that* units sold;
 `dispatch_units` says *which parcel is still on the shelf*. One row per `(eBay order, SKU)` — eBay
 sometimes splits the same SKU across two line items, and the picker still walks to the bin once, so
-they are summed. `GET /inventory/dispatch` returns the unpicked rows in shelf-walk order — natural
-bin order, unassigned (including whitespace-only labels) last, oldest parcel first inside a bin —
-with the SKU, the title, `storage_bin`, `to_pick` and `available`; the pick list adds a heading
-each time the bin changes; `POST .../pick` stamps the row and is
-idempotent (a double tap on a phone with no signal keeps the first moment). `picked_at` is a stamp,
-not a delete, so a later sync can never put a pulled unit back on the list, and `available` is read
-from the product's current quantity at request time — never stored — so this table and the stock
-table can never disagree. A red `available` means the shelf cannot cover the pick.
+they are summed. `GET /api/v1/dispatch` returns the rows in shelf-walk order — natural bin order,
+unassigned (including whitespace-only labels) last, oldest parcel first inside a bin — with the
+SKU, the title, `storage_bin`, `to_pick` and `available`; the table adds a heading each time the
+bin changes; `POST .../pick` stamps the row and is idempotent (a double tap on a phone with no
+signal keeps the first moment). `picked_at` is a stamp, not a delete, so a later sync can never put
+a pulled unit back on the list, and `available` is read from the product's current quantity at
+request time — never stored — so this table and the stock table can never disagree. A red
+`available` means the shelf cannot cover the pick.
 
 ### Unified dispatch queue — eBay + Vinted (Phase 2B)
 
 `/api/v1/dispatch` is the warehouse's one pick list across both channels (route `/dispatch`,
-"Dispatch" in the side nav). `dispatch_units` keeps one table, keyed `(channel, order_ref, sku_code)`;
-the legacy `/inventory/dispatch` routes stay eBay-only and their JSON contract is unchanged.
+"Dispatch" in the side nav). `dispatch_units` keeps one table, keyed `(channel, order_ref, sku_code)`.
+The legacy `/inventory/dispatch` routes were retired in the dispatch overhaul (Phase 1); `/inventory`
+now carries a one-line link to `/dispatch` instead of a second table.
 
 - **0 outbound calls.** `GET /dispatch`, the six stage routes (`pick`/`unpick`, `pack`/`unpack`,
   `dispatch`/`undispatch`) and `POST /dispatch/vinted/refresh` only read/write SQLite. Vinted rows
@@ -794,12 +798,35 @@ the legacy `/inventory/dispatch` routes stay eBay-only and their JSON contract i
   `To pick`, `Picked`, `Packed`, `Dispatched`, `All`) replace the old "Show picked (last 7 days)"
   checkbox. `unpick` / `unpack` / `undispatch` clear only what they name (plus any later stamp
   that implied it), and `open_total` still counts unpicked rows only.
-- **The orders feed finishes a parcel for free.** When eBay reports the order or a line
-  `FULFILLED`, the same `getOrders` page already carries the shipment (`shippingCarrierCode`,
-  `shipmentTrackingNumber`, `shippedDate`), so the inventory sync stamps `dispatched_at` and stores
-  `carrier_name` / `tracking_code` — 0 extra calls, no `fulfillmentHrefs` follow-up. A
-  `PARTIALLY_FULFILLED` order only dispatches the line whose `lineItemFulfillmentStatus` says
-  `FULFILLED`; anything unknown or missing degrades to `None` and leaves the row open.
+- **A bought label is not a dispatch (migration 0025, overhaul Phase 1).** When eBay reports the
+  order or a line `FULFILLED`, the same `getOrders` page already carries the shipment
+  (`shippingCarrierCode`, `shipmentTrackingNumber`, `shippedDate`) and the buyer
+  (`fulfillmentStartInstructions[].shippingStep.shipTo.fullName` / `.postalCode`), so the inventory
+  sync stamps `label_purchased_at` and stores `carrier_name` / `tracking_code` / `buyer_name` /
+  `buyer_postcode` — 0 extra calls, no `fulfillmentHrefs` follow-up. It **never** writes
+  `picked_at` / `packed_at` / `dispatched_at`: those are the operator's, so a parcel with a label
+  is *label ready* and still on the queue until somebody taps *Dispatched*. A
+  `PARTIALLY_FULFILLED` order only labels the line whose `lineItemFulfillmentStatus` says
+  `FULFILLED`; anything unknown or missing degrades to `None` and leaves the row open. Historical
+  rows were backfilled: an `EBAY` row already dispatched was dispatched *because* the feed said
+  `FULFILLED`, so `label_purchased_at = dispatched_at`; a hand-tapped `VINTED` dispatch proves
+  nothing about postage and stays `NULL`. `label_purchased_at` is orthogonal to `stage`, and none
+  of `unpick` / `unpack` / `undispatch` clears it. The buyer details fill and refresh but are never
+  overwritten with a blank.
+- **One capped follow-up call when the feed is silent.** An order whose payload carried no inline
+  `shipments[]` can still be followed up with `GET /sell/fulfillment/v1/order/{orderId}/shipping_fulfillment`
+  (one metered call per order) so its carrier, tracking number and label date are captured. It is
+  switched by `EBAY_LABEL_DETAIL_ENABLED` (default `true`) and capped per sync by
+  `EBAY_LABEL_DETAIL_MAX_CALLS` (default `10`); the estimate prices it in `label_calls` (the open
+  untracked eBay rows, capped) and the sync reports what it actually spent. An order whose tracking
+  number is already stored is **skipped**, so a second sync inside the lookback window spends
+  nothing on parcels it already knows, and a refused lookup degrades the run instead of failing it.
+  The inline `shipments[]` always wins: the paid answer is only ever a fallback.
+- **"Dispatch all packed" closes a packing session.** `POST /api/v1/dispatch/packed/dispatch` stamps
+  `dispatched_at` on every `PACKED` row and counts the rest: `already` for parcels that had left,
+  `skipped` for rows that were not packed (never advanced), and `without_label` for parcels with no
+  label on record — a warning, never a block, because posting with the shop's own postage is
+  legitimate. Idempotent and 0 calls.
 - **Selling out is read from whichever eBay count answers (0023 sync fix).** `GET /inventory_item`
   is the documented source of `availability.shipToLocationAvailability.quantity`, but the paged
   collection has been seen without that block. The same run's per-SKU offer lookup carries
@@ -821,12 +848,23 @@ the legacy `/inventory/dispatch` routes stay eBay-only and their JSON contract i
   the exact key set of every row and recurse through every payload refusing any key that names
   money — and the dispatch surface imports no `finances`, `xero`, `invoicing`, payout or invoice
   module (`tests/test_dispatch_api.py` guards both). Fulfillment details (`thumbnail_url`,
-  `buyer_name`, `account_login`, `shipping_deadline_date`, `carrier_name`, `tracking_code`,
-  `shipping_label_url`) are a read-only local join: the product's primary photo (falling back to the
-  Vinted item thumbnail) and the Vinted mirror's own columns. There is no local eBay orders mirror,
-  so an eBay row carries `null` there, and reading a label link never orders one.
-- **Print.** The page has a Print button and `@media print` hides the app chrome, the toolbar and the
-  action column, so the shelf walk can go on paper.
+  `buyer_name`, `buyer_postcode`, `account_login`, `shipping_deadline_date`, `carrier_name`,
+  `tracking_code`, `shipping_label_url`, `label_purchased_at`, `label_ready`) are a read-only local
+  join: the product's primary photo (falling back to the Vinted item thumbnail), the Vinted mirror's
+  own columns, and — on eBay — the `shipTo` and shipment the orders feed reported when it marked
+  the parcel `FULFILLED` (migration 0025). There is still no eBay buyer mirror, so `account_login`
+  and the label URL stay `null` on that channel, and reading a label link never orders one.
+- **Print — the Pick & Pack sheet.** The page has a Print button and `@media print` hides the app
+  chrome, the toolbar, the row actions and the page's own header, so what comes out is the rows
+  currently on screen (the Active tab prints the active queue, never the dispatched history) in
+  **bin order**, under a print-only heading with the date, the row/unit/parcel counts and the
+  label-ready vs no-label split. Each row keeps its **product thumbnail**, shows **Bin** as a
+  prominent chip, **highlights `Qty > 1`** (amber `2×`), and carries the SKU, title, order id,
+  buyer name + postcode, carrier + tracking (monospace, easy to match at a glance) and the
+  **Label ready / No label** chip. A print-only `☐ Picked / ☐ Packed` column replaces the action
+  buttons, `thead { display: table-header-group }` repeats the headings on every sheet, `tr {
+  break-inside: avoid }` keeps a row whole and `@page { margin: 12mm }` sets the paper margin. The
+  screen sorts by bin too, so the paper and the screen never disagree.
 
 **Polling is opt-in.** `EBAY_BACKGROUND_SYNC_MINUTES=0` (the default) starts nothing: eBay is read
 when the operator asks, so an idle app makes **zero** metered calls. Any positive value starts one
@@ -852,6 +890,11 @@ recorded on the worker's status instead of killing the thread.
   only place eBay says how many units left the shelf; refunded orders do not count. The larger of
   that count and the offer's own `listing.soldQuantity` is kept, so a sale older than the window
   is still a sale.
+* Label details are the one optional extra spend: `EBAY_LABEL_DETAIL_ENABLED` (default `true`)
+  allows a capped per-order `GET /sell/fulfillment/v1/order/{orderId}/shipping_fulfillment` for
+  parcels whose feed payload carried no inline `shipments[]`, and `EBAY_LABEL_DETAIL_MAX_CALLS`
+  (default `10`) bounds it per sync. `POST /inventory/sync/estimate` prices it in `label_calls`
+  and the sync reports the calls it actually spent; orders already tracked locally are skipped.
 * The quantity comes from `availability.shipToLocationAvailability.quantity` when the inventory
   item carries it, else from the offer's `availableQuantity` — the paged collection has been seen
   without the availability block, and a missing count is not a zero.
@@ -1001,8 +1044,10 @@ ends a missing listing with the id/ad cleanup.
 | `POST /inventory/{id}/end` | `ebay_calls=1`, product `ENDED`, history row `actor=USER`; ending twice → `409` |
 | `POST /inventory/sync` with a `403` orders feed | `200` with `orders_error`, quantities still updated |
 | `POST /inventory/sync` call count | 1 item page + one offer lookup per SKU + 1 order page; **no** `GET /offer` without a `sku` |
-| `GET /inventory/dispatch` after a sync that saw an order | one row per order and SKU, `to_pick` summed, 0 eBay requests |
-| `POST /inventory/dispatch/{id}/pick` twice | second call is `200 already_picked=true` with the same `picked_at`, `remaining` drops once |
+| `GET /api/v1/dispatch` after a sync that saw an order | one row per order and SKU, `to_pick` summed, 0 eBay requests |
+| `POST /api/v1/dispatch/{id}/pick` twice | second call is `200 already_picked=true` with the same `picked_at`, `remaining` drops once |
+| A `FULFILLED` eBay order on the orders feed | `label_purchased_at`, `carrier_name`, `tracking_code` and `buyer_name`/`buyer_postcode` stored, row still `OPEN`, 0 extra eBay calls |
+| `POST /api/v1/dispatch/packed/dispatch` | only `PACKED` rows stamped (`dispatched`, `already`, `skipped`, `without_label`), `GET /dispatch?stage=DISPATCHED` shows them |
 | A row whose product has less stock than `to_pick` | `available` < `to_pick`, counted in `short`, shown red in the table |
 | `POST /inventory/refresh/estimate` on a live row | `200` with `eligible=1`, `ebay_calls=3` (with markdown) and **0** eBay requests recorded by the fake |
 | Refresh a live row that has no `cost_cents`, markdown `0` | one click: `eligible=1`, `ebay_calls=2`, price unchanged, no `NO_COST` — the margin field is disabled and sent as `null` |

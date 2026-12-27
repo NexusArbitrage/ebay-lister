@@ -19,9 +19,8 @@ import type {
   BinAssignResponse,
   CampaignEnsureRequest,
   CampaignMutationResponse,
+  DispatchBulkResult,
   DispatchChannel,
-  DispatchPickList,
-  DispatchPickResponse,
   DispatchPickResult,
   DispatchQueue,
   DispatchStageFilter,
@@ -688,19 +687,6 @@ export const inventoryApi = {
       method: "POST",
       timeoutMs: 60_000,
     }),
-
-  /**
-   * The open dispatch pick list — a local read, no eBay calls.
-   *
-   * Rows are written by `sync()` from the same order feed that feeds units sold, so the list is
-   * empty until a sync has seen an order for a tracked SKU.
-   */
-  dispatch: (signal?: AbortSignal): Promise<DispatchPickList> =>
-    request<DispatchPickList>("/inventory/dispatch", { signal }),
-
-  /** Stamp one pick as done (idempotent, local); the row stays for the audit trail. */
-  markPicked: (unitId: number): Promise<DispatchPickResponse> =>
-    request<DispatchPickResponse>(`/inventory/dispatch/${unitId}/pick`, { method: "POST" }),
 };
 
 /**
@@ -755,6 +741,17 @@ export const dispatchApi = {
   /** Undo a dispatch — back to Packed (idempotent, local). */
   undispatch: (unitId: number): Promise<DispatchStageResult> =>
     request<DispatchStageResult>(`/dispatch/${unitId}/undispatch`, { method: "POST" }),
+
+  /**
+   * Dispatch every packed parcel in one tap (idempotent, local, 0 network calls).
+   *
+   * Only `PACKED` rows move; `without_label` says how many went out with no label on record.
+   */
+  packedDispatch: (channel?: DispatchChannel): Promise<DispatchBulkResult> =>
+    request<DispatchBulkResult>(
+      `/dispatch/packed/dispatch${queryString({ channel })}`,
+      { method: "POST" },
+    ),
 
   /** Re-derive the Vinted pick rows from the local mirror — 0 Dotb calls. */
   refreshVinted: (): Promise<DispatchVintedRefreshResult> =>

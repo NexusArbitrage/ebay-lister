@@ -13,8 +13,12 @@ The rules these tests exist to protect:
   every parcel that has not been dispatched, so *Picked* → *Packed* → *Dispatched* each leave
   the row visible with its next action; the stamps always read ``picked_at <= packed_at <=
   dispatched_at``.
-* **The eBay orders feed can finish a parcel itself.** A ``FULFILLED`` order or line stamps
-  ``dispatched_at`` and carries the carrier/tracking number the same payload held — 0 extra calls.
+* **The eBay orders feed marks a label, not a dispatch (migration 0025).** A ``FULFILLED``
+  order or line stamps ``label_purchased_at`` and carries the carrier, tracking number and buyer
+  the same payload held — 0 extra calls. ``dispatched_at`` stays the operator's, and no undo
+  (``unpick``/``unpack``/``undispatch``) clears a label.
+* **"Dispatch all packed" moves only packed rows.** ``dispatch_packed`` stamps every ``PACKED``
+  parcel, counts the rest and reports the parcels that went out without a label.
 * **``available`` is read, not stored.** It follows the product's current quantity, so a short
   pick is visible before the operator walks to the shelf.
 
@@ -78,7 +82,7 @@ def _order(order_id: str, *lines: tuple[str, int], created: datetime | None = OR
     return order
 
 
-def _shipped_order(
+def _labelled_order(
     order_id: str,
     sku: str,
     *,
@@ -86,8 +90,14 @@ def _shipped_order(
     tracking: str | None = "RM123456789GB",
     shipped_at: datetime | None = datetime(2026, 12, 2, 10, 0),
     order_status: str = "FULFILLED",
+    buyer: str | None = None,
+    postcode: str | None = None,
 ) -> dict:
-    """One ``GET /order`` entry eBay reports as shipped, with its ``shipments[]`` inline."""
+    """One ``GET /order`` entry eBay reports ``FULFILLED``, with its ``shipments[]`` inline.
+
+    ``FULFILLED`` means *the label is bought*: the payload carries the carrier, the tracking
+    number, the ship date and (when ``buyer``/``postcode`` are given) the ``shipTo`` address.
+    """
     order = _order(order_id, (sku, 1))
     order["orderFulfillmentStatus"] = order_status
     line = order["lineItems"][0]
@@ -100,6 +110,18 @@ def _shipped_order(
     if shipped_at is not None:
         shipment["shippedDate"] = shipped_at.isoformat().replace("+00:00", "Z")
     order["shipments"] = [shipment]
+    if buyer is not None or postcode is not None:
+        ship_to: dict = {}
+        if buyer is not None:
+            ship_to["fullName"] = buyer
+        if postcode is not None:
+            ship_to["postalCode"] = postcode
+        order["fulfillmentStartInstructions"] = [
+            {
+                "fulfillmentInstructionsType": "SHIP_TO",
+                "shippingStep": {"shipTo": ship_to},
+            }
+        ]
     return order
 
 
@@ -401,7 +423,7 @@ def test_the_same_order_and_sku_can_exist_on_both_channels(db_session) -> None:
     )
     _vinted_unit(db_session, product, order_ref="O-1")
 
-    # The legacy list is eBay-only, so a Vinted row never leaks into that contract.
+    # The default reader is eBay-only, so a Vinted row never leaks into that default.
     ebay_only = dispatch_service.open_picks(db_session)
     assert [row.channel for row in ebay_only.rows] == ["EBAY"]
     assert dispatch_service.open_count(db_session) == 1
@@ -639,29 +661,23 @@ def test_the_stage_routes_reject_an_unknown_unit(db_session) -> None:
             action(db_session, 424_242)
 
 
-def test_a_fulfilled_order_dispatches_itself_from_the_feed(db_session) -> None:
+def test_a_fulfilled_order_is_label_ready_and_still_on_the_pick_list(db_session) -> None:
     _product(db_session, sku="SKU-0001", quantity=4)
 
     written = dispatch_service.record_units(
-        db_session, [_shipped_order("O-SENT", "SKU-0001")], marketplace_id=MARKETPLACE
+        db_session, [_labelled_order("O-SENT", "SKU-0001")], marketplace_id=MARKETPLACE
     )
 
     assert written == 1
     unit = _units(db_session)[0]
-    shipped_at = datetime(2026, 12, 2, 10, 0)
-    assert unit.stage == "DISPATCHED"
+    # Buying the postage is not the same as handing the parcel over: the label is stamped and
+    # the parcel is still work.
+    assert unit.stage == "OPEN"
+    assert unit.label_purchased_at == datetime(2026, 12, 2, 10, 0)
     assert (unit.carrier_name, unit.tracking_code) == ("RoyalMail", "RM123456789GB")
-    # The earlier stamps are backfilled so the invariant holds without a single tap.
-    assert (unit.picked_at, unit.packed_at, unit.dispatched_at) == (
-        shipped_at,
-        shipped_at,
-        shipped_at,
-    )
-    # A parcel that already left is not work, but it is not lost either.
-    assert dispatch_service.open_picks(db_session).total == 0
-    assert dispatch_service.open_picks(db_session, stage="OPEN").total == 0
-    sent = dispatch_service.open_picks(db_session, stage="DISPATCHED")
-    assert [row.order_ref for row in sent.rows] == ["O-SENT"]
+    assert (unit.picked_at, unit.packed_at, unit.dispatched_at) == (None, None, None)
+    assert dispatch_service.open_picks(db_session).total == 1
+    assert dispatch_service.open_picks(db_session, stage="DISPATCHED").total == 0
 
 
 def test_a_fulfilled_order_without_a_ship_date_uses_the_sync_moment(db_session) -> None:
@@ -669,63 +685,48 @@ def test_a_fulfilled_order_without_a_ship_date_uses_the_sync_moment(db_session) 
 
     dispatch_service.record_units(
         db_session,
-        [_shipped_order("O-SENT", "SKU-0001", shipped_at=None)],
+        [_labelled_order("O-SENT", "SKU-0001", shipped_at=None)],
         marketplace_id=MARKETPLACE,
     )
 
     unit = _units(db_session)[0]
-    assert unit.stage == "DISPATCHED"
-    assert unit.dispatched_at is not None
-    assert unit.picked_at == unit.dispatched_at == unit.packed_at
+    assert unit.stage == "OPEN"
+    assert unit.label_purchased_at is not None
+    assert (unit.picked_at, unit.packed_at, unit.dispatched_at) == (None, None, None)
 
 
-def test_auto_dispatch_never_overwrites_a_stamp_the_row_already_has(db_session) -> None:
+def test_the_feed_never_overwrites_a_label_or_a_tap_the_row_already_has(db_session) -> None:
     _product(db_session, sku="SKU-0001", quantity=4)
     dispatch_service.record_units(
         db_session, [_order("O-1", ("SKU-0001", 1))], marketplace_id=MARKETPLACE
     )
     unit = _units(db_session)[0]
-    tapped = datetime(2026, 12, 3, 12, 0)
+    tapped = datetime(2026, 12, 5, 12, 0)
     dispatch_service.mark_dispatched(db_session, unit.id, now=tapped)
 
-    # eBay's own ship date is earlier than the tap: the first stamp stands.
+    # eBay's own ship date is earlier than the tap: the operator's dispatch stamp stands.
     dispatch_service.record_units(
         db_session,
-        [_shipped_order("O-1", "SKU-0001", shipped_at=datetime(2026, 12, 2, 10, 0))],
+        [_labelled_order("O-1", "SKU-0001", shipped_at=datetime(2026, 12, 2, 10, 0))],
         marketplace_id=MARKETPLACE,
     )
 
     assert unit.dispatched_at == tapped
     assert unit.picked_at is not None and unit.picked_at <= unit.dispatched_at
-    # …but the carrier and tracking number the row never had are filled in.
+    # …but the label date, carrier and tracking number the row never had are filled in.
+    assert unit.label_purchased_at == datetime(2026, 12, 2, 10, 0)
     assert (unit.carrier_name, unit.tracking_code) == ("RoyalMail", "RM123456789GB")
 
-
-def test_a_pick_stamped_after_the_ship_date_keeps_the_stamps_in_order(db_session) -> None:
-    _product(db_session, sku="SKU-0001", quantity=4)
-    dispatch_service.record_units(
-        db_session, [_order("O-1", ("SKU-0001", 1))], marketplace_id=MARKETPLACE
-    )
-    unit = _units(db_session)[0]
-    late_pick = datetime(2026, 12, 5, 9, 0)
-    dispatch_service.mark_picked(db_session, unit.id, now=late_pick)
-
+    # A second feed read keeps the first label date even when eBay re-sends a later one.
     dispatch_service.record_units(
         db_session,
-        [_shipped_order("O-1", "SKU-0001", shipped_at=datetime(2026, 12, 2, 10, 0))],
+        [_labelled_order("O-1", "SKU-0001", shipped_at=datetime(2026, 12, 4, 8, 0))],
         marketplace_id=MARKETPLACE,
     )
-
-    # The operator tapped Picked three days after eBay says the parcel shipped: pack and
-    # dispatch are clamped to the pick rather than ordered before it.
-    assert (unit.picked_at, unit.packed_at, unit.dispatched_at) == (
-        late_pick,
-        late_pick,
-        late_pick,
-    )
+    assert unit.label_purchased_at == datetime(2026, 12, 2, 10, 0)
 
 
-def test_a_partially_fulfilled_order_dispatches_only_the_line_ebay_shipped(db_session) -> None:
+def test_a_partially_fulfilled_order_labels_only_the_line_ebay_shipped(db_session) -> None:
     _product(db_session, sku="SKU-0001", quantity=5)
     _product(db_session, sku="SKU-0002", quantity=5, sequence=2)
     order = {
@@ -753,14 +754,14 @@ def test_a_partially_fulfilled_order_dispatches_only_the_line_ebay_shipped(db_se
     dispatch_service.record_units(db_session, [order], marketplace_id=MARKETPLACE)
 
     by_sku = {unit.sku_code: unit for unit in _units(db_session)}
-    sent = by_sku["SKU-0001"]
+    labelled = by_sku["SKU-0001"]
     waiting = by_sku["SKU-0002"]
-    assert sent.stage == "DISPATCHED"
-    assert (sent.carrier_name, sent.tracking_code) == ("UPS", "1Z999")
-    # The unshipped line stays work and does not inherit the other parcel's tracking number.
-    assert waiting.stage == "OPEN"
-    assert waiting.dispatched_at is None
+    assert labelled.label_purchased_at is not None
+    assert (labelled.carrier_name, labelled.tracking_code) == ("UPS", "1Z999")
+    # The unshipped line is not labelled and does not inherit the other parcel's tracking number.
+    assert waiting.label_purchased_at is None
     assert (waiting.carrier_name, waiting.tracking_code) == (None, None)
+    assert waiting.stage == labelled.stage == "OPEN"
 
 
 def test_unknown_fulfillment_values_are_ignored(db_session) -> None:
@@ -773,6 +774,142 @@ def test_unknown_fulfillment_values_are_ignored(db_session) -> None:
 
     unit = _units(db_session)[0]
     assert unit.stage == "OPEN"
+    assert unit.label_purchased_at is None
     # A blank carrier or tracking number is not a value.
     assert (unit.carrier_name, unit.tracking_code) == (None, None)
+
+
+def test_buyer_details_are_stored_and_refreshed_but_never_blanked(db_session) -> None:
+    _product(db_session, sku="SKU-0001", quantity=5)
+
+    dispatch_service.record_units(
+        db_session,
+        [_labelled_order("O-1", "SKU-0001", buyer="A Buyer", postcode="SW1A 1AA")],
+        marketplace_id=MARKETPLACE,
+    )
+    unit = _units(db_session)[0]
+    assert (unit.buyer_name, unit.buyer_postcode) == ("A Buyer", "SW1A 1AA")
+
+    # A corrected recipient replaces the old one…
+    dispatch_service.record_units(
+        db_session,
+        [_labelled_order("O-1", "SKU-0001", buyer="A Buyer-Jones", postcode="E1 6AN")],
+        marketplace_id=MARKETPLACE,
+    )
+    assert (unit.buyer_name, unit.buyer_postcode) == ("A Buyer-Jones", "E1 6AN")
+
+    # …while a feed that omits the buyer never wipes what is stored.
+    dispatch_service.record_units(
+        db_session, [_order("O-1", ("SKU-0001", 1))], marketplace_id=MARKETPLACE
+    )
+    assert (unit.buyer_name, unit.buyer_postcode) == ("A Buyer-Jones", "E1 6AN")
+
+
+def test_an_undo_leaves_the_label_stamp_alone(db_session) -> None:
+    _product(db_session, sku="SKU-0001", quantity=5)
+    dispatch_service.record_units(
+        db_session, [_labelled_order("O-1", "SKU-0001")], marketplace_id=MARKETPLACE
+    )
+    unit = _units(db_session)[0]
+    labelled_at = unit.label_purchased_at
+    assert labelled_at is not None
+
+    dispatch_service.mark_picked(db_session, unit.id)
+    dispatch_service.mark_packed(db_session, unit.id)
+    dispatch_service.mark_dispatched(db_session, unit.id)
+    dispatch_service.undispatch(db_session, unit.id)
+    dispatch_service.unpack(db_session, unit.id)
+    dispatch_service.unpick(db_session, unit.id)
+
+    # The label is a marketplace fact, not an operator stamp: every undo leaves it standing.
+    assert (unit.picked_at, unit.packed_at, unit.dispatched_at) == (None, None, None)
+    assert unit.label_purchased_at == labelled_at
+
+
+def test_label_details_fill_in_only_when_the_feed_named_no_shipment(db_session) -> None:
+    _product(db_session, sku="SKU-0001", quantity=5)
+    order = _order("O-1", ("SKU-0001", 1))
+    order["orderFulfillmentStatus"] = "FULFILLED"
+    order["lineItems"][0]["lineItemId"] = "LI-1"
+    detail = {
+        "shipmentTrackingNumber": "RM-FOLLOW-UP",
+        "shippingCarrierCode": "RoyalMail",
+        "shippedDate": "2026-12-02T10:00:00.000Z",
+        "shipmentLineItem": [{"lineItemId": "LI-1"}],
+    }
+
+    dispatch_service.record_units(
+        db_session, [order], marketplace_id=MARKETPLACE, label_details={"O-1": [detail]}
+    )
+
+    unit = _units(db_session)[0]
+    assert unit.stage == "OPEN"
+    assert (unit.carrier_name, unit.tracking_code) == ("RoyalMail", "RM-FOLLOW-UP")
+    assert unit.label_purchased_at == datetime(2026, 12, 2, 10, 0)
+
+
+def test_the_inline_shipment_wins_over_a_fetched_label_detail(db_session) -> None:
+    _product(db_session, sku="SKU-0001", quantity=5)
+
+    dispatch_service.record_units(
+        db_session,
+        [_labelled_order("O-1", "SKU-0001", tracking="INLINE-1")],
+        marketplace_id=MARKETPLACE,
+        label_details={"O-1": [{"shipmentTrackingNumber": "FETCHED-1"}]},
+    )
+
+    assert _units(db_session)[0].tracking_code == "INLINE-1"
+
+
+# --------------------------------------------------------------------------- #
+# "Dispatch all packed"
+# --------------------------------------------------------------------------- #
+def test_dispatch_packed_moves_only_the_packed_rows(db_session) -> None:
+    _product(db_session, sku="SKU-0001", quantity=9)
+    for order_id in ("O-OPEN", "O-PICKED", "O-PACKED", "O-SENT"):
+        dispatch_service.record_units(
+            db_session, [_order(order_id, ("SKU-0001", 1))], marketplace_id=MARKETPLACE
+        )
+        unit = _units(db_session)[-1]
+        if order_id in ("O-PICKED", "O-PACKED", "O-SENT"):
+            dispatch_service.mark_picked(db_session, unit.id)
+        if order_id in ("O-PACKED", "O-SENT"):
+            dispatch_service.mark_packed(db_session, unit.id)
+        if order_id == "O-SENT":
+            dispatch_service.mark_dispatched(db_session, unit.id)
+
+    outcome = dispatch_service.dispatch_packed(
+        db_session, channels=DISPATCH_CHANNELS, now=datetime(2026, 12, 20, 9, 0)
+    )
+
+    by_order = {unit.ebay_order_id: unit for unit in _units(db_session)}
+    assert outcome.dispatched == 1
+    assert outcome.already == 1
+    assert outcome.skipped == 2
+    # No label on any row: the bulk tap says so instead of blocking.
+    assert outcome.without_label == 1
+    # ``remaining`` is the unpicked work left: only the never-touched row.
+    assert outcome.remaining == 1
+    assert by_order["O-PACKED"].stage == "DISPATCHED"
+    assert by_order["O-OPEN"].stage == "OPEN"
+    assert by_order["O-PICKED"].stage == "PICKED"
+
+
+def test_dispatch_packed_is_idempotent_and_knows_a_labelled_parcel(db_session) -> None:
+    _product(db_session, sku="SKU-0001", quantity=4)
+    dispatch_service.record_units(
+        db_session, [_labelled_order("O-1", "SKU-0001")], marketplace_id=MARKETPLACE
+    )
+    unit = _units(db_session)[0]
+    dispatch_service.mark_packed(db_session, unit.id)
+    assert dispatch_service.packed_count(db_session, channels=DISPATCH_CHANNELS) == 1
+
+    first = dispatch_service.dispatch_packed(db_session, channels=DISPATCH_CHANNELS)
+    second = dispatch_service.dispatch_packed(db_session, channels=DISPATCH_CHANNELS)
+
+    assert (first.dispatched, first.already, first.without_label) == (1, 0, 0)
+    # A double tap costs nothing and says so.
+    assert (second.dispatched, second.already, second.skipped) == (0, 1, 0)
+    assert dispatch_service.packed_count(db_session, channels=DISPATCH_CHANNELS) == 0
+
 

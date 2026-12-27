@@ -21,8 +21,17 @@
  *
  * `data-print="hide"` marks the controls and messages that mean nothing on paper (toolbar
  * buttons, the picked/unpicked action column, banners). The header/footer/nav are hidden by
- * their landmark roles, so a printout starts at the page title.
+ * their landmark roles, so a printout starts at the page title — and the page supplies its own
+ * print-only heading with the date, the counts and the label summary.
+ *
+ * A long queue runs over several pages, so the column headings repeat on every sheet
+ * (`table-header-group`) and a row is never split across a page break. `@page` sets the margin
+ * the browser's default would waste.
  */
+@page {
+  margin: 12mm;
+}
+
 @media print {
   header,
   footer,
@@ -38,4 +47,15 @@
   main {
     padding: 0 !important;
   }
+
+  thead {
+    display: table-header-group;
+  }
+
+  tr {
+    break-inside: avoid;
+  }
+
+  /* Tailwind's print variants (e.g. `hidden print:table-cell`) are driven by this query too, so
+     the print-only tick column and heading need no extra rules here. */
 }

@@ -508,7 +508,49 @@ def test_sync_trusts_the_listing_sold_count_when_the_orders_window_missed_the_sa
     assert product.status is ProductStatus.PUBLISHED
 
 
-def test_sync_stamps_a_fulfilled_order_as_dispatched_with_its_delivery_details(
+def _fulfilled_order(
+    order_id: str,
+    sku: str = "SKU-0001",
+    *,
+    shipments: list[dict[str, Any]] | None = None,
+    ship_to: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """One ``GET /order`` entry eBay reports ``FULFILLED`` (the label is bought)."""
+    order: dict[str, Any] = {
+        "orderId": order_id,
+        "orderFulfillmentStatus": "FULFILLED",
+        "lineItems": [
+            {
+                "lineItemId": "LI-1",
+                "sku": sku,
+                "quantity": 1,
+                "lineItemFulfillmentStatus": "FULFILLED",
+            }
+        ],
+    }
+    if shipments is not None:
+        order["shipments"] = shipments
+    if ship_to is not None:
+        order["fulfillmentStartInstructions"] = [
+            {
+                "fulfillmentInstructionsType": "SHIP_TO",
+                "shippingStep": {"shipTo": ship_to},
+            }
+        ]
+    return order
+
+
+def _inline_shipment(tracking: str = "RM123456789GB") -> dict[str, Any]:
+    """The ``shipments[]`` entry eBay sends inline when the payload carries one."""
+    return {
+        "shippingCarrierCode": "RoyalMail",
+        "shipmentTrackingNumber": tracking,
+        "shippedDate": "2026-12-02T10:00:00.000Z",
+        "shipmentLineItem": [{"lineItemId": "LI-1"}],
+    }
+
+
+def test_sync_records_a_label_without_dispatching_the_parcel(
     db_session, fake, sync_client
 ) -> None:
     settings, client = sync_client
@@ -516,38 +558,162 @@ def test_sync_stamps_a_fulfilled_order_as_dispatched_with_its_delivery_details(
     fake.inventory_items = [_item("SKU-0001", 0)]
     fake.all_offers = [_offer("SKU-0001")]
     fake.orders = [
-        {
-            "orderId": "O-SENT",
-            "orderFulfillmentStatus": "FULFILLED",
-            "lineItems": [
-                {
-                    "lineItemId": "LI-1",
-                    "sku": "SKU-0001",
-                    "quantity": 1,
-                    "lineItemFulfillmentStatus": "FULFILLED",
-                }
-            ],
-            "shipments": [
-                {
-                    "shippingCarrierCode": "RoyalMail",
-                    "shipmentTrackingNumber": "RM123456789GB",
-                    "shippedDate": "2026-12-02T10:00:00.000Z",
-                    "shipmentLineItem": [{"lineItemId": "LI-1"}],
-                }
-            ],
-        }
+        _fulfilled_order(
+            "O-SENT",
+            shipments=[_inline_shipment()],
+            ship_to={"fullName": "A Buyer", "postalCode": "SW1A 1AA"},
+        )
     ]
 
-    # The pick row and the dispatch stamp both come from the same feed: 0 extra eBay calls.
+    # The pick row, the label stamp and the buyer all come from the same feed: 0 extra calls.
     outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
 
     assert outcome.dispatch_units == 1
+    assert outcome.label_calls == 0
+    assert fake.shipping_fulfillment_requests == []
     unit = db_session.scalar(select(DispatchUnit))
     assert unit is not None
-    assert unit.stage == "DISPATCHED"
+    # A bought label is not a dispatch: the parcel is still on the queue.
+    assert unit.stage == "OPEN"
+    assert unit.label_purchased_at is not None
+    assert (unit.picked_at, unit.packed_at, unit.dispatched_at) == (None, None, None)
     assert (unit.carrier_name, unit.tracking_code) == ("RoyalMail", "RM123456789GB")
-    assert unit.picked_at == unit.packed_at == unit.dispatched_at
-    assert unit.dispatched_at is not None
+    assert (unit.buyer_name, unit.buyer_postcode) == ("A Buyer", "SW1A 1AA")
+
+
+def test_sync_follows_up_a_silent_fulfilled_order_once(db_session, fake, sync_client) -> None:
+    settings, client = sync_client
+    _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", 0)]
+    fake.all_offers = [_offer("SKU-0001")]
+    fake.orders = [_fulfilled_order("O-SILENT")]
+    fake.shipping_fulfillments["O-SILENT"] = [_inline_shipment("RM-FOLLOW-UP")]
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    # Exactly one capped follow-up call, spent on the one order that named no shipment.
+    assert outcome.label_calls == 1
+    assert fake.shipping_fulfillment_requests == ["O-SILENT"]
+    unit = db_session.scalar(select(DispatchUnit))
+    assert unit is not None
+    assert (unit.carrier_name, unit.tracking_code) == ("RoyalMail", "RM-FOLLOW-UP")
+    assert unit.label_purchased_at is not None
+    assert unit.stage == "OPEN"
+
+
+def test_a_second_sync_does_not_re_fetch_an_order_it_already_tracked(
+    db_session, fake, sync_client
+) -> None:
+    settings, client = sync_client
+    _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", 0)]
+    fake.all_offers = [_offer("SKU-0001")]
+    fake.orders = [_fulfilled_order("O-SILENT")]
+    fake.shipping_fulfillments["O-SILENT"] = [_inline_shipment("RM-FOLLOW-UP")]
+
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+    again = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    # The tracking number is already stored, so the second pass spends nothing on it.
+    assert fake.shipping_fulfillment_requests == ["O-SILENT"]
+    assert again.label_calls == 0
+
+
+def test_the_label_follow_ups_are_capped(db_session, fake, sync_client) -> None:
+    _settings, client = sync_client
+    capped = make_settings(ebay_label_detail_max_calls=1)
+    _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", 0)]
+    fake.all_offers = [_offer("SKU-0001")]
+    fake.orders = [
+        _fulfilled_order("O-1", "SKU-0001"),
+        _fulfilled_order("O-2", "SKU-0001"),
+    ]
+    for order_id in ("O-1", "O-2"):
+        fake.shipping_fulfillments[order_id] = [_inline_shipment(f"RM-{order_id}")]
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=capped)
+
+    # Two silent fulfilled orders, one allowed call: the cap holds.
+    assert outcome.label_calls == 1
+    assert fake.shipping_fulfillment_requests == ["O-1"]
+
+
+def test_the_label_follow_ups_can_be_switched_off(db_session, sync_client) -> None:
+    _settings, _client = sync_client
+    off = make_settings(ebay_label_detail_enabled=False)
+    _seed(db_session, sku="SKU-0001", quantity=1)
+    fresh = FakeEbay()
+    fresh.inventory_items = [_item("SKU-0001", 0)]
+    fresh.all_offers = [_offer("SKU-0001")]
+    fresh.orders = [_fulfilled_order("O-3", "SKU-0001")]
+    fresh.shipping_fulfillments["O-3"] = [_inline_shipment("RM-O-3")]
+
+    outcome = inventory_sync.sync_inventory(
+        db_session, make_client(fresh, off), settings=off
+    )
+
+    assert outcome.label_calls == 0
+    assert fresh.shipping_fulfillment_requests == []
+    # The inline payload is still read, so the row exists — just without tracking.
+    unit = db_session.scalar(select(DispatchUnit))
+    assert unit is not None
+    assert unit.label_purchased_at is not None
+    assert unit.tracking_code is None
+
+
+def test_a_refused_label_lookup_degrades_the_run_instead_of_failing_it(
+    db_session, fake, sync_client
+) -> None:
+    settings, client = sync_client
+    _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", 0)]
+    fake.all_offers = [_offer("SKU-0001")]
+    fake.orders = [_fulfilled_order("O-1")]
+    fake.shipping_fulfillment_failure_status = 500
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    # The order still became a pick row with its label stamp; only the tracking is missing.
+    assert outcome.dispatch_units == 1
+    unit = db_session.scalar(select(DispatchUnit))
+    assert unit is not None
+    assert unit.label_purchased_at is not None
+    assert unit.tracking_code is None
+
+
+def test_plan_prices_the_label_follow_ups_against_the_open_untracked_rows(
+    db_session, sync_client
+) -> None:
+    settings, _client = sync_client
+    _seed(db_session, sku="SKU-0001", quantity=1)
+    _seed(db_session, sku="SKU-0002", sequence=2, quantity=1)
+    product = db_session.scalar(select(Product).where(Product.sku_code == "SKU-0001"))
+    assert product is not None
+    # One open eBay parcel with no tracking: the only row the follow-up could be spent on.
+    db_session.add(
+        DispatchUnit(
+            product_id=product.id,
+            sku_code="SKU-0001",
+            channel="EBAY",
+            ebay_order_id="O-1",
+            marketplace_id=MARKETPLACE,
+            quantity=1,
+        )
+    )
+    db_session.flush()
+
+    plan = inventory_sync.plan_sync(db_session, settings=settings)
+
+    assert plan.label_calls == 1
+    assert plan.ebay_calls == plan.inventory_calls + plan.offer_lookups + plan.orders_calls + 1
+    # Switched off (or capped at zero) the estimate drops the pass entirely.
+    assert inventory_sync.plan_sync(
+        db_session, settings=make_settings(ebay_label_detail_enabled=False)
+    ).label_calls == 0
+    assert inventory_sync.plan_sync(
+        db_session, settings=make_settings(ebay_label_detail_max_calls=0)
+    ).label_calls == 0
 
 
 def test_sync_marks_an_ended_offer_as_ended(db_session, fake, sync_client) -> None:

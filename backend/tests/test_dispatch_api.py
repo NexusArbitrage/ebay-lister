@@ -8,8 +8,10 @@ The three rules this file exists to protect:
 * **No money, ever.** The exact key set of every response model is asserted, a recursive walk
   refuses any key that names money, and a source guard refuses the modules that could import it
   (finances, xero, invoicing, payouts, ``XeroClientDep``).
-* **The legacy contract is untouched.** ``/inventory/dispatch`` stays eBay-only with the same
-  five keys, and a Vinted unit id is a 404 on the legacy pick route.
+* **The legacy contract is gone.** ``/inventory/dispatch`` was retired in the dispatch overhaul:
+  every one of its URLs is a 404 and this queue is the only pick list. A bought label is not a
+  dispatch either — ``label_ready`` says the postage exists, ``stage`` still says the parcel is
+  on the shelf until somebody taps it.
 """
 
 from __future__ import annotations
@@ -67,14 +69,17 @@ ITEM_KEYS = {
     "picked_at",
     "packed_at",
     "dispatched_at",
+    "label_purchased_at",
     "stage",
     "thumbnail_url",
     "buyer_name",
+    "buyer_postcode",
     "account_login",
     "shipping_deadline_date",
     "carrier_name",
     "tracking_code",
     "shipping_label_url",
+    "label_ready",
 }
 #: Every key a stage route (pack / unpack / dispatch / undispatch) is allowed to carry.
 STAGE_KEYS = {"item", "already", "stage", "remaining"}
@@ -287,6 +292,8 @@ def test_the_queue_is_empty_and_free_before_any_sync(client, dotb: FakeDotb) -> 
         "orders": 0,
         "short": 0,
         "picked": 0,
+        "packed": 0,
+        "labels_pending": 0,
         "by_channel": {},
         "truncated": False,
         "unlinked_vinted_count": 0,
@@ -354,9 +361,7 @@ def test_a_vinted_sync_writes_the_pick_rows_that_the_queue_reads_free(
     assert unlinked["thumbnail_url"] == UNLINKED_THUMB
 
 
-def test_the_queue_sums_both_channels_while_the_legacy_list_stays_ebay_only(
-    client, dotb: FakeDotb
-) -> None:
+def test_the_queue_sums_both_channels_in_one_list(client, dotb: FakeDotb) -> None:
     product_id, _ = _catalogue()
     ebay_unit_id = _seed_ebay_unit(product_id)
     _sync(client)
@@ -388,16 +393,11 @@ def test_the_queue_sums_both_channels_while_the_legacy_list_stays_ebay_only(
     assert ebay_only["unlinked_vinted_count"] == 0
     assert ebay_only["unlinked_vinted_items"] == []
 
-    # The legacy JSON contract is untouched and eBay-only.
-    legacy = client.get(f"{INVENTORY}/dispatch").json()
-    assert set(legacy) == {"items", "total", "units", "orders", "short"}
-    assert legacy["total"] == 1
-    assert legacy["items"][0]["ebay_order_id"] == "EBAY-1"
-
-    # A Vinted unit id is a 404 on the legacy pick route.
-    legacy_pick = client.post(f"{INVENTORY}/dispatch/{vinted_unit_id}/pick")
-    assert legacy_pick.status_code == 404
-    assert legacy_pick.json()["error"]["code"] == "NOT_FOUND"
+    # The legacy pick list is gone: this queue is the only one. ``GET /inventory/dispatch`` now
+    # falls through to ``/inventory/{product_id}`` and is refused as a bad id (422), and the
+    # legacy pick route does not exist at all (404).
+    assert client.get(f"{INVENTORY}/dispatch").status_code == 422
+    assert client.post(f"{INVENTORY}/dispatch/{vinted_unit_id}/pick").status_code == 404
 
 
 # --------------------------------------------------------------------------- #
@@ -535,25 +535,18 @@ def test_stage_routes_on_an_unknown_unit_are_404s(client, dotb: FakeDotb) -> Non
     assert dotb.requests == []
 
 
-def test_the_legacy_list_stays_unpicked_only_after_a_stage_stamp(
+def test_the_retired_inventory_dispatch_urls_are_gone(client) -> None:
+    """The legacy pick list is gone: no JSON contract, nothing to keep in step."""
+    # ``GET /inventory/dispatch`` falls through to ``/inventory/{product_id}`` and is refused as
+    # an unparseable id; the legacy pick route simply does not exist.
+    assert client.get(f"{INVENTORY}/dispatch").status_code == 422
+    assert client.post(f"{INVENTORY}/dispatch/1/pick").status_code == 404
+
+
+def test_a_dispatched_ebay_row_carries_the_tracking_and_buyer_the_feed_reported(
     client, dotb: FakeDotb
 ) -> None:
-    product_id, _ = _catalogue()
-    ebay_unit_id = _seed_ebay_unit(product_id)
-    assert client.get(f"{INVENTORY}/dispatch").json()["total"] == 1
-
-    assert client.post(f"{DISPATCH}/{ebay_unit_id}/pick").status_code == 200
-
-    # The unified queue keeps the picked row on screen; the legacy contract is "unpicked rows".
-    assert client.get(DISPATCH).json()["total"] == 1
-    legacy = client.get(f"{INVENTORY}/dispatch").json()
-    assert legacy == {"items": [], "total": 0, "units": 0, "orders": 0, "short": 0}
-
-
-def test_a_dispatched_ebay_row_carries_the_tracking_the_feed_reported(
-    client, dotb: FakeDotb
-) -> None:
-    """The sync stamps the shipment onto the row; the queue reads it back for 0 calls."""
+    """The sync stamps the shipment and the ``shipTo`` onto the row; the queue reads them back."""
     product_id, _ = _catalogue()
     shipped_at = datetime(2026, 12, 2, 10, 0)
     with session_scope() as db:
@@ -569,8 +562,11 @@ def test_a_dispatched_ebay_row_carries_the_tracking_the_feed_reported(
                 picked_at=shipped_at,
                 packed_at=shipped_at,
                 dispatched_at=shipped_at,
+                label_purchased_at=shipped_at,
                 carrier_name="RoyalMail",
                 tracking_code="RM123456789GB",
+                buyer_name="A Buyer",
+                buyer_postcode="SW1A 1AA",
             )
         )
         db.flush()
@@ -585,9 +581,124 @@ def test_a_dispatched_ebay_row_carries_the_tracking_the_feed_reported(
     assert (item["carrier_name"], item["tracking_code"]) == ("RoyalMail", "RM123456789GB")
     assert item["stage"] == "DISPATCHED"
     assert item["dispatched_at"] == "2026-12-02T10:00:00Z"
-    # No eBay mirror exists for the buyer side, and opening the queue still costs nothing.
-    assert item["buyer_name"] is None
+    # The buyer the printed sheet needs comes from the same payload — and costs nothing here.
+    assert (item["buyer_name"], item["buyer_postcode"]) == ("A Buyer", "SW1A 1AA")
+    assert item["label_purchased_at"] == "2026-12-02T10:00:00Z"
+    assert item["label_ready"] is True
     assert dotb.requests == []
+
+
+def test_a_bought_label_leaves_the_parcel_on_the_queue(client, dotb: FakeDotb) -> None:
+    """``FULFILLED`` on eBay is a label, not a hand-over: the row is still work."""
+    product_id, _ = _catalogue()
+    with session_scope() as db:
+        db.add(
+            DispatchUnit(
+                product_id=product_id,
+                sku_code="SKU-0001",
+                channel="EBAY",
+                ebay_order_id="EBAY-LABELLED",
+                marketplace_id="EBAY_US",
+                quantity=1,
+                label_purchased_at=datetime(2026, 12, 2, 10, 0),
+                carrier_name="RoyalMail",
+                tracking_code="RM123456789GB",
+            )
+        )
+        db.flush()
+
+    body = client.get(DISPATCH).json()
+    item = body["items"][0]
+    assert item["stage"] == "OPEN"
+    assert item["label_ready"] is True
+    # The list's own counter agrees with the row's chip: nothing is waiting on a label.
+    assert body["labels_pending"] == 0
+    assert body["open_total"] == 1
+    assert dotb.requests == []
+
+
+def test_the_queue_reports_packed_parcels_and_pending_labels(client, dotb: FakeDotb) -> None:
+    product_id, _ = _catalogue()
+    packed_at = datetime(2026, 12, 2, 10, 0)
+    with session_scope() as db:
+        db.add_all(
+            [
+                DispatchUnit(
+                    product_id=product_id,
+                    sku_code="SKU-0001",
+                    channel="EBAY",
+                    ebay_order_id="EBAY-PACKED",
+                    marketplace_id="EBAY_US",
+                    quantity=1,
+                    picked_at=packed_at,
+                    packed_at=packed_at,
+                ),
+                DispatchUnit(
+                    product_id=product_id,
+                    sku_code="SKU-0001",
+                    channel="EBAY",
+                    ebay_order_id="EBAY-OPEN",
+                    marketplace_id="EBAY_US",
+                    quantity=1,
+                ),
+            ]
+        )
+        db.flush()
+
+    body = client.get(DISPATCH).json()
+
+    # One boxed parcel is waiting to leave; neither row has a label yet.
+    assert body["packed"] == 1
+    assert body["labels_pending"] == 2
+    assert {item["label_ready"] for item in body["items"]} == {False}
+    assert dotb.requests == []
+
+
+def test_dispatch_packed_stamps_every_packed_parcel_in_one_tap(client, dotb: FakeDotb) -> None:
+    product_id, _ = _catalogue()
+    packed_at = datetime(2026, 12, 2, 10, 0)
+    with session_scope() as db:
+        db.add_all(
+            [
+                DispatchUnit(
+                    product_id=product_id,
+                    sku_code="SKU-0001",
+                    channel="EBAY",
+                    ebay_order_id="EBAY-PACKED",
+                    marketplace_id="EBAY_US",
+                    quantity=1,
+                    picked_at=packed_at,
+                    packed_at=packed_at,
+                ),
+                DispatchUnit(
+                    product_id=product_id,
+                    sku_code="SKU-0001",
+                    channel="EBAY",
+                    ebay_order_id="EBAY-TODO",
+                    marketplace_id="EBAY_US",
+                    quantity=1,
+                ),
+            ]
+        )
+        db.flush()
+
+    response = client.post(f"{DISPATCH}/packed/dispatch")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    _assert_no_money_keys(body)
+    assert set(body) == {"dispatched", "already", "skipped", "without_label", "remaining"}
+    # The packed parcel left, the unpacked one was left alone, and no label was invented.
+    assert (body["dispatched"], body["already"], body["skipped"]) == (1, 0, 1)
+    assert body["without_label"] == 1
+    assert body["remaining"] == 1
+    assert dotb.requests == []
+
+    # A double tap is free and says so; the packed tab is empty now.
+    again = client.post(f"{DISPATCH}/packed/dispatch").json()
+    assert (again["dispatched"], again["already"]) == (0, 1)
+    assert client.get(DISPATCH).json()["packed"] == 0
+    assert client.get(DISPATCH, params={"stage": "DISPATCHED"}).json()["total"] == 1
 
 
 # --------------------------------------------------------------------------- #

@@ -146,8 +146,8 @@ export function SyncDialog({ target, busy, error, onCancel, onConfirm }: SyncDia
               </p>
               <p className="mt-0.5 tabular-nums text-[11px] text-slate-500">
                 {isCatalogue ? "item pages" : "item gets"} {estimate.inventory_calls} · offer
-                lookups {estimate.offer_lookups} · orders {estimate.orders_calls} · scope{" "}
-                {estimate.scope}
+                lookups {estimate.offer_lookups} · orders {estimate.orders_calls} · label
+                lookups {estimate.label_calls} · scope {estimate.scope}
               </p>
             </>
           ) : (

@@ -17,6 +17,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 
 import { ApiError } from "../api/client";
 import { inventoryApi, productApi } from "../api/endpoints";
@@ -33,7 +34,6 @@ import type {
 import { EmptyState } from "../components/EmptyState";
 import { PageHeader } from "../components/PageHeader";
 import { DetailDrawer } from "../components/inventory/DetailDrawer";
-import { DispatchPickList } from "../components/inventory/DispatchPickList";
 import { EndListingDialog } from "../components/inventory/EndListingDialog";
 import { InventoryKpiBar } from "../components/inventory/InventoryKpiBar";
 import { InventoryTable } from "../components/inventory/InventoryTable";
@@ -710,8 +710,14 @@ export function InventoryPage() {
         </div>
       ) : null}
 
-      {/* Same `reloadToken`: a sync writes pick rows, so the list refreshes with the table. */}
-      <DispatchPickList reloadToken={reloadToken} />
+      {/* The pick list lives on its own page now: the sync writes its rows, /dispatch reads them. */}
+      <p className="mt-4 text-[11px] text-slate-400">
+        Sold units become dispatch rows — pick, pack and ship them on the{" "}
+        <Link to="/dispatch" className="font-medium text-brand-700 underline decoration-dotted">
+          Dispatch page
+        </Link>
+        .
+      </p>
 
       <DetailDrawer
         productId={selectedId}

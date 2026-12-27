@@ -1503,6 +1503,8 @@ export interface InventorySyncEstimate {
   inventory_calls: number;
   offer_lookups: number;
   orders_calls: number;
+  /** Upper bound on the per-order label follow-ups (`EBAY_LABEL_DETAIL_MAX_CALLS`). */
+  label_calls: number;
   ebay_calls: number;
 }
 
@@ -1520,6 +1522,8 @@ export interface InventorySyncResponse {
   sold_skus: number;
   /** Pick-list rows written from the same order feed (0 when it was refused). */
   dispatch_units: number;
+  /** Per-order label follow-ups spent (capped by `EBAY_LABEL_DETAIL_MAX_CALLS`). */
+  label_calls: number;
   ebay_calls: number;
   skipped: SyncSkip[];
   conflicts: number;
@@ -1712,55 +1716,13 @@ export interface InventoryRefreshResponse {
 }
 
 /* ------------------------------------------------------------------------- *
- * Dispatch pick list — `GET /inventory/dispatch` (roadmap P2)
- *
- * One row per eBay order and SKU, written by the inventory sync. `available` is the
- * product's current quantity joined at read time, so `available < to_pick` is a short pick.
- * ------------------------------------------------------------------------- */
-
-/** One open pick: what to pull for a parcel, and what is left on the shelf. */
-export interface DispatchPick {
-  unit_id: number;
-  product_id: number;
-  sku_code: string;
-  title: string | null;
-  storage_bin: string | null;
-  ebay_order_id: string;
-  marketplace_id: string;
-  /** Units of this SKU to pull for this order (duplicate line items are already summed). */
-  to_pick: number;
-  /** Units still on the shelf — compare with `to_pick` to spot a short pick. */
-  available: number;
-  ordered_at: string | null;
-  picked_at: string | null;
-}
-
-/** `GET /inventory/dispatch`: the open picks plus the header's totals. */
-export interface DispatchPickList {
-  items: DispatchPick[];
-  /** Rows — one per (order, SKU). */
-  total: number;
-  /** Physical units to pull across every row. */
-  units: number;
-  /** Distinct orders on the list. */
-  orders: number;
-  /** Rows the shelf cannot cover (`available < to_pick`). */
-  short: number;
-}
-
-/** `POST /inventory/dispatch/{unit_id}/pick` — idempotent, so `already_picked` is normal. */
-export interface DispatchPickResponse {
-  item: DispatchPick;
-  already_picked: boolean;
-  /** Rows still open after this one was stamped. */
-  remaining: number;
-}
-
-/* ------------------------------------------------------------------------- *
  * Unified dispatch queue (Phase 2B) — `GET /dispatch`, `/dispatch/vinted/refresh`
  *
  * One pick list across eBay and Vinted. Every route is a local read or a local write (0
  * network calls) and **no field here is money**: identity, quantity, timestamps, fulfillment.
+ *
+ * The legacy `/inventory/dispatch` list was retired in the dispatch overhaul (Phase 1): this
+ * queue is the only pick list, and a bought label (`label_ready`) is not a dispatch.
  * ------------------------------------------------------------------------- */
 
 /** Which marketplace the parcel was sold on. */
@@ -1795,19 +1757,25 @@ export interface DispatchItem {
   picked_at: string | null;
   /** Stamped when the parcel is boxed. */
   packed_at: string | null;
-  /** Stamped when the parcel left — by the operator, or by the eBay orders feed (`FULFILLED`). */
+  /** Stamped when the parcel left — only ever by the operator. */
   dispatched_at: string | null;
+  /** Set when eBay reported the order `FULFILLED`: a label exists (orthogonal to `stage`). */
+  label_purchased_at: string | null;
   /** Where the row is right now, derived from the three stamps. */
   stage: DispatchStage;
   /** The product's primary photo, else the Vinted item's own thumbnail. */
   thumbnail_url: string | null;
   buyer_name: string | null;
+  /** The buyer's postcode from the feed's `shipTo` — what the printed sheet matches on. */
+  buyer_postcode: string | null;
   account_login: string | null;
   shipping_deadline_date: string | null;
   carrier_name: string | null;
   tracking_code: string | null;
   /** A label that already exists on the mirror; linking to it never orders one. */
   shipping_label_url: string | null;
+  /** `true` when a label is on record: an eBay `FULFILLED` stamp or a Vinted mirror label. */
+  label_ready: boolean;
 }
 
 /** A pickable Vinted item with no catalogue link: a warning line, not a pick row. */
@@ -1837,6 +1805,10 @@ export interface DispatchQueue {
   short: number;
   /** Returned rows already picked (the PICKED / PACKED / DISPATCHED stages). */
   picked: number;
+  /** Boxed parcels waiting to leave on the requested channels (uncapped, every channel read). */
+  packed: number;
+  /** Rows returned with no label on record (`label_ready` false). */
+  labels_pending: number;
   /** Returned rows per channel. */
   by_channel: Partial<Record<DispatchChannel, number>>;
   /** `true` when `limit` dropped rows from this response. */
@@ -1871,6 +1843,22 @@ export interface DispatchStageResult {
   item: DispatchItem;
   already: boolean;
   stage: DispatchStage;
+  remaining: number;
+}
+
+/**
+ * `POST /dispatch/packed/dispatch` — "Dispatch all packed" in one tap (0 network calls).
+ *
+ * Only rows whose stage was `PACKED` move: `already` counts the rows that had left before this
+ * call, `skipped` the rows that were not packed and were left alone, and `without_label` the
+ * parcels that went out with no label on record (a warning, never a block).
+ */
+export interface DispatchBulkResult {
+  dispatched: number;
+  already: number;
+  skipped: number;
+  without_label: number;
+  /** Unpicked (OPEN) rows left on the requested channels after the call. */
   remaining: number;
 }
 

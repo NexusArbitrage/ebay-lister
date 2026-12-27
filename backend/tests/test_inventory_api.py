@@ -1094,9 +1094,9 @@ def test_sync_marks_an_ended_offer_as_ended(client, inbox, ebay) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Dispatch pick list (written by the sync, read for 0 eBay calls)
+# Dispatch pick rows (written by the sync, read for 0 eBay calls at /api/v1/dispatch)
 # --------------------------------------------------------------------------- #
-DISPATCH = f"{INVENTORY}/dispatch"
+DISPATCH = "/api/v1/dispatch"
 
 
 def test_sync_turns_the_order_feed_into_pick_rows(client, inbox, ebay) -> None:
@@ -1127,16 +1127,18 @@ def test_sync_turns_the_order_feed_into_pick_rows(client, inbox, ebay) -> None:
     body = response.json()
     assert (body["total"], body["units"], body["orders"], body["short"]) == (1, 3, 1, 0)
     item = body["items"][0]
-    assert item["ebay_order_id"] == "ORDER-1"
+    assert item["order_ref"] == "ORDER-1"
     assert item["sku_code"] == sku
     assert item["marketplace_id"] == "EBAY_US"
     assert item["to_pick"] == 3
     assert item["available"] == 4
     assert item["ordered_at"] is not None
     assert item["picked_at"] is None
+    # An order nobody has bought a label for yet is exactly what the queue says.
+    assert item["label_ready"] is False
 
 
-def test_dispatch_list_is_local_and_empty_before_a_sync(client, inbox, ebay) -> None:
+def test_the_dispatch_queue_is_local_and_empty_before_a_sync(client, inbox, ebay) -> None:
     fake, _ = ebay
     _published(client, inbox, 1)
     before = len(fake.requests)
@@ -1144,63 +1146,15 @@ def test_dispatch_list_is_local_and_empty_before_a_sync(client, inbox, ebay) -> 
     response = client.get(DISPATCH)
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"items": [], "total": 0, "units": 0, "orders": 0, "short": 0}
+    assert (response.json()["total"], response.json()["open_total"]) == (0, 0)
     # Opening the pick list is a local read: not one eBay call.
     assert len(fake.requests) == before
 
 
-def test_dispatch_flags_a_pick_the_shelf_cannot_cover(client, inbox, ebay) -> None:
-    fake, _ = ebay
-    sku = _published(client, inbox, 1)[0].sku_code
-    _ebay_state(fake, sku, quantity=1)
-    fake.orders = [{"orderId": "ORDER-1", "lineItems": [{"sku": sku, "quantity": 2}]}]
-    assert client.post(f"{INVENTORY}/sync").status_code == 200
-
-    body = client.get(DISPATCH).json()
-
-    assert body["short"] == 1
-    assert body["items"][0]["to_pick"] == 2
-    # `available` is the product's current quantity, joined at read time.
-    assert body["items"][0]["available"] == 1
-
-
-def test_mark_picked_clears_the_row_and_is_idempotent(client, inbox, ebay) -> None:
-    fake, _ = ebay
-    sku = _published(client, inbox, 1)[0].sku_code
-    _ebay_state(fake, sku, quantity=2)
-    fake.orders = [{"orderId": "ORDER-1", "lineItems": [{"sku": sku, "quantity": 1}]}]
-    assert client.post(f"{INVENTORY}/sync").status_code == 200
-    unit_id = client.get(DISPATCH).json()["items"][0]["unit_id"]
-
-    first = client.post(f"{DISPATCH}/{unit_id}/pick")
-
-    assert first.status_code == 200, first.text
-    body = first.json()
-    assert body["already_picked"] is False
-    assert body["remaining"] == 0
-    assert body["item"]["picked_at"] is not None
-    assert client.get(DISPATCH).json()["total"] == 0
-
-    # A double-tap on a phone with no signal keeps the first stamp.
-    second = client.post(f"{DISPATCH}/{unit_id}/pick")
-
-    assert second.status_code == 200, second.text
-    assert second.json()["already_picked"] is True
-    assert second.json()["item"]["picked_at"] == body["item"]["picked_at"]
-
-    # Re-reading the same feed cannot put a pulled unit back on the list.
-    again = client.post(f"{INVENTORY}/sync")
-
-    assert again.status_code == 200, again.text
-    assert again.json()["dispatch_units"] == 0
-    assert client.get(DISPATCH).json()["total"] == 0
-
-
-def test_pick_on_an_unknown_unit_is_a_404(client) -> None:
-    response = client.post(f"{DISPATCH}/424242/pick")
-
-    assert response.status_code == 404
-    assert response.json()["error"]["code"] == "NOT_FOUND"
+def test_a_retired_inventory_dispatch_url_is_gone(client) -> None:
+    """The legacy pick list was deleted: ``/api/v1/dispatch`` is the only queue."""
+    assert client.get(f"{INVENTORY}/dispatch").status_code == 422
+    assert client.post(f"{INVENTORY}/dispatch/1/pick").status_code == 404
 
 
 # --------------------------------------------------------------------------- #
@@ -1220,6 +1174,8 @@ def test_sync_estimate_is_zero_calls_and_reports_the_call_shape(client, inbox, e
     assert body["eligible"] == 1
     assert body["skipped"] == 0
     assert (body["inventory_calls"], body["offer_lookups"], body["orders_calls"]) == (1, 1, 1)
+    # No open untracked parcels on this device yet, so the label follow-up costs nothing.
+    assert body["label_calls"] == 0
     assert body["ebay_calls"] == 3
 
     without_orders = client.post(

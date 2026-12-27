@@ -5,12 +5,14 @@ The pick list itself is :mod:`app.services.dispatch_service`; this module joins 
 
 * ``thumbnail_url`` — the product's primary photo (same URL the review editor shows), falling
   back to the Vinted item's own thumbnail when the product has no photos;
-* ``buyer_name`` / ``account_login`` / ``shipping_deadline_date`` / ``carrier_name`` /
-  ``tracking_code`` / ``shipping_label_url`` — read straight off the local Vinted mirror;
-* for **eBay** rows, ``carrier_name`` / ``tracking_code`` come from the ``dispatch_units`` row
-  itself: the inventory sync stamps them from the shipment the orders feed reported when eBay
-  marked the parcel fulfilled (migration 0023). There is still no eBay buyer mirror, so
-  ``buyer_name`` / ``account_login`` / the label stay ``None`` on that channel.
+* ``buyer_name`` / ``buyer_postcode`` / ``account_login`` / ``shipping_deadline_date`` /
+  ``carrier_name`` / ``tracking_code`` / ``shipping_label_url`` — read straight off the local
+  Vinted mirror (the postcode from the order's ``shipPostalCode``);
+* for **eBay** rows, ``carrier_name`` / ``tracking_code`` / ``label_purchased_at`` and the
+  buyer's ``buyer_name`` / ``buyer_postcode`` come from the ``dispatch_units`` row itself: the
+  inventory sync stamps them from the shipment and the ``shipTo`` the orders feed reported when
+  eBay marked the parcel ``FULFILLED`` (migrations 0023 and 0025). There is still no eBay buyer
+  mirror, so ``account_login`` and the label URL stay ``None`` on that channel.
 
 Nothing here calls Dotb, eBay or Xero, and **nothing here reads a money column**: the queue is a
 staff surface, not a finances one.
@@ -41,11 +43,19 @@ class RowContext:
 
     thumbnail_url: str | None = None
     buyer_name: str | None = None
+    buyer_postcode: str | None = None
     account_login: str | None = None
     shipping_deadline_date: datetime | None = None
     carrier_name: str | None = None
     tracking_code: str | None = None
     shipping_label_url: str | None = None
+    #: When the marketplace reported a bought label (eBay ``FULFILLED``, migration 0025).
+    label_purchased_at: datetime | None = None
+
+    @property
+    def label_ready(self) -> bool:
+        """``True`` when the parcel has a label on record — eBay stamp or Vinted mirror label."""
+        return self.label_purchased_at is not None or bool(self.shipping_label_url)
 
 
 #: What a row without any joinable context gets (all ``None``).
@@ -69,29 +79,37 @@ def load(db: Session, rows: Iterable[PickRow]) -> dict[int, RowContext]:
         thumbnail = thumbnails.get(int(unit.product_id))
         if row.channel != VINTED_CHANNEL:
             # An eBay row has no mirror to join: what the orders feed said about the shipment
-            # lives on the pick row itself (carrier / tracking, migration 0023).
+            # and the buyer lives on the pick row itself (migrations 0023 and 0025).
             contexts[int(unit.id)] = RowContext(
                 thumbnail_url=thumbnail,
+                buyer_name=unit.buyer_name,
+                buyer_postcode=unit.buyer_postcode,
                 carrier_name=unit.carrier_name,
                 tracking_code=unit.tracking_code,
+                label_purchased_at=unit.label_purchased_at,
             )
             continue
         order = orders.get(row.order_ref)
         if order is None:
             contexts[int(unit.id)] = RowContext(
                 thumbnail_url=thumbnail,
+                buyer_name=unit.buyer_name,
+                buyer_postcode=unit.buyer_postcode,
                 carrier_name=unit.carrier_name,
                 tracking_code=unit.tracking_code,
+                label_purchased_at=unit.label_purchased_at,
             )
             continue
         contexts[int(unit.id)] = RowContext(
             thumbnail_url=thumbnail or _item_thumbnail(order, row),
-            buyer_name=order.buyer_name,
+            buyer_name=order.buyer_name or unit.buyer_name,
+            buyer_postcode=order.ship_postal_code or unit.buyer_postcode,
             account_login=order.account_login,
             shipping_deadline_date=order.shipping_deadline_date,
             carrier_name=order.carrier_name or unit.carrier_name,
             tracking_code=order.tracking_code or unit.tracking_code,
             shipping_label_url=order.shipping_label_url,
+            label_purchased_at=unit.label_purchased_at,
         )
     return contexts
 

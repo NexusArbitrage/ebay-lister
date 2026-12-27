@@ -245,6 +245,14 @@ class Settings(BaseSettings):
     ebay_sync_max_pages: int = 20
     #: How far back the sync looks for sold units when it counts ``quantity_sold``.
     ebay_sales_lookback_days: int = 60
+    #: Whether the sync may follow up an order whose payload carried no inline ``shipments[]``
+    #: with ``GET /order/{orderId}/shipping_fulfillment`` (one metered call per order) so the
+    #: label's carrier, tracking number and label date are captured. ``False`` keeps the sync at
+    #: the strict 0-extra-call budget (the inline ``shipments[]`` is still read).
+    ebay_label_detail_enabled: bool = True
+    #: Hard cap on those follow-up calls per sync. A feed that stopped sending inline shipments
+    #: must never turn one sync into hundreds of metered calls.
+    ebay_label_detail_max_calls: int = 10
     #: Minutes between *background* inventory syncs. ``0`` — the default — keeps the app
     #: pull-only: eBay is read when the operator presses Sync, never on a timer, so an idle app
     #: spends no metered calls. Any positive value starts :mod:`app.workers.ebay_sync`.

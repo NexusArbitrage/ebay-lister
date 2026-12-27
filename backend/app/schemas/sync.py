@@ -76,6 +76,8 @@ class InventorySyncEstimate(BaseModel):
     inventory_calls: int = 0
     offer_lookups: int = 0
     orders_calls: int = 0
+    #: Upper bound on the per-order label follow-ups (capped by ``EBAY_LABEL_DETAIL_MAX_CALLS``).
+    label_calls: int = 0
     ebay_calls: int = 0
 
 

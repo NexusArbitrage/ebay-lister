@@ -12,8 +12,13 @@
  * 3. **Every stage is a stamp.** Picking, packing and dispatching never move stock; the row
  *    stays on the list until it is dispatched, so each tap leaves its next action one click
  *    away, and every stage has an undo for a mis-tap. A parcel eBay already reports `FULFILLED`
- *    arrives dispatched, with its carrier and tracking number, at 0 calls.
- * 4. **Unlinked Vinted lines are surfaced.** A Vinted item with no catalogue SKU cannot become a
+ *    arrives *label ready* — with its carrier, tracking number, buyer name and postcode at 0
+ *    calls — and stays on the list, because buying the postage is not handing the parcel over.
+ * 4. **`Dispatch all packed` closes a packing session.** One tap stamps every `PACKED` parcel
+ *    (idempotent, 0 calls) and reports anything that went out with no label on record.
+ * 5. **Printing prints the shelf walk.** The sheet is the rows currently on screen, in bin
+ *    order, with a date/count/label summary header and `☐ Picked / ☐ Packed` tick boxes.
+ * 6. **Unlinked Vinted lines are surfaced.** A Vinted item with no catalogue SKU cannot become a
  *    pick row, so it appears in a warning panel beside the queue instead of being missed.
  */
 
@@ -40,10 +45,28 @@ const EMPTY_QUEUE: DispatchQueue = {
   orders: 0,
   short: 0,
   picked: 0,
+  packed: 0,
+  labels_pending: 0,
   by_channel: {},
   truncated: false,
   unlinked_vinted_count: 0,
   unlinked_vinted_items: [],
+};
+
+/** What the printed sheet says it is: the tab and channel the rows came from. */
+const STAGE_TITLES: Record<DispatchStageFilter, string> = {
+  ACTIVE: "Active queue (not dispatched yet)",
+  OPEN: "To pick",
+  PICKED: "Picked, not packed",
+  PACKED: "Packed, not dispatched",
+  DISPATCHED: "Dispatched history",
+  ALL: "Every row",
+};
+
+const CHANNEL_TITLES: Record<DispatchChannel | "ALL", string> = {
+  ALL: "eBay + Vinted",
+  EBAY: "eBay",
+  VINTED: "Vinted",
 };
 
 function errorMessage(error: unknown): string {
@@ -58,6 +81,7 @@ export function DispatchPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [busyUnitId, setBusyUnitId] = useState<number | null>(null);
+  const [bulkBusy, setBulkBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
@@ -211,6 +235,31 @@ export function DispatchPage() {
     }
   };
 
+  // "Dispatch all packed": one local tap for every boxed parcel (idempotent, 0 calls).
+  const dispatchPacked = async () => {
+    setBulkBusy(true);
+    setError(null);
+    try {
+      const result = await dispatchApi.packedDispatch();
+      setMessage({
+        tone: result.without_label > 0 ? "error" : "ok",
+        text:
+          (result.dispatched === 0
+            ? `Nothing to dispatch — ${result.already} parcel(s) had already left`
+            : `Dispatched ${result.dispatched} packed parcel(s)`) +
+          (result.without_label > 0
+            ? ` — ${result.without_label} went out with no label on record`
+            : "") +
+          ` — ${result.remaining} open row(s) left.`,
+      });
+      reload();
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   // Local re-derive of the mirror, 0 Dotb calls: the mirror sync stays on the Vinted page.
   const refreshVinted = async () => {
     setRefreshing(true);
@@ -236,11 +285,13 @@ export function DispatchPage() {
 
   return (
     <>
-      <PageHeader
-        title="Dispatch"
-        subtitle="One pick list across eBay and Vinted. Every row is written locally by the eBay inventory sync or the Vinted mirror, so opening this page, stamping a pick, pack or dispatch and undoing it cost nothing — nothing here talks to eBay, Dotb or Xero."
-        badge="Pick list"
-      />
+      <div data-print="hide">
+        <PageHeader
+          title="Dispatch"
+          subtitle="One pick list across eBay and Vinted. Every row is written locally by the eBay inventory sync or the Vinted mirror, so opening this page, stamping a pick, pack or dispatch and undoing it cost nothing — nothing here talks to eBay, Dotb or Xero. A label bought on the marketplace makes a parcel label ready; only the dispatch tap says it left."
+          badge="Pick list"
+        />
+      </div>
 
       <DispatchToolbar
         channel={channel}
@@ -250,10 +301,25 @@ export function DispatchPage() {
         queue={queue}
         loading={loading}
         refreshing={refreshing}
+        bulkBusy={bulkBusy}
         onRefreshVinted={() => void refreshVinted()}
+        onDispatchPacked={() => void dispatchPacked()}
         onReload={reload}
         onPrint={() => window.print()}
       />
+
+      {/* Print only: what this sheet is, when it was printed and what it adds up to. */}
+      <div className="mb-3 hidden print:block">
+        <h1 className="text-base font-bold uppercase tracking-wide">
+          Pick &amp; Pack — {STAGE_TITLES[stage]} · {CHANNEL_TITLES[channel]}
+        </h1>
+        <p className="text-[11px] text-slate-600">
+          Printed {new Date().toLocaleString()} · {queue.total} row(s) · {queue.units} unit(s) ·
+          {" "}
+          {queue.orders} parcel(s) · {Math.max(0, queue.total - queue.labels_pending)} label
+          ready · {queue.labels_pending} no label · bin order
+        </p>
+      </div>
 
       {message ? (
         <p

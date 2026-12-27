@@ -25,7 +25,10 @@ A box means: **done** when the feature is in `main`, `make lint && make typechec
       same `sync_inventory()` pass that counts `quantity_sold` — 0 extra calls),
       `GET /inventory/dispatch` + `POST /inventory/dispatch/{unit_id}/pick` (idempotent stamp),
       the dispatch table under `/inventory` with `Available` joined from the product's current
-      quantity, and the opt-in `EBAY_BACKGROUND_SYNC_MINUTES` poller (0 = off, the default)
+      quantity, and the opt-in `EBAY_BACKGROUND_SYNC_MINUTES` poller (0 = off, the default).
+      **Superseded (dispatch overhaul Phase 1):** the `/inventory/dispatch` routes, their schemas,
+      their tests and the `DispatchPickList` component were deleted outright — `GET /dispatch` is
+      the only pick list, and `/inventory` links to it.
 - [x] Dispatch stages & sold-out detection (migration `0023_dispatch_stages`): `packed_at` /
       `dispatched_at` / `carrier_name` / `tracking_code` on `dispatch_units` with a derived
       `stage` (`OPEN`/`PICKED`/`PACKED`/`DISPATCHED`), `POST /api/v1/dispatch/{id}/pack`,
@@ -33,7 +36,10 @@ A box means: **done** when the feature is in `main`, `make lint && make typechec
       `GET /dispatch` replacing `include_picked`), auto-dispatch + tracking from eBay's own
       `getOrders` fulfillment fields (0 extra calls), and sold-out detection falling back to the
       offer's `availableQuantity` / `listing.soldQuantity` so a sold-out test sale is marked
-      `SOLD` instead of staying live
+      `SOLD` instead of staying live. **Superseded in part (dispatch overhaul Phase 1):** the
+      feed no longer stamps `dispatched_at` — an eBay `FULFILLED` now stamps
+      `label_purchased_at` (a label is bought, the parcel has not left), and only an operator
+      dispatch tap says it left.
 
 ## Prioritized Pre-Live Roadmap
 
@@ -49,7 +55,8 @@ are additive. Each priority is independently shippable and independently testabl
       `/inventory` highlighting `SKU`, `storage_bin`, and sold quantity. — shipped as the
       `dispatch_units` pick list (`/inventory/dispatch`, `.../{id}/pick`) written by the existing
       sync, rendered as the **Dispatch pick list** table with the pull, the bin and `Available`,
-      plus `app/workers/ebay_sync.py` (`EBAY_BACKGROUND_SYNC_MINUTES`, off by default).
+      plus `app/workers/ebay_sync.py` (`EBAY_BACKGROUND_SYNC_MINUTES`, off by default). The
+      `/inventory/dispatch` routes named here were retired by the *Dispatch Overhaul* below.
 - [x] **P3 — Postage Policy Presets & Default Assignment:** Configure a default UK fulfillment
       policy (confirm default policy name before building) and quick parcel presets
       (`Large Letter`, `Small Parcel`, `Medium Parcel`, `Tracked`) mapped to synced UK policy
@@ -182,6 +189,45 @@ are additive. Each priority is independently shippable and independently testabl
       panel, the Settings → *Xero* card (Connect/Unlink, COA verify button, mapping editor) and
       `tests/xero_factory.py` + `test_xero_{client,payload,service,api}.py`. Dormant by default:
       `XERO_PUSH_ENABLED=false`, blank credentials and an unverified mapping refuse every push.
+
+## Dispatch Overhaul — Three Phases
+
+The warehouse surface is being rebuilt in three shippable phases. Phase 1 is done; Phase 2 is
+specified and next; Phase 3 is deliberately unscoped until the first two have been used for a
+real week.
+
+- [x] **Phase 1 — a label is not a dispatch, and the sheet is the shelf walk.** Decouples eBay's
+      label purchase from the physical hand-over, captures the buyer and prints a Pick & Pack
+      sheet: migration `0025_dispatch_label_and_buyer` (`dispatch_units.label_purchased_at` /
+      `buyer_name` / `buyer_postcode`, backfilling `label_purchased_at = dispatched_at` for
+      already-dispatched `EBAY` rows, plain `ADD COLUMN` so `0020`'s CHECKs survive),
+      `dispatch_service._apply_fulfillment` stamping only the label and the buyer (never
+      `picked_at`/`packed_at`/`dispatched_at`; no undo clears a label),
+      `dispatch_service.dispatch_packed` + `POST /api/v1/dispatch/packed/dispatch`
+      (`{dispatched, already, skipped, without_label, remaining}`, warn-never-block),
+      `DispatchItemRead.buyer_postcode` / `label_purchased_at` / `label_ready` plus
+      `DispatchListResponse.packed` / `labels_pending`, `shipTo` parsed from
+      `fulfillmentStartInstructions[]` and a capped per-order
+      `GET /sell/fulfillment/v1/order/{orderId}/shipping_fulfillment` follow-up
+      (`EBAY_LABEL_DETAIL_ENABLED=true`, `EBAY_LABEL_DETAIL_MAX_CALLS=10`, priced in
+      `plan_sync.label_calls`, skipped for orders already tracked), the print-ready Pick & Pack
+      sheet (bin order, thumbnails, prominent bin, `Qty > 1` highlight, buyer + postcode,
+      carrier + tracking, Label ready / No label chip, print-only date/count header and
+      `☐ Picked / ☐ Packed` column, `thead` repeat + `tr` break-inside rules, `@page` margin), and
+      the legacy `/inventory/dispatch` routes, schemas, tests and `DispatchPickList` deleted.
+- [ ] **Phase 2 — Bulk Label PDF Drop:** upload the combined label PDF downloaded from Seller Hub
+      and have the app split it into single-page labels **locally** with `pypdf` (no network
+      call, no eBay purchase route), match each page to a `dispatch_units` row by its tracking
+      number with a postcode + buyer-surname fallback and a SKU fallback for pages whose
+      tracking text was clipped, store the split PDFs locally under the app's labels directory
+      (never R2 — labels are not backups), and give every queue row **Print label** / **Download
+      label** actions. Unmatched pages are reported, never guessed, and a matched page marks the
+      parcel *label ready* exactly as the eBay `FULFILLED` stamp does.
+- [ ] **Phase 3 — hand-over reconciliation (not yet scoped):** confirm each dispatched parcel
+      against the marketplace and the carrier once Phase 1 and Phase 2 have run for a real week —
+      a bulk hand-over manifest, an "unmatched label" report and returns/refund linkage. This
+      phase gets its own scope before it is built; Phase 1 and Phase 2 are what this roadmap
+      commits to today.
 
 ## Production Cutover Checklist
 

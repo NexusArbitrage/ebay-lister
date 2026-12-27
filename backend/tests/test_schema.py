@@ -1883,6 +1883,100 @@ def test_model_lookup_cache_0024_round_trips(tmp_path) -> None:
     assert "ix_ai_model_lookups_matched" in indexes
 
 
+def test_dispatch_label_and_buyer_0025_backfills_history_and_round_trips(tmp_path) -> None:
+    """``0025`` adds the label stamp + buyer details, backfills eBay history and drops them.
+
+    The backfill is the load-bearing part: a row the orders feed had already auto-dispatched was
+    dispatched *because* the feed said ``FULFILLED``, so the label it was missing must appear.
+    A Vinted row dispatched by hand proves nothing about postage and is deliberately left alone.
+    """
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "dispatch_label_and_buyer.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    def describe() -> tuple[set[str], dict[str, dict[str, str | None]], str]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                columns = {
+                    row[1]
+                    for row in connection.exec_driver_sql("PRAGMA table_info(dispatch_units)")
+                }
+                rows = {}
+                if {"label_purchased_at", "buyer_name", "buyer_postcode"} <= columns:
+                    rows = {
+                        str(row[0]): {
+                            "label_purchased_at": row[1],
+                            "buyer_name": row[2],
+                            "buyer_postcode": row[3],
+                        }
+                        for row in connection.exec_driver_sql(
+                            "SELECT ebay_order_id, label_purchased_at, buyer_name, "
+                            "buyer_postcode FROM dispatch_units"
+                        )
+                    }
+                table_sql = str(
+                    connection.exec_driver_sql(
+                        "SELECT sql FROM sqlite_master "
+                        "WHERE type='table' AND name='dispatch_units'"
+                    ).scalar_one()
+                )
+        finally:
+            local.dispose()
+        return columns, rows, table_sql
+
+    command.upgrade(config, "0024")
+    seeded = create_engine(f"sqlite:///{db_path}")
+    try:
+        with seeded.begin() as connection:
+            for order_id, channel, dispatched in (
+                ("EBAY-SENT", "EBAY", "2026-12-02 10:00:00.000000"),
+                ("EBAY-OPEN", "EBAY", None),
+                ("VINTED-SENT", "VINTED", "2026-12-02 10:00:00.000000"),
+            ):
+                connection.exec_driver_sql(
+                    "INSERT INTO dispatch_units (product_id, sku_code, channel, ebay_order_id, "
+                    "marketplace_id, quantity, picked_at, packed_at, dispatched_at, "
+                    "created_at, updated_at) VALUES (1, 'SKU-0001', ?, ?, 'EBAY_US', 1, "
+                    "?, ?, ?, '2026-12-01 09:00:00.000000', '2026-12-02 10:00:00.000000')",
+                    (channel, order_id, dispatched, dispatched, dispatched),
+                )
+    finally:
+        seeded.dispose()
+
+    command.upgrade(config, "head")
+    columns, rows, table_sql = describe()
+    assert {"label_purchased_at", "buyer_name", "buyer_postcode"} <= columns
+    # The auto-dispatched eBay row gets the label that caused its dispatch.
+    assert rows["EBAY-SENT"]["label_purchased_at"] == "2026-12-02 10:00:00.000000"
+    assert rows["EBAY-SENT"]["buyer_name"] is None
+    # An open eBay row and a hand-dispatched Vinted row are not touched.
+    assert rows["EBAY-OPEN"]["label_purchased_at"] is None
+    assert rows["VINTED-SENT"]["label_purchased_at"] is None
+    # Plain ADD COLUMN never rebuilds the table, so 0020's CHECKs still stand.
+    assert "ck_dispatch_units_channel" in table_sql
+    assert "ck_dispatch_units_quantity_positive" in table_sql
+
+    command.downgrade(config, "0024")
+    columns, _rows, table_sql = describe()
+    assert not ({"label_purchased_at", "buyer_name", "buyer_postcode"} & columns)
+    assert "ck_dispatch_units_channel" in table_sql
+    # The stage stamps are not part of this revision.
+    assert {"picked_at", "packed_at", "dispatched_at"} <= columns
+
+    command.upgrade(config, "head")
+    columns, _rows, _table_sql = describe()
+    assert "label_purchased_at" in columns
+
+
 def test_ebay_category_conditions_0021_guards_uniqueness_and_positive_ids(engine) -> None:
     """The unique key stops a duplicate grade and the CHECK stops a non-positive id."""
     insert = text(

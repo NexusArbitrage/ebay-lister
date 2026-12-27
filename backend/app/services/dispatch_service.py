@@ -14,10 +14,15 @@ Deliberate details:
   the next: the default list is every parcel that has **not** been dispatched. :func:`unpick`,
   :func:`unpack` and :func:`undispatch` are the deliberate undos — each clears the stage it names
   and any later stamp, so a mis-tap can always be corrected and the stamps never contradict.
-* **The feed can finish the job itself.** When eBay already reports an order or line ``FULFILLED``
+* **A label is not a dispatch (migration 0025).** When eBay reports an order or line ``FULFILLED``
   the same payload names the carrier and tracking number, so :func:`record_units` stamps
-  ``dispatched_at`` (never overwriting an existing one) and backfills the earlier stamps — the
-  row never needs a tap that would be a lie. That costs **0 extra calls**: no ``fulfillmentHrefs``.
+  ``label_purchased_at`` (never overwriting an existing one) and the buyer's name and postcode:
+  the parcel is *label ready*, and ``dispatched_at`` stays empty until a human says it left. That
+  costs **0 extra calls**: no ``fulfillmentHrefs``. ``label_purchased_at`` is a marketplace fact,
+  so none of the undos (:func:`unpick`, :func:`unpack`, :func:`undispatch`) clears it.
+* **"Dispatch all packed" is one tap over the packed rows.** :func:`dispatch_packed` stamps every
+  ``PACKED`` parcel and leaves everything else alone — it never advances a row that was not packed
+  and never invents a label; the count of parcels that went out without one is reported instead.
 * **``Available`` is read, never stored.** The list carries the product's *current* stock beside
   the units to pull, so a short pick is visible before the operator walks to the shelf — while a
   single global quantity keeps its one meaning (stock on hand, not stock per order).
@@ -28,14 +33,14 @@ Deliberate details:
   sides are built on :func:`app.services.ebay.fulfillment.sold_line_items`, so "what sold" and
   "what to pick" can never drift apart.
 * **Channels share one table, not one list (Phase 2B).** Every row carries ``channel``
-  (``EBAY`` / ``VINTED``) and the uniqueness key is ``(channel, order, SKU)``. The legacy
-  ``/inventory/dispatch`` routes are eBay-only (the default of :func:`open_picks`), while the
-  unified ``/api/v1/dispatch`` queue asks for :data:`app.models.dispatch.DISPATCH_CHANNELS`.
+  (``EBAY`` / ``VINTED``) and the uniqueness key is ``(channel, order, SKU)``. The readers default
+  to :data:`EBAY_CHANNELS` (the orders feed's channel), while the unified ``/api/v1/dispatch``
+  queue asks for :data:`app.models.dispatch.DISPATCH_CHANNELS`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -48,6 +53,7 @@ from app.core.logging import get_logger
 from app.db.base import utcnow
 from app.models.dispatch import DISPATCH_CHANNELS, DISPATCH_STAGES, DispatchUnit
 from app.models.product import Product
+from app.models.vinted import VintedOrder
 from app.services import bin_service
 from app.services.ebay.fulfillment import OrderLine, sold_line_items
 
@@ -57,7 +63,7 @@ logger = get_logger("dispatch")
 #: open parcels than this has a bigger problem than a long table.
 MAX_PICK_ROWS = 500
 
-#: The rows the legacy eBay pick list reads when no channel is named.
+#: The channel the eBay orders feed writes; what the low-level readers default to.
 EBAY_CHANNELS: tuple[str, ...] = ("EBAY",)
 
 
@@ -209,9 +215,9 @@ class StagedUnit:
 class _Wanted:
     """One ``(order, SKU)`` pair the feed asked for, with its line items already summed.
 
-    ``fulfilled`` / ``carrier_name`` / ``tracking_code`` / ``dispatched_at`` are the fulfillment
-    evidence the same order carried: what lets :func:`record_units` finish a parcel without
-    anyone tapping it.
+    ``fulfilled`` / ``carrier_name`` / ``tracking_code`` / ``label_purchased_at`` are the
+    fulfillment evidence the same order carried: what makes the parcel *label ready* without
+    anyone tapping it. ``buyer_name`` / ``buyer_postcode`` are the ``shipTo`` it carried too.
     """
 
     quantity: int
@@ -219,7 +225,27 @@ class _Wanted:
     fulfilled: bool = False
     carrier_name: str | None = None
     tracking_code: str | None = None
-    dispatched_at: datetime | None = None
+    label_purchased_at: datetime | None = None
+    buyer_name: str | None = None
+    buyer_postcode: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BulkDispatch:
+    """Result of :func:`dispatch_packed` — "Dispatch all packed" in one tap.
+
+    ``dispatched`` is what this call stamped; ``already`` were dispatched before it (idempotent
+    no-ops), ``skipped`` were not packed and were deliberately left where they are, and
+    ``without_label`` is how many of the newly dispatched parcels had no label on record — a
+    warning, never a block.
+    """
+
+    dispatched: int = 0
+    already: int = 0
+    skipped: int = 0
+    without_label: int = 0
+    #: Unpicked (``OPEN``) rows left on the requested channels after the call.
+    remaining: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -231,6 +257,7 @@ def record_units(
     *,
     marketplace_id: str,
     channel: str = "EBAY",
+    label_details: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
 ) -> int:
     """Turn the orders feed into pick-list rows; returns how many rows were written.
 
@@ -239,16 +266,23 @@ def record_units(
     ``picked_at`` is left exactly as it is, so re-reading the feed cannot reopen a finished pick.
 
     Fulfillment evidence is applied **even to a row the operator already ticked**: the pick is a
-    stamp on this device, the feed is what knows the parcel left. A row eBay reports ``FULFILLED``
-    gets ``dispatched_at`` (never overwriting one it already has), the earlier stamps backfilled
-    and the carrier/tracking number stored — 0 extra calls, because the same payload carried all
-    of it.
+    stamp on this device, the feed is what knows a label exists. A row eBay reports ``FULFILLED``
+    gets ``label_purchased_at`` (never overwriting one it already has), the carrier/tracking
+    number and the buyer's name and postcode — 0 extra calls, because the same payload carried
+    all of it. ``dispatched_at`` is **not** written here: buying the postage is not the same as
+    handing the parcel over, so that stamp stays the operator's.
+
+    ``label_details`` is optional, caller-fetched fulfillment records per order
+    (:func:`app.services.ebay.fulfillment.get_shipping_fulfillment`), used only where the feed
+    carried no inline ``shipments[]``; the sync caps and pays for those calls, never this module.
 
     ``channel`` defaults to ``EBAY`` (the inventory sync's orders feed). The Vinted mirror writes
     its rows through :func:`app.services.vinted.dispatch.record_vinted_units`, which speaks the
     same table and the same ``(channel, order, SKU)`` key.
     """
-    wanted = _group_lines(sold_line_items(orders))
+    wanted = _group_lines(
+        sold_line_items(orders, shipping_fulfillments=label_details)
+    )
     if not wanted:
         return 0
 
@@ -299,28 +333,27 @@ def record_units(
 def _apply_fulfillment(unit: DispatchUnit, want: _Wanted, *, now: datetime) -> bool:
     """Record what the feed says about the parcel; ``True`` when anything actually changed.
 
-    Nothing is ever overwritten: a carrier or tracking number already stored stays, and a
-    ``dispatched_at`` that is already set is kept. The earlier stamps are backfilled when they
-    are still ``NULL`` and clamped so ``picked_at <= packed_at <= dispatched_at`` always holds —
-    an operator who taps *Picked* after eBay already shipped the parcel cannot end up with a
-    dispatch date before the pick.
+    The feed only ever says *the postage is bought* (``FULFILLED``): it stamps
+    ``label_purchased_at`` and stores the carrier, tracking number and buyer, and it **never**
+    touches ``picked_at`` / ``packed_at`` / ``dispatched_at`` — a parcel the operator has not
+    handed over is still on the list even when eBay already printed its label.
+
+    Nothing is ever overwritten with a blank: a carrier, tracking number, label date or buyer
+    already stored stays. The buyer details are the one thing that *refreshes*, because an order
+    correction can rename the recipient — and only to another non-empty value.
     """
     changed = False
     for attribute, value in (
         ("carrier_name", want.carrier_name),
         ("tracking_code", want.tracking_code),
+        ("buyer_name", want.buyer_name),
+        ("buyer_postcode", want.buyer_postcode),
     ):
         if value and getattr(unit, attribute) != value:
             setattr(unit, attribute, value)
             changed = True
-    if want.fulfilled and unit.dispatched_at is None:
-        moment = want.dispatched_at or now
-        for stamp in (unit.picked_at, unit.packed_at):
-            if stamp is not None:
-                moment = _at_least(moment, stamp)
-        unit.picked_at = unit.picked_at or moment
-        unit.packed_at = unit.packed_at or moment
-        unit.dispatched_at = moment
+    if want.fulfilled and unit.label_purchased_at is None:
+        unit.label_purchased_at = want.label_purchased_at or now
         changed = True
     if changed:
         unit.updated_at = now
@@ -361,7 +394,7 @@ def _group_lines(lines: Iterable[OrderLine]) -> dict[tuple[str, str], _Wanted]:
     A line eBay sent without an ``orderId`` cannot name a parcel, and a blank SKU cannot name a
     shelf position; both are dropped here rather than producing a row nobody can act on.
     Fulfillment details merge the same way the quantity does: one fulfilled line of a parcel is
-    enough, and the first carrier/tracking/ship date the feed gave is kept.
+    enough, and the first carrier/tracking/label date/buyer the feed gave is kept.
     """
     grouped: dict[tuple[str, str], _Wanted] = {}
     for line in lines:
@@ -376,7 +409,9 @@ def _group_lines(lines: Iterable[OrderLine]) -> dict[tuple[str, str], _Wanted]:
                 fulfilled=line.fulfilled,
                 carrier_name=line.carrier_name,
                 tracking_code=line.tracking_code,
-                dispatched_at=line.dispatched_at,
+                label_purchased_at=line.label_purchased_at,
+                buyer_name=line.buyer_name,
+                buyer_postcode=line.buyer_postcode,
             )
         else:
             grouped[key] = _Wanted(
@@ -386,7 +421,9 @@ def _group_lines(lines: Iterable[OrderLine]) -> dict[tuple[str, str], _Wanted]:
                 fulfilled=current.fulfilled or line.fulfilled,
                 carrier_name=current.carrier_name or line.carrier_name,
                 tracking_code=current.tracking_code or line.tracking_code,
-                dispatched_at=current.dispatched_at or line.dispatched_at,
+                label_purchased_at=current.label_purchased_at or line.label_purchased_at,
+                buyer_name=current.buyer_name or line.buyer_name,
+                buyer_postcode=current.buyer_postcode or line.buyer_postcode,
             )
     return grouped
 
@@ -438,9 +475,9 @@ def open_picks(
     last), then order id and SKU break ties, so the walk is deterministic. The limit is
     applied after sorting, so a capped list is still the first rows of the walk.
 
-    ``channels`` defaults to ``("EBAY",)`` — the legacy ``/inventory/dispatch`` list and its
-    "remaining" counter are eBay-only, so a Vinted row can never leak into them. The unified
-    ``/api/v1/dispatch`` queue passes :data:`DISPATCH_CHANNELS`.
+    ``channels`` defaults to :data:`EBAY_CHANNELS` — the channel the orders feed writes — so a
+    caller that does not name one is eBay-only by construction. The unified ``/api/v1/dispatch``
+    queue passes :data:`DISPATCH_CHANNELS`.
 
     ``stage`` is the queue's filter. Left blank (the default) the list is **every parcel that
     has not been dispatched yet** — ``OPEN``, ``PICKED`` and ``PACKED`` — so ticking a pick keeps
@@ -548,7 +585,7 @@ def mark_picked(
 
     Raises :class:`NotFoundError` for an unknown id — the pick list the operator is looking at
     was rebuilt in another tab, and silently succeeding would hide that. ``channel`` scopes the
-    lookup to one provenance: the legacy eBay route passes ``"EBAY"`` so a Vinted id is a 404
+    lookup to one provenance: a channel-scoped caller passes ``"EBAY"`` so a Vinted id is a 404
     there, while the unified queue leaves it open.
 
     Stock is never touched: this records that the operator pulled the units, nothing more.
@@ -694,6 +731,93 @@ def undispatch(
     )
 
 
+def dispatch_packed(
+    db: Session,
+    *,
+    channels: Iterable[str] = DISPATCH_CHANNELS,
+    now: datetime | None = None,
+) -> BulkDispatch:
+    """Stamp ``dispatched_at`` on every *packed* parcel — the "Dispatch all packed" tap.
+
+    Only a row whose stage is exactly ``PACKED`` moves. An already-dispatched row is counted as
+    ``already`` (idempotent), and a row that is still ``OPEN`` or ``PICKED`` is counted as
+    ``skipped`` and left exactly where it is: the bulk action never pretends somebody packed a
+    parcel they did not. Nothing is sent to any marketplace and no label is invented — parcels
+    with no ``label_purchased_at`` (and no Vinted mirror label) are dispatched anyway and reported
+    in ``without_label``, because shipping on the shop's own postage is legitimate.
+    """
+    wanted_channels = tuple(dict.fromkeys(channels))
+    if not wanted_channels:
+        return BulkDispatch()
+    stamped = now or utcnow()
+    rows = list(
+        db.scalars(select(DispatchUnit).where(DispatchUnit.channel.in_(wanted_channels)))
+    )
+    labelled = _vinted_labelled_orders(
+        db, {unit.ebay_order_id for unit in rows if unit.channel == "VINTED"}
+    )
+    dispatched = already = skipped = without_label = 0
+    for unit in rows:
+        if unit.dispatched_at is not None:
+            already += 1
+            continue
+        if unit.packed_at is None:
+            skipped += 1
+            continue
+        moment = _at_least(stamped, unit.packed_at)
+        unit.dispatched_at = moment
+        unit.updated_at = moment
+        dispatched += 1
+        if unit.label_purchased_at is None and unit.ebay_order_id not in labelled:
+            without_label += 1
+    if dispatched:
+        db.flush()
+        logger.info(
+            "Dispatch: %d packed parcel(s) dispatched (%d without a label)",
+            dispatched,
+            without_label,
+        )
+    return BulkDispatch(
+        dispatched=dispatched,
+        already=already,
+        skipped=skipped,
+        without_label=without_label,
+        remaining=open_count(db, channels=wanted_channels),
+    )
+
+
+def _vinted_labelled_orders(db: Session, order_refs: set[str]) -> set[str]:
+    """The Vinted orders among ``order_refs`` whose mirror already holds a label URL.
+
+    A Vinted row never gets ``label_purchased_at`` (Dotb is not eBay); its label lives on the
+    mirrored order, so that is what "has a label" means on that channel.
+    """
+    if not order_refs:
+        return set()
+    return {
+        str(ref)
+        for ref in db.scalars(
+            select(VintedOrder.dotb_order_id).where(
+                VintedOrder.dotb_order_id.in_(sorted(order_refs)),
+                VintedOrder.shipping_label_url.is_not(None),
+            )
+        )
+    }
+
+
+def packed_count(db: Session, *, channels: Iterable[str] = DISPATCH_CHANNELS) -> int:
+    """How many parcels are boxed and still waiting to leave (uncapped, one ``COUNT`` query)."""
+    wanted_channels = tuple(dict.fromkeys(channels))
+    if not wanted_channels:
+        return 0
+    total = db.scalar(
+        select(func.count())
+        .select_from(DispatchUnit)
+        .where(DispatchUnit.channel.in_(wanted_channels), _stage_clause("PACKED"))
+    )
+    return int(total or 0)
+
+
 def _unit_for_pick(db: Session, unit_id: int, *, channel: str | None) -> DispatchUnit:
     """One unit by id, optionally scoped to a channel; a mismatch reads as "no such unit"."""
     unit = db.get(DispatchUnit, unit_id)
@@ -707,16 +831,19 @@ def _unit_for_pick(db: Session, unit_id: int, *, channel: str | None) -> Dispatc
 __all__ = [
     "EBAY_CHANNELS",
     "MAX_PICK_ROWS",
+    "BulkDispatch",
     "PickList",
     "PickRow",
     "PickedUnit",
     "StagedUnit",
     "UnpickedUnit",
+    "dispatch_packed",
     "mark_dispatched",
     "mark_packed",
     "mark_picked",
     "open_count",
     "open_picks",
+    "packed_count",
     "record_units",
     "undispatch",
     "unpack",

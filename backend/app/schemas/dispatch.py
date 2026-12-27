@@ -32,9 +32,11 @@ class DispatchItemRead(BaseModel):
     ``available`` is the product's *current* quantity joined at read time (never stored on the
     row), so the queue and the stock table cannot disagree. ``order_ref`` is the channel's own
     order id — an eBay order id or a Dotb order uuid. The fulfillment fields are a read-only
-    local join: an eBay row has no buyer mirror, so ``buyer_name`` stays ``None`` there, while
-    ``carrier_name`` / ``tracking_code`` are filled from the shipment the orders feed reported
-    (0 extra calls) as soon as eBay marks the order fulfilled.
+    local join: on eBay they come from the shipment the orders feed reported when it marked the
+    order ``FULFILLED`` (``label_purchased_at``, ``carrier_name``, ``tracking_code``) plus the
+    ``shipTo`` the same payload carried (``buyer_name`` / ``buyer_postcode``); on Vinted they
+    come from the mirrored order. ``label_ready`` is the union of the two: a bought label (or a
+    Vinted mirror label) means the parcel can go out today.
     """
 
     unit_id: int
@@ -54,20 +56,26 @@ class DispatchItemRead(BaseModel):
     picked_at: UtcDatetime | None = None
     #: Stamped when the parcel is boxed (migration 0023); ``None`` until then.
     packed_at: UtcDatetime | None = None
-    #: Stamped when the parcel left — by the operator, or by the orders feed (``FULFILLED``).
+    #: Stamped when the parcel left — only ever by the operator (migration 0025).
     dispatched_at: UtcDatetime | None = None
+    #: Set when eBay reported the order ``FULFILLED``: a label exists. Orthogonal to ``stage``.
+    label_purchased_at: UtcDatetime | None = None
     #: Where the row is right now, derived from the three stamps.
     stage: DispatchStage = "OPEN"
     # --- fulfillment (read-only local join, never money) ------------------ #
     #: The product's primary photo, else the Vinted item's own thumbnail.
     thumbnail_url: str | None = None
     buyer_name: str | None = None
+    #: The buyer's postcode from the feed's ``shipTo`` — what the printed sheet matches on.
+    buyer_postcode: str | None = None
     account_login: str | None = None
     shipping_deadline_date: UtcDatetime | None = None
     carrier_name: str | None = None
     tracking_code: str | None = None
     #: A label that already exists on the mirror. Reading it never orders one.
     shipping_label_url: str | None = None
+    #: ``True`` when a label is on record: an eBay ``FULFILLED`` stamp or a Vinted mirror label.
+    label_ready: bool = False
 
 
 class DispatchUnlinkedRead(BaseModel):
@@ -94,6 +102,11 @@ class DispatchListResponse(BaseModel):
     shows). ``units``/``orders``/``short`` count unpicked work only, ``picked`` counts the
     returned rows past ``OPEN`` and ``by_channel`` counts every returned row. ``truncated`` is
     ``True`` when the limit dropped rows.
+
+    ``packed`` is the one uncapped, list-independent count of boxed parcels still on the
+    channels: it is what gates the "Dispatch all packed" button. ``labels_pending`` counts the
+    rows *in this response* with no label on record, so it always agrees with the per-row chips
+    and with what the printed sheet says.
     """
 
     items: list[DispatchItemRead] = Field(default_factory=list)
@@ -109,6 +122,10 @@ class DispatchListResponse(BaseModel):
     short: int = 0
     #: Returned rows already stamped ``picked_at`` (the PICKED / PACKED / DISPATCHED stages).
     picked: int = 0
+    #: Boxed parcels waiting to leave on the requested channels (uncapped, every channel read).
+    packed: int = 0
+    #: Rows returned with no label on record (``label_ready`` ``False``).
+    labels_pending: int = 0
     #: Returned rows per channel (``{"EBAY": n, "VINTED": m}``).
     by_channel: dict[str, int] = Field(default_factory=dict)
     #: ``True`` when ``limit`` dropped rows from this response.
@@ -155,6 +172,27 @@ class DispatchStageResponse(BaseModel):
     remaining: int = 0
 
 
+class DispatchBulkResponse(BaseModel):
+    """``POST /api/v1/dispatch/packed/dispatch`` — "Dispatch all packed" in one tap.
+
+    Only rows whose stage was ``PACKED`` move. ``already`` counts the rows that had left before
+    this call (idempotent), ``skipped`` the rows that were not packed and were left alone, and
+    ``without_label`` the parcels that went out with no label on record — a warning, never a
+    block. No money field, like everything else here.
+    """
+
+    #: Parcels this call stamped ``dispatched_at`` on.
+    dispatched: int = 0
+    #: Parcels that were already dispatched before this call.
+    already: int = 0
+    #: Rows left alone because they were not packed yet (OPEN or PICKED).
+    skipped: int = 0
+    #: Newly dispatched parcels with no label on record (no eBay ``FULFILLED``, no Vinted label).
+    without_label: int = 0
+    #: Unpicked (``OPEN``) rows left across the requested channels after this call.
+    remaining: int = 0
+
+
 class DispatchVintedRefreshResponse(BaseModel):
     """``POST /api/v1/dispatch/vinted/refresh`` — a local re-derive, **0 Dotb calls**."""
 
@@ -167,6 +205,7 @@ class DispatchVintedRefreshResponse(BaseModel):
 
 
 __all__ = [
+    "DispatchBulkResponse",
     "DispatchChannel",
     "DispatchItemRead",
     "DispatchListResponse",

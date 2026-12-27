@@ -17,7 +17,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 import httpx
 from app.core.config import Settings
@@ -81,6 +81,8 @@ INVENTORY_ITEM_PATH = "/sell/inventory/v1/inventory_item"
 BULK_PRICE_QUANTITY_PATH = "/sell/inventory/v1/bulk_update_price_quantity"
 WITHDRAW_SUFFIX = "/withdraw"
 ORDERS_PATH = "/sell/fulfillment/v1/order"
+#: One order's fulfillment records (the capped label follow-up) — never inline in the feed.
+SHIPPING_FULFILLMENT_SUFFIX = "/shipping_fulfillment"
 
 #: Browse's item-summary search — the one call an on-demand comps snapshot spends (P5).
 BROWSE_SEARCH_PATH = "/buy/browse/v1/item_summary/search"
@@ -1098,6 +1100,13 @@ class FakeEbay:
     orders: list[dict[str, Any]] = field(default_factory=list)
     #: When set, the orders feed answers this status (a missing scope is ``403``).
     orders_failure_status: int | None = None
+    #: orderId → the fulfillment records ``GET /order/{id}/shipping_fulfillment`` serves. An
+    #: order missing from here answers ``404`` — eBay has no fulfillment for it yet.
+    shipping_fulfillments: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    #: orderIds whose ``shipping_fulfillment`` this fake was asked for (the call budget proof).
+    shipping_fulfillment_requests: list[str] = field(default_factory=list)
+    #: When set, the shipping-fulfillment lookup answers this status instead of a payload.
+    shipping_fulfillment_failure_status: int | None = None
     #: Bodies of every ``PUT /sell/inventory/v1/inventory_item/{sku}``.
     written_inventory_items: list[dict[str, Any]] = field(default_factory=list)
     #: Bodies of every ``bulk_update_price_quantity`` call.
@@ -1365,6 +1374,8 @@ class FakeEbay:
             return self._marketing(request, path, body)
         if path.endswith(BROWSE_SEARCH_PATH):
             return self._browse()
+        if path.endswith(SHIPPING_FULFILLMENT_SUFFIX):
+            return self._shipping_fulfillment(path)
         if path.endswith(ORDERS_PATH):
             return self._orders(request)
         if path.endswith(BULK_PRICE_QUANTITY_PATH):
@@ -1962,6 +1973,27 @@ class FakeEbay:
                 json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
             )
         return self._page(self.orders, request, "orders")
+
+    def _shipping_fulfillment(self, path: str) -> httpx.Response:
+        """``GET /sell/fulfillment/v1/order/{orderId}/shipping_fulfillment`` (one metered call).
+
+        An order the test did not seed answers ``404`` — exactly what eBay says for an order with
+        no fulfillment record yet — so a caller that forgot to seed the parcel is visible rather
+        than silently plausible.
+        """
+        order_id = unquote(path.split("/order/", 1)[-1].split("/", 1)[0])
+        self.shipping_fulfillment_requests.append(order_id)
+        if self.shipping_fulfillment_failure_status is not None:
+            return httpx.Response(
+                self.shipping_fulfillment_failure_status,
+                json={"errors": [{"errorId": 1100, "message": "Insufficient permissions."}]},
+            )
+        rows = self.shipping_fulfillments.get(order_id)
+        if not rows:
+            return httpx.Response(
+                404, json={"errors": [{"errorId": 30000, "message": "Fulfillment not found."}]}
+            )
+        return httpx.Response(200, json={"fulfillments": rows})
 
 
     def _offer_failure(self, body: dict[str, Any]) -> httpx.Response:

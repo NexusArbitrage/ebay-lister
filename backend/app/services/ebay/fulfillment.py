@@ -10,12 +10,21 @@ Deliberate details:
 * The filter is ``creationdate:[<lookback>..<now>]`` so a long-lived account does not replay
   years of orders on every sync. ``EBAY_SALES_LOOKBACK_DAYS`` bounds it.
 * Refunds are subtracted rather than counted: an order whose line item came back never sold.
-* **The same order also says whether the parcel left.** ``orderFulfillmentStatus`` and
+* **The same order also says whether a label was bought.** ``orderFulfillmentStatus`` and
   ``lineItems[].lineItemFulfillmentStatus`` (``FULFILLED``) plus whatever ``shipments[]`` the
   feed carries inline (``shippingCarrierCode``, ``shipmentTrackingNumber``, ``shippedDate``) are
   read here, from the payload the paging walk has already paid for — there is **no**
-  ``fulfillmentHrefs`` follow-up, so auto-dispatch costs zero extra calls. Every field is read
-  defensively: a missing or unknown value degrades to ``None`` rather than a guess.
+  ``fulfillmentHrefs`` follow-up, so the label stamp costs zero extra calls. Every field is read
+  defensively: a missing or unknown value degrades to ``None`` rather than a guess. ``FULFILLED``
+  means *the postage is bought*, never *the parcel left*: the caller stores it as
+  ``label_purchased_at`` and leaves ``dispatched_at`` to a human.
+* **The buyer the sheet needs is in the same payload.** ``fulfillmentStartInstructions[]`` carries
+  ``shippingStep.shipTo.fullName`` / ``.postalCode``; :func:`sold_line_items` reads them for free
+  so the printed Pick & Pack sheet can name the parcel.
+* **The one follow-up call is opt-in.** :func:`get_shipping_fulfillment` reads
+  ``GET /order/{orderId}/shipping_fulfillment`` for the parcels whose order payload carried no
+  ``shipments[]``. It is never called from here implicitly: the caller
+  (:mod:`app.services.inventory_sync`) decides, caps and prices it.
 * ``403`` is handled by the *caller* (:mod:`app.services.inventory_sync`), because reading
   orders needs ``sell.fulfillment`` and a token minted before that scope existed is a
   degraded-but-still-useful sync, not a failure.
@@ -27,13 +36,18 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 
 from app.core.config import Settings, get_settings
 from app.services.ebay.client import EbayClient
+from app.services.ebay.errors import EbayApiError
 from app.services.ebay.pagination import DEFAULT_MAX_PAGES, DEFAULT_PAGE_SIZE, iter_collection
 
 #: Sell Fulfillment order collection.
 ORDERS_PATH = "/sell/fulfillment/v1/order"
+
+#: One order's fulfillment records — the *capped, opt-in* follow-up behind the inline shipments.
+SHIPPING_FULFILLMENT_PATH = "/sell/fulfillment/v1/order/{order_id}/shipping_fulfillment"
 
 #: eBay's timestamp format inside a filter (milliseconds + ``Z``).
 FILTER_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S.000Z"
@@ -101,9 +115,10 @@ class OrderLine:
     """One non-refunded ``(order, SKU)`` line — the unit "sold" and "to pick" are both built on.
 
     ``fulfilled`` and the carrier/tracking pair are what the *same* payload says about the
-    parcel: the line that says "sold" also says "already shipped", which is how a pick row
-    leaves the queue without anyone tapping it. ``dispatched_at`` is eBay's ``shippedDate`` when
-    the feed sent one (``None`` otherwise — the caller stamps its own moment).
+    parcel: the line that says "sold" also says "the label is bought", which is how a pick row
+    ends up *label ready* without anyone tapping it. ``label_purchased_at`` is eBay's
+    ``shippedDate`` when the feed sent one (``None`` otherwise — the caller stamps its own
+    moment). ``buyer_name`` / ``buyer_postcode`` are the ``shipTo`` the order carried.
     """
 
     order_id: str
@@ -113,10 +128,16 @@ class OrderLine:
     fulfilled: bool = False
     carrier_name: str | None = None
     tracking_code: str | None = None
-    dispatched_at: datetime | None = None
+    label_purchased_at: datetime | None = None
+    buyer_name: str | None = None
+    buyer_postcode: str | None = None
 
 
-def sold_line_items(orders: Iterable[Mapping[str, Any]]) -> list[OrderLine]:
+def sold_line_items(
+    orders: Iterable[Mapping[str, Any]],
+    *,
+    shipping_fulfillments: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+) -> list[OrderLine]:
     """Every non-refunded ``(order, SKU, quantity)`` line in ``orders``, in feed order.
 
     :func:`sold_units_by_sku` counts these and the dispatch pick list turns them into work, so
@@ -126,7 +147,11 @@ def sold_line_items(orders: Iterable[Mapping[str, Any]]) -> list[OrderLine]:
 
     Each line also carries the fulfillment evidence the order already holds: an order or line
     item eBay reports as ``FULFILLED``, plus the carrier and tracking number of the shipment
-    that names it. Nothing here follows ``fulfillmentHrefs`` — that would be a call per order.
+    that names it, plus the buyer's name and postcode. Nothing here follows
+    ``fulfillmentHrefs`` — that would be a call per order. ``shipping_fulfillments`` is how a
+    caller hands in the per-order fulfillment records it has *already* fetched
+    (:func:`get_shipping_fulfillment`): they are used only for an order whose inline
+    ``shipments[]`` named nothing, so the free answer always wins.
     """
     lines: list[OrderLine] = []
     for order in orders:
@@ -140,6 +165,9 @@ def sold_line_items(orders: Iterable[Mapping[str, Any]]) -> list[OrderLine]:
         order_fulfilled = _is_fulfilled(order.get("orderFulfillmentStatus"))
         shipments = order.get("shipments")
         shipment_rows = shipments if isinstance(shipments, list) else []
+        if not shipment_rows and order_id:
+            shipment_rows = list((shipping_fulfillments or {}).get(order_id, ()))
+        buyer_name, buyer_postcode = _ship_to(order)
         for line_item in line_items:
             if not isinstance(line_item, Mapping) or _is_refunded(line_item):
                 continue
@@ -163,10 +191,74 @@ def sold_line_items(orders: Iterable[Mapping[str, Any]]) -> list[OrderLine]:
                     or _is_fulfilled(line_item.get("lineItemFulfillmentStatus")),
                     carrier_name=carrier_name,
                     tracking_code=tracking_code,
-                    dispatched_at=shipped_at,
+                    label_purchased_at=shipped_at,
+                    buyer_name=buyer_name,
+                    buyer_postcode=buyer_postcode,
                 )
             )
     return lines
+
+
+def get_shipping_fulfillment(client: EbayClient, order_id: str) -> list[dict[str, Any]]:
+    """The fulfillment records eBay holds for one order — **one metered call**, opt-in.
+
+    Only ever called by :mod:`app.services.inventory_sync`, for an order whose orders payload
+    carried no inline ``shipments[]``: the feed already answered for most parcels, so this is
+    the exception, bounded by ``EBAY_LABEL_DETAIL_MAX_CALLS``. A ``404`` means eBay has no
+    fulfillment record for that order yet, which is a state rather than an error; anything else
+    raises :class:`EbayApiError` for the caller to degrade on.
+    """
+    ref = str(order_id or "").strip()
+    if not ref:
+        return []
+    path = SHIPPING_FULFILLMENT_PATH.format(order_id=quote(ref, safe=""))
+    try:
+        payload = client.get_json(path)
+    except EbayApiError as exc:
+        if getattr(exc, "http_status", None) == 404:
+            return []
+        raise
+    rows = payload.get("fulfillments") if isinstance(payload, Mapping) else None
+    if not isinstance(rows, list):
+        return []
+    return [dict(row) for row in rows if isinstance(row, Mapping)]
+
+
+def _ship_to(order: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """``(buyer name, postcode)`` off one order's ``fulfillmentStartInstructions``.
+
+    eBay sends one instruction per fulfillment type; the ``SHIP_TO`` one is the label's address,
+    and when eBay sends exactly one instruction without a type that is the only candidate. Every
+    step is optional, so a payload with no instructions yields ``(None, None)`` rather than a
+    guess.
+    """
+    instructions = order.get("fulfillmentStartInstructions")
+    rows = (
+        [row for row in instructions if isinstance(row, Mapping)]
+        if isinstance(instructions, list)
+        else []
+    )
+    if not rows:
+        return None, None
+    chosen: Mapping[str, Any] | None = next(
+        (
+            row
+            for row in rows
+            if str(row.get("fulfillmentInstructionsType") or "").strip().upper() == "SHIP_TO"
+        ),
+        None,
+    )
+    if chosen is None:
+        chosen = rows[0] if len(rows) == 1 else None
+    if chosen is None:
+        return None, None
+    step = chosen.get("shippingStep")
+    if not isinstance(step, Mapping):
+        return None, None
+    ship_to = step.get("shipTo")
+    if not isinstance(ship_to, Mapping):
+        return None, None
+    return _text(ship_to.get("fullName")), _text(ship_to.get("postalCode"))
 
 
 def _is_fulfilled(value: Any) -> bool:
@@ -276,7 +368,9 @@ __all__ = [
     "FILTER_DATETIME_FORMAT",
     "FULFILLED_STATUS",
     "ORDERS_PATH",
+    "SHIPPING_FULFILLMENT_PATH",
     "OrderLine",
+    "get_shipping_fulfillment",
     "iter_orders",
     "order_filter",
     "sales_window",

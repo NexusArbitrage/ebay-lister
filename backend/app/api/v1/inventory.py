@@ -12,10 +12,12 @@ Two halves, and the split is what keeps the eBay bill small:
   reports exactly how many calls it spent.
 
 Route order matters: ``/inventory/sync`` is declared before ``/inventory/{product_id}`` so the
-literal path is never parsed as a product id. The dispatch routes (the pick list, 0 eBay calls)
-and the stale-stock refresh routes (``/inventory/refresh``, ``/inventory/refresh/estimate``) sit
-in the same block for exactly that reason: ``/inventory/refresh`` must never be parsed as
-``product_id="refresh"``.
+literal path is never parsed as a product id. The stale-stock refresh routes
+(``/inventory/refresh``, ``/inventory/refresh/estimate``) sit in the same block for exactly that
+reason: ``/inventory/refresh`` must never be parsed as ``product_id="refresh"``.
+
+The pick list is **not** here: the legacy ``/inventory/dispatch`` routes were retired in the
+dispatch overhaul (Phase 1) and ``/api/v1/dispatch`` is the one queue for every channel.
 """
 
 from __future__ import annotations
@@ -31,9 +33,6 @@ from app.db.enums import SyncChangeResolution, SyncScope
 from app.models.ebay import InventorySyncRun, ListingSyncChange
 from app.models.photo import Photo
 from app.schemas.inventory import (
-    DispatchPickList,
-    DispatchPickRead,
-    DispatchPickResponse,
     InventoryAdResponse,
     InventoryDetail,
     InventoryEditResponse,
@@ -65,7 +64,6 @@ from app.schemas.sync import (
     SyncSkipRead,
 )
 from app.services import (
-    dispatch_service,
     inventory_refresh,
     inventory_service,
     listing_service,
@@ -141,6 +139,7 @@ def _sync_response(outcome: SyncOutcome) -> InventorySyncResponse:
         listings_updated=outcome.listings_updated,
         sold_skus=outcome.sold_skus,
         dispatch_units=outcome.dispatch_units,
+        label_calls=outcome.label_calls,
         ebay_calls=outcome.ebay_calls,
         skipped=[
             SyncSkipRead(
@@ -186,35 +185,8 @@ def _sync_estimate(plan: SyncPlan) -> InventorySyncEstimate:
         inventory_calls=plan.inventory_calls,
         offer_lookups=plan.offer_lookups,
         orders_calls=plan.orders_calls,
+        label_calls=plan.label_calls,
         ebay_calls=plan.ebay_calls,
-    )
-
-
-def _pick(row: dispatch_service.PickRow) -> DispatchPickRead:
-    """One service pick as the JSON row the pick list renders."""
-    unit = row.unit
-    return DispatchPickRead(
-        unit_id=unit.id,
-        product_id=unit.product_id,
-        sku_code=unit.sku_code,
-        title=row.title,
-        storage_bin=row.storage_bin,
-        ebay_order_id=unit.ebay_order_id,
-        marketplace_id=unit.marketplace_id,
-        to_pick=row.to_pick,
-        available=row.available,
-        ordered_at=unit.ordered_at,
-        picked_at=unit.picked_at,
-    )
-
-
-def _pick_list(picks: dispatch_service.PickList) -> DispatchPickList:
-    return DispatchPickList(
-        items=[_pick(row) for row in picks.rows],
-        total=picks.total,
-        units=picks.units,
-        orders=picks.orders,
-        short=picks.short_rows,
     )
 
 
@@ -493,52 +465,6 @@ def resolve_change(
         item=item,
         ebay_calls=outcome.ebay_calls,
         message=outcome.message,
-    )
-
-
-@router.get(
-    "/inventory/dispatch",
-    response_model=DispatchPickList,
-    summary="Open picks: what to pull, and what is left on the shelf (0 eBay calls)",
-)
-def list_dispatch(db: DbSession) -> DispatchPickList:
-    """The warehouse's to-do list: every unpicked ``(order, SKU)``, oldest parcel first.
-
-    Built entirely from rows the last sync wrote, so opening the tab costs nothing. ``available``
-    comes from the product's current quantity at read time — never a stored copy — so this list
-    and the stock table always agree.
-
-    Phase 2B: this legacy list is **eBay-only** (``channels=("EBAY",)``); Vinted rows live in the
-    unified ``/api/v1/dispatch`` queue and can never leak into this JSON contract. It is also
-    pinned to ``stage="OPEN"``: the unified queue keeps picked and packed rows on screen, but
-    this contract has always been "the unpicked rows" and stays that way.
-    """
-    return _pick_list(
-        dispatch_service.open_picks(
-            db, channels=dispatch_service.EBAY_CHANNELS, stage="OPEN"
-        )
-    )
-
-
-@router.post(
-    "/inventory/dispatch/{unit_id}/pick",
-    response_model=DispatchPickResponse,
-    summary="Mark one pick as pulled (0 eBay calls, idempotent)",
-    responses={404: {"description": "No such dispatch unit"}},
-)
-def pick_dispatch_unit(unit_id: int, db: DbSession) -> DispatchPickResponse:
-    """Stamp ``picked_at`` and report what is left.
-
-    Idempotent by design: marking a row twice keeps the first moment and returns
-    ``already_picked=True``, because the operator may be tapping on a phone with no signal.
-    Phase 2B: the lookup is scoped to the eBay channel, so a Vinted unit id is a 404 here.
-    """
-    picked = dispatch_service.mark_picked(db, unit_id, channel="EBAY")
-    item = _pick(picked.row)
-    db.commit()
-    remaining = dispatch_service.open_count(db, channels=dispatch_service.EBAY_CHANNELS)
-    return DispatchPickResponse(
-        item=item, already_picked=picked.already_picked, remaining=remaining
     )
 
 

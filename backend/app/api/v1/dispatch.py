@@ -9,17 +9,20 @@ Call budget is the contract, and it is zero: not one route here touches eBay, Do
 * ``POST /dispatch/vinted/refresh`` **re-derives** the Vinted rows from what the mirror already
   holds. It is a local read + local write — the Dotb sync remains the only route that calls
   Dotb (``POST /vinted/sync``);
+* ``POST /dispatch/packed/dispatch`` is "Dispatch all packed": it stamps ``dispatched_at`` on
+  every ``PACKED`` parcel and leaves the rest alone — the end of a packing session, one tap;
 * ``POST /dispatch/{unit_id}/pick`` and ``/unpick`` stamp (or clear) the pick; ``/pack`` and
   ``/unpack`` the pack; ``/dispatch`` and ``/undispatch`` the hand-over. All six are idempotent,
-  never touch stock, and never call anything. Auto-dispatch from eBay's own ``FULFILLED`` status
-  happens during the inventory sync, not here.
+  never touch stock, and never call anything. eBay's own ``FULFILLED`` status does **not**
+  dispatch a parcel any more: the inventory sync stores it as ``label_purchased_at`` (a label
+  exists), and only a human says the parcel left.
 
 Boundary: this module imports **no** finances, Xero, invoicing or payout code, and the response
 schemas carry no money field. Staff can use the queue without seeing a price, a fee or a payout.
-The legacy ``/inventory/dispatch`` routes stay eBay-only (their JSON contract is unchanged).
+The legacy ``/inventory/dispatch`` routes are gone: this queue is the only pick list.
 
-Route order: ``/dispatch/vinted/refresh`` is declared before the ``/{unit_id}`` routes so the
-literal path can never be parsed as a unit id.
+Route order: ``/dispatch/vinted/refresh`` and ``/dispatch/packed/dispatch`` are declared before
+the ``/{unit_id}`` routes so a literal path can never be parsed as a unit id.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from fastapi import APIRouter, Query
 from app.api.deps import DbSession
 from app.models.dispatch import DISPATCH_CHANNELS
 from app.schemas.dispatch import (
+    DispatchBulkResponse,
     DispatchItemRead,
     DispatchListResponse,
     DispatchPickResponse,
@@ -92,14 +96,17 @@ def _item(row: dispatch_service.PickRow, context: dispatch_context.RowContext) -
         picked_at=unit.picked_at,
         packed_at=unit.packed_at,
         dispatched_at=unit.dispatched_at,
+        label_purchased_at=context.label_purchased_at,
         stage=cast(DispatchStage, unit.stage),
         thumbnail_url=context.thumbnail_url,
         buyer_name=context.buyer_name,
+        buyer_postcode=context.buyer_postcode,
         account_login=context.account_login,
         shipping_deadline_date=context.shipping_deadline_date,
         carrier_name=context.carrier_name,
         tracking_code=context.tracking_code,
         shipping_label_url=context.shipping_label_url,
+        label_ready=context.label_ready,
     )
 
 
@@ -155,17 +162,20 @@ def list_dispatch(
         if channel in (None, "VINTED")
         else vinted_dispatch.UnlinkedView()
     )
+    items = [
+        _item(row, contexts.get(int(row.unit.id), dispatch_context.EMPTY_CONTEXT))
+        for row in picks.rows
+    ]
     return DispatchListResponse(
-        items=[
-            _item(row, contexts.get(int(row.unit.id), dispatch_context.EMPTY_CONTEXT))
-            for row in picks.rows
-        ],
+        items=items,
         total=picks.total,
         open_total=picks.open_total,
         units=picks.units,
         orders=picks.orders,
         short=picks.short_rows,
         picked=picks.picked_rows,
+        packed=dispatch_service.packed_count(db, channels=_channels(channel)),
+        labels_pending=sum(1 for item in items if not item.label_ready),
         by_channel=picks.by_channel,
         truncated=picks.truncated,
         unlinked_vinted_count=unlinked.count,
@@ -194,6 +204,33 @@ def refresh_vinted_dispatch(db: DbSession) -> DispatchVintedRefreshResponse:
         open_total=_remaining(db),
         unlinked_vinted_count=outcome.unlinked_count,
         unlinked_vinted_items=[_unlinked(line) for line in outcome.unlinked_items],
+    )
+
+
+@router.post(
+    "/dispatch/packed/dispatch",
+    response_model=DispatchBulkResponse,
+    summary='Dispatch every packed parcel in one tap (0 network calls, idempotent)',
+)
+def dispatch_packed_units(
+    db: DbSession, channel: ChannelParam = None
+) -> DispatchBulkResponse:
+    """Stamp ``dispatched_at`` on every ``PACKED`` parcel — the end of a packing session.
+
+    Only rows whose stage is exactly ``PACKED`` move: an unpacked parcel is counted in
+    ``skipped`` and left where it is, and a parcel that had already left is counted in
+    ``already`` (so a double tap is free). Nothing is sent anywhere and no label is bought —
+    parcels with no label on record are dispatched anyway and reported in ``without_label``,
+    because posting them with the shop's own postage is legitimate.
+    """
+    outcome = dispatch_service.dispatch_packed(db, channels=_channels(channel))
+    db.commit()
+    return DispatchBulkResponse(
+        dispatched=outcome.dispatched,
+        already=outcome.already,
+        skipped=outcome.skipped,
+        without_label=outcome.without_label,
+        remaining=outcome.remaining,
     )
 
 
@@ -298,9 +335,9 @@ def unpack_dispatch_unit(unit_id: int, db: DbSession) -> DispatchStageResponse:
 def dispatch_dispatch_unit(unit_id: int, db: DbSession) -> DispatchStageResponse:
     """Stamp ``dispatched_at`` — the parcel left. Backfills the earlier stamps if still empty.
 
-    eBay's own orders feed can do this for you: a row the feed reports ``FULFILLED`` is stamped
-    during the inventory sync, so tapping here is only needed for a parcel the feed does not
-    know about yet (or a Vinted one).
+    This is the only thing that ever stamps it: eBay's ``FULFILLED`` buys the label
+    (``label_purchased_at``) but does not say the parcel was handed over, so a parcel whose label
+    is ready is still on the list until somebody taps here.
     """
     return _staged(db, unit_id, dispatch_service.mark_dispatched(db, unit_id))
 

@@ -31,12 +31,12 @@ Deliberate details:
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Final
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -53,6 +53,7 @@ from app.db.enums import (
     SyncScope,
     SyncTrigger,
 )
+from app.models.dispatch import DispatchUnit
 from app.models.ebay import InventorySyncRun, ProductListing
 from app.models.product import Product
 from app.services import (
@@ -141,6 +142,9 @@ class SyncOutcome:
     sold_skus: int = 0
     #: Pick-list rows created or refreshed from the same order feed (``0`` when it was refused).
     dispatch_units: int = 0
+    #: Per-order label follow-ups actually spent (``0`` when the feed already named every
+    #: shipment inline, or when ``EBAY_LABEL_DETAIL_ENABLED`` is off).
+    label_calls: int = 0
     ebay_calls: int = 0
     #: Products skipped before any call (each carries the reason in ``skipped[]``).
     skipped: tuple[SyncSkip, ...] = ()
@@ -180,6 +184,8 @@ class SyncPlan:
     inventory_calls: int = 0
     offer_lookups: int = 0
     orders_calls: int = 0
+    #: Upper bound on the per-order label follow-ups, capped by ``EBAY_LABEL_DETAIL_MAX_CALLS``.
+    label_calls: int = 0
 
     @property
     def eligible(self) -> int:
@@ -191,7 +197,9 @@ class SyncPlan:
 
     @property
     def ebay_calls(self) -> int:
-        return self.inventory_calls + self.offer_lookups + self.orders_calls
+        return (
+            self.inventory_calls + self.offer_lookups + self.orders_calls + self.label_calls
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,8 +390,14 @@ def sync_inventory(
 
         # The same feed that just counted the sales says which parcels those sales belong to,
         # so the pick list is refreshed here rather than in a second pass (0 extra calls).
+        label_details, label_calls = _collect_label_details(db, client, orders, resolved)
         dispatch_units = (
-            dispatch_service.record_units(db, orders, marketplace_id=marketplace_id)
+            dispatch_service.record_units(
+                db,
+                orders,
+                marketplace_id=marketplace_id,
+                label_details=label_details,
+            )
             if orders
             else 0
         )
@@ -419,6 +433,7 @@ def sync_inventory(
             listings_updated=listings_updated,
             sold_skus=len(sold),
             dispatch_units=dispatch_units,
+            label_calls=label_calls,
             ebay_calls=ebay_calls,
             skipped=skipped,
             conflicts=conflicts,
@@ -464,7 +479,9 @@ def plan_sync(
     A catalogue walk's item-page count cannot be known without calling eBay, so it is estimated
     from the number of eligible app-linked rows (at least one page when there is anything to
     sync). ``include_untracked=True`` adds one offer lookup per untracked eBay SKU at runtime,
-    which this local estimate cannot count.
+    which this local estimate cannot count. ``label_calls`` prices the optional per-order label
+    follow-up: the open untracked eBay parcels on this device, capped by
+    ``EBAY_LABEL_DETAIL_MAX_CALLS`` (0 when the pass is switched off).
     """
     resolved = settings or get_settings()
     marketplace_id = resolved.ebay_marketplace_id
@@ -484,6 +501,7 @@ def plan_sync(
         offer_lookups = eligible_count
         per_item_calls = 2
     orders_calls = 1 if include_orders and eligible_count else 0
+    label_calls = _label_detail_estimate(db, resolved) if orders_calls else 0
 
     items = tuple(
         SyncPlanItem(
@@ -506,6 +524,7 @@ def plan_sync(
         inventory_calls=inventory_calls,
         offer_lookups=offer_lookups,
         orders_calls=orders_calls,
+        label_calls=label_calls,
     )
 
 
@@ -712,6 +731,130 @@ def _collect_orders(
         logger.warning("Order feed unavailable during inventory sync: %s", reason)
         return [], reason
     return rows, None
+
+
+def _label_detail_estimate(db: Session, settings: Settings) -> int:
+    """Upper bound on the label follow-up calls a sync may spend — **0 calls**, local rows only.
+
+    The real number is decided per order from the feed (a parcel whose payload already carried
+    its ``shipments[]`` needs no call at all); what this can count is the work still open on the
+    device: eBay rows that have not left yet and still have no tracking number. It is capped by
+    ``EBAY_LABEL_DETAIL_MAX_CALLS`` exactly like the real pass, so the estimate can never
+    under-report what the sync is allowed to spend.
+    """
+    cap = _label_detail_cap(settings)
+    if cap == 0:
+        return 0
+    pending = int(
+        db.scalar(
+            select(func.count())
+            .select_from(DispatchUnit)
+            .where(
+                DispatchUnit.channel == "EBAY",
+                DispatchUnit.dispatched_at.is_(None),
+                or_(
+                    DispatchUnit.tracking_code.is_(None),
+                    func.trim(DispatchUnit.tracking_code) == "",
+                ),
+            )
+        )
+        or 0
+    )
+    return min(pending, cap)
+
+
+def _label_detail_cap(settings: Settings) -> int:
+    """How many per-order label lookups this configuration allows (0 disables the pass)."""
+    if not settings.ebay_label_detail_enabled:
+        return 0
+    return max(0, int(settings.ebay_label_detail_max_calls))
+
+
+def _collect_label_details(
+    db: Session,
+    client: EbayClient,
+    orders: Sequence[Mapping[str, Any]],
+    settings: Settings,
+) -> tuple[dict[str, list[dict[str, Any]]], int]:
+    """Fetch label details for the few orders whose feed payload named no ``shipments[]``.
+
+    The inline ``shipments[]`` is free and answers for most parcels, so this is the exception:
+    one ``GET /order/{orderId}/shipping_fulfillment`` per order that is fulfilled and silent
+    about its shipment, capped by ``EBAY_LABEL_DETAIL_MAX_CALLS`` and switchable off with
+    ``EBAY_LABEL_DETAIL_ENABLED``. An order that already has a tracking number stored is skipped,
+    so a second sync inside the lookback window spends nothing on the parcels it already knows.
+    A refused lookup is logged and forgotten — a label detail is a nicety, never a reason to fail
+    a run.
+
+    Returns ``(details, calls)``: the fulfillment records keyed by order id, and how many calls
+    were attempted.
+    """
+    cap = _label_detail_cap(settings)
+    if cap == 0:
+        return {}, 0
+    candidates = _label_detail_order_ids(db, orders)[:cap]
+    details: dict[str, list[dict[str, Any]]] = {}
+    calls = 0
+    for order_id in candidates:
+        calls += 1
+        try:
+            rows = fulfillment.get_shipping_fulfillment(client, order_id)
+        except EbayError as exc:
+            logger.warning(
+                "Shipping fulfillment lookup failed for order %s: %s", order_id, exc.message
+            )
+            continue
+        if rows:
+            details[order_id] = rows
+    return details, calls
+
+
+def _label_detail_order_ids(
+    db: Session, orders: Sequence[Mapping[str, Any]]
+) -> list[str]:
+    """The order ids worth a follow-up call: fulfilled, silent about shipments, untracked here."""
+    wanted: list[str] = []
+    for order in orders:
+        if not isinstance(order, Mapping):
+            continue
+        order_id = str(order.get("orderId") or "").strip()
+        if not order_id or order_id in wanted:
+            continue
+        shipments = order.get("shipments")
+        if isinstance(shipments, list) and shipments:
+            continue  # the inline payload already answered for this parcel
+        if not _order_is_fulfilled(order):
+            continue
+        wanted.append(order_id)
+    if not wanted:
+        return []
+    tracked = {
+        str(ref)
+        for ref in db.scalars(
+            select(DispatchUnit.ebay_order_id).where(
+                DispatchUnit.channel == "EBAY",
+                DispatchUnit.ebay_order_id.in_(wanted),
+                DispatchUnit.tracking_code.is_not(None),
+                func.trim(DispatchUnit.tracking_code) != "",
+            )
+        )
+    }
+    return [order_id for order_id in wanted if order_id not in tracked]
+
+
+def _order_is_fulfilled(order: Mapping[str, Any]) -> bool:
+    """``True`` when the order *or* any of its line items is ``FULFILLED`` (a label exists)."""
+    status = fulfillment.FULFILLED_STATUS
+    if str(order.get("orderFulfillmentStatus") or "").strip().upper() == status:
+        return True
+    items = order.get("lineItems")
+    if not isinstance(items, list):
+        return False
+    return any(
+        isinstance(item, Mapping)
+        and str(item.get("lineItemFulfillmentStatus") or "").strip().upper() == status
+        for item in items
+    )
 
 
 def _orders_error(exc: EbayError) -> str:
