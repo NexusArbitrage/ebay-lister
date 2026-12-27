@@ -9,8 +9,10 @@ Call budget is the contract, and it is zero: not one route here touches eBay, Do
 * ``POST /dispatch/vinted/refresh`` **re-derives** the Vinted rows from what the mirror already
   holds. It is a local read + local write — the Dotb sync remains the only route that calls
   Dotb (``POST /vinted/sync``);
-* ``POST /dispatch/{unit_id}/pick`` and ``POST /dispatch/{unit_id}/unpick`` stamp (or clear) the
-  pack moment. They are idempotent, never touch stock, and never call anything.
+* ``POST /dispatch/{unit_id}/pick`` and ``/unpick`` stamp (or clear) the pick; ``/pack`` and
+  ``/unpack`` the pack; ``/dispatch`` and ``/undispatch`` the hand-over. All six are idempotent,
+  never touch stock, and never call anything. Auto-dispatch from eBay's own ``FULFILLED`` status
+  happens during the inventory sync, not here.
 
 Boundary: this module imports **no** finances, Xero, invoicing or payout code, and the response
 schemas carry no money field. Staff can use the queue without seeing a price, a fee or a payout.
@@ -22,7 +24,7 @@ literal path can never be parsed as a unit id.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, Query
 
@@ -32,6 +34,8 @@ from app.schemas.dispatch import (
     DispatchItemRead,
     DispatchListResponse,
     DispatchPickResponse,
+    DispatchStage,
+    DispatchStageResponse,
     DispatchUnlinkedRead,
     DispatchUnpickResponse,
     DispatchVintedRefreshResponse,
@@ -45,9 +49,15 @@ ChannelQuery = Literal["EBAY", "VINTED"]
 ChannelParam = Annotated[
     ChannelQuery | None, Query(description="Only this channel; blank means both (EBAY + VINTED)")
 ]
-IncludePickedParam = Annotated[
-    bool,
-    Query(description="Also list rows picked in the last 7 days, so a mis-tap can be undone"),
+StageQuery = Literal["OPEN", "PICKED", "PACKED", "DISPATCHED", "ALL"]
+StageParam = Annotated[
+    StageQuery | None,
+    Query(
+        description=(
+            "Only this stage; blank means every parcel that has not been dispatched yet "
+            "(OPEN + PICKED + PACKED), ALL means the whole history"
+        )
+    ),
 ]
 LimitParam = Annotated[
     int,
@@ -80,6 +90,9 @@ def _item(row: dispatch_service.PickRow, context: dispatch_context.RowContext) -
         available=row.available,
         ordered_at=unit.ordered_at,
         picked_at=unit.picked_at,
+        packed_at=unit.packed_at,
+        dispatched_at=unit.dispatched_at,
+        stage=cast(DispatchStage, unit.stage),
         thumbnail_url=context.thumbnail_url,
         buyer_name=context.buyer_name,
         account_login=context.account_login,
@@ -117,22 +130,23 @@ def _remaining(db: DbSession) -> int:
 def list_dispatch(
     db: DbSession,
     channel: ChannelParam = None,
-    include_picked: IncludePickedParam = False,
+    stage: StageParam = None,
     limit: LimitParam = dispatch_service.MAX_PICK_ROWS,
 ) -> DispatchListResponse:
-    """The warehouse's to-do list across every channel, in shelf-walk order.
+    """The warehouse's work list across every channel, in shelf-walk order.
 
     Built entirely from local rows plus local joins, so opening the tab costs nothing. ``limit``
     caps the shelf walk after sorting (``truncated`` says it did) and ``open_total`` still
-    reports the full amount of open work. ``include_picked`` adds rows picked in the last seven
-    days behind the open ones so a mis-tap can be undone after a reload. With the channel blank
-    or ``VINTED``, the pickable Vinted items that have no catalogue link are listed too: they
-    cannot become a pick row, but the warehouse must not miss them.
+    reports the full amount of *unpicked* work. ``stage`` is the tab filter: left blank the list
+    is every parcel that has not been dispatched yet, so ticking a pick keeps the row on screen
+    with its next action. With the channel blank or ``VINTED``, the pickable Vinted items that
+    have no catalogue link are listed too: they cannot become a pick row, but the warehouse must
+    not miss them.
     """
     picks = dispatch_service.open_picks(
         db,
         channels=_channels(channel),
-        include_picked=include_picked,
+        stage=stage,
         limit=limit,
     )
     contexts = dispatch_context.load(db, picks.rows)
@@ -216,8 +230,10 @@ def pick_dispatch_unit(unit_id: int, db: DbSession) -> DispatchPickResponse:
 def unpick_dispatch_unit(unit_id: int, db: DbSession) -> DispatchUnpickResponse:
     """Clear ``picked_at`` so a mis-tapped row is back on the list.
 
-    The row is never deleted (``picked_at`` is a stamp); calling it on an already-open row is a
-    no-op that says ``already_open``.
+    Packing and dispatching imply picking, so a row put back on the list loses those stamps too
+    — it cannot claim to be boxed and still be in the to-do list. The row is never deleted
+    (``picked_at`` is a stamp); calling it on an already-open row is a no-op that says
+    ``already_open``.
     """
     unpicked = dispatch_service.unpick(db, unit_id)
     db.commit()
@@ -229,6 +245,75 @@ def unpick_dispatch_unit(unit_id: int, db: DbSession) -> DispatchUnpickResponse:
         already_open=unpicked.already_open,
         remaining=_remaining(db),
     )
+
+
+def _staged(
+    db: DbSession, unit_id: int, staged: dispatch_service.StagedUnit
+) -> DispatchStageResponse:
+    """Commit one stage transition and render it as the JSON every stage route returns."""
+    db.commit()
+    context = dispatch_context.load(db, [staged.row]).get(
+        int(unit_id), dispatch_context.EMPTY_CONTEXT
+    )
+    return DispatchStageResponse(
+        item=_item(staged.row, context),
+        already=staged.already,
+        stage=cast(DispatchStage, staged.stage),
+        remaining=_remaining(db),
+    )
+
+
+@router.post(
+    "/dispatch/{unit_id}/pack",
+    response_model=DispatchStageResponse,
+    summary="Mark one parcel as packed (0 network calls, idempotent)",
+    responses={404: {"description": "No such dispatch unit"}},
+)
+def pack_dispatch_unit(unit_id: int, db: DbSession) -> DispatchStageResponse:
+    """Stamp ``packed_at`` — the parcel is boxed and the row stays on screen.
+
+    Packing a row straight from *To pick* backfills ``picked_at`` at the same moment, so the
+    stamps always read ``picked_at <= packed_at``. Nothing is sent, nothing is charged.
+    """
+    return _staged(db, unit_id, dispatch_service.mark_packed(db, unit_id))
+
+
+@router.post(
+    "/dispatch/{unit_id}/unpack",
+    response_model=DispatchStageResponse,
+    summary="Undo a pack — back to Picked (0 network calls, idempotent)",
+    responses={404: {"description": "No such dispatch unit"}},
+)
+def unpack_dispatch_unit(unit_id: int, db: DbSession) -> DispatchStageResponse:
+    """Clear ``packed_at`` (and a ``dispatched_at`` that implied it), keeping ``picked_at``."""
+    return _staged(db, unit_id, dispatch_service.unpack(db, unit_id))
+
+
+@router.post(
+    "/dispatch/{unit_id}/dispatch",
+    response_model=DispatchStageResponse,
+    summary="Mark one parcel as dispatched (0 network calls, idempotent)",
+    responses={404: {"description": "No such dispatch unit"}},
+)
+def dispatch_dispatch_unit(unit_id: int, db: DbSession) -> DispatchStageResponse:
+    """Stamp ``dispatched_at`` — the parcel left. Backfills the earlier stamps if still empty.
+
+    eBay's own orders feed can do this for you: a row the feed reports ``FULFILLED`` is stamped
+    during the inventory sync, so tapping here is only needed for a parcel the feed does not
+    know about yet (or a Vinted one).
+    """
+    return _staged(db, unit_id, dispatch_service.mark_dispatched(db, unit_id))
+
+
+@router.post(
+    "/dispatch/{unit_id}/undispatch",
+    response_model=DispatchStageResponse,
+    summary="Undo a dispatch — back to Packed (0 network calls, idempotent)",
+    responses={404: {"description": "No such dispatch unit"}},
+)
+def undispatch_dispatch_unit(unit_id: int, db: DbSession) -> DispatchStageResponse:
+    """Clear ``dispatched_at`` only; the pick and pack stamps stay as they were."""
+    return _staged(db, unit_id, dispatch_service.undispatch(db, unit_id))
 
 
 __all__ = ["router"]

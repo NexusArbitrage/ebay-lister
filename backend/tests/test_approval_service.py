@@ -21,7 +21,7 @@ from app.db.enums import (
 )
 from app.models.ebay import EbayCategory, EbayCategoryAspect, EbayPolicy
 from app.schemas.product import TITLE_MAX_CHARS
-from app.services import approval_service, listing_service, settings_service
+from app.services import approval_service, listing_rules, listing_service, settings_service
 from app.services.ebay import mapper, metadata, taxonomy
 from sqlalchemy.orm import Session
 
@@ -494,6 +494,26 @@ def test_approval_blocks_banned_copy_and_an_unjustified_condition_section(
     assert caught.value.code == approval_service.APPROVAL_ERROR_CODE
     assert "description" in caught.value.details["fields"]
     assert _status(client, seeded.product_id) == "DRAFT"
+
+
+def test_approval_blocks_accessory_titles_and_server_ram_contradictions(
+    client, inbox: Path, db_session: Session
+) -> None:
+    seeded = make_product(client, inbox)
+    product = listing_service.get_product(db_session, seeded.product_id)
+
+    product.title = "TomTom Via 52 sat nav GPS device with mount and in-car charger black screen"
+    db_session.commit()
+    errors = approval_service.validate_for_approval(db_session, product)
+    assert 'accessory mention "mount"' in errors["title"]
+
+    product.title = "Hynix 16GB DDR4 Laptop Memory SO-DIMM"
+    product.description = "Hynix PC4-3200AA-R ECC Registered RDIMM server memory."
+    product.item_specifics = {"Form Factor": "SO-DIMM", "Type": "DDR4 SDRAM"}
+    db_session.commit()
+    errors = approval_service.validate_for_approval(db_session, product)
+    assert errors["title"] == listing_rules.MSG_SERVER_RAM_CONTRADICTION
+    assert errors["item_specifics"] == listing_rules.MSG_SERVER_RAM_CONTRADICTION
 
 
 def test_approval_requires_the_bare_product_code_footer(

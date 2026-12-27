@@ -1,17 +1,23 @@
 """The dispatch pick list — what has to leave the shelf, and what has already left.
 
 An inventory sync can say *that* units sold (``quantity_sold``); only the orders feed says
-*which parcel is waiting*. This module turns that feed into work and answers the warehouse's two
-questions: "what do I pull?" (:func:`open_picks`) and "it is pulled" (:func:`mark_picked`).
+*which parcel is waiting*. This module turns that feed into work and answers the warehouse's
+questions: "what do I pull?" (:func:`open_picks`), "it is pulled" (:func:`mark_picked`), "it is
+boxed" (:func:`mark_packed`) and "it is gone" (:func:`mark_dispatched`).
 
 Deliberate details:
 
 * **One row per ``(order, SKU)``.** eBay may split the same SKU over two line items of one order;
   a picker still walks to the bin once, so :func:`record_units` sums them into one row.
-* **Picked is a stamp, not a delete.** ``picked_at`` keeps the pack history, makes "mark picked"
-  idempotent, and means a later sync can never put a pulled unit back on the list.
-  :func:`unpick` is the deliberate undo: it clears the stamp so a mis-tap can be corrected
-  (Phase 2B — the unified queue shows picked rows for a week for exactly that reason).
+* **Every stage is a stamp, not a delete (migration 0023).** ``picked_at`` → ``packed_at`` →
+  ``dispatched_at``, each set once and idempotent, and the row stays on screen from one stage to
+  the next: the default list is every parcel that has **not** been dispatched. :func:`unpick`,
+  :func:`unpack` and :func:`undispatch` are the deliberate undos — each clears the stage it names
+  and any later stamp, so a mis-tap can always be corrected and the stamps never contradict.
+* **The feed can finish the job itself.** When eBay already reports an order or line ``FULFILLED``
+  the same payload names the carrier and tracking number, so :func:`record_units` stamps
+  ``dispatched_at`` (never overwriting an existing one) and backfills the earlier stamps — the
+  row never needs a tap that would be a lie. That costs **0 extra calls**: no ``fulfillmentHrefs``.
 * **``Available`` is read, never stored.** The list carries the product's *current* stock beside
   the units to pull, so a short pick is visible before the operator walks to the shelf — while a
   single global quantity keeps its one meaning (stock on hand, not stock per order).
@@ -31,16 +37,16 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.exceptions import NotFoundError
 from app.core.logging import get_logger
 from app.db.base import utcnow
-from app.models.dispatch import DISPATCH_CHANNELS, DispatchUnit
+from app.models.dispatch import DISPATCH_CHANNELS, DISPATCH_STAGES, DispatchUnit
 from app.models.product import Product
 from app.services import bin_service
 from app.services.ebay.fulfillment import OrderLine, sold_line_items
@@ -50,10 +56,6 @@ logger = get_logger("dispatch")
 #: Most rows one pick list returns. It is a to-do list, not an archive: a warehouse with more
 #: open parcels than this has a bigger problem than a long table.
 MAX_PICK_ROWS = 500
-
-#: How far back ``include_picked=True`` reaches. A picked row is finished work: it stays visible
-#: for a week so a mis-tap on a phone can still be undone (:func:`unpick`), then drops off.
-RECENT_PICKED_DAYS = 7
 
 #: The rows the legacy eBay pick list reads when no channel is named.
 EBAY_CHANNELS: tuple[str, ...] = ("EBAY",)
@@ -114,14 +116,14 @@ class PickList:
     """The picks a read returned plus the numbers the header shows.
 
     Every aggregate describes the rows this list carries. ``open_total`` is the one number that
-    looks past a ``limit`` or a ``show picked`` toggle: it is how much open work the channel
-    still holds, which is what a "remaining" badge or a refresh message needs to say.
+    looks past a ``limit`` or a stage filter: it is how much *unpicked* work the channel still
+    holds, which is what a "remaining" badge or a refresh message needs to say.
     """
 
     rows: tuple[PickRow, ...] = ()
     #: Rows that did not fit under the limit — ``> 0`` means the list was capped.
     excluded: int = 0
-    #: Every open row on the requested channels, regardless of the limit or ``include_picked``.
+    #: Every unpicked (``OPEN``) row on the requested channels, regardless of the limit or stage.
     open_total: int = 0
 
     @property
@@ -131,12 +133,12 @@ class PickList:
 
     @property
     def units(self) -> int:
-        """Physical units to pull across the open rows returned."""
+        """Physical units to pull across the unpicked rows returned."""
         return sum(row.to_pick for row in self.rows if row.unit.picked_at is None)
 
     @property
     def orders(self) -> int:
-        """Distinct parcels across the open rows returned (channel, order id)."""
+        """Distinct parcels across the unpicked rows returned (channel, order id)."""
         return len(
             {
                 (row.channel, row.order_ref)
@@ -147,14 +149,14 @@ class PickList:
 
     @property
     def short_rows(self) -> int:
-        """Open rows the shelf cannot cover — the ones worth fixing before packing."""
+        """Unpicked rows the shelf cannot cover — the ones worth fixing before packing."""
         return sum(
             1 for row in self.rows if row.unit.picked_at is None and row.short
         )
 
     @property
     def picked_rows(self) -> int:
-        """Rows already stamped ``picked_at`` (only ever ``> 0`` with ``include_picked``)."""
+        """Rows past ``OPEN`` — stamped ``picked_at`` (the ``PICKED``/``PACKED``/``DISPATCHED``)."""
         return sum(1 for row in self.rows if row.unit.picked_at is not None)
 
     @property
@@ -190,11 +192,34 @@ class UnpickedUnit:
 
 
 @dataclass(frozen=True, slots=True)
+class StagedUnit:
+    """Result of a pack/dispatch stamp or its undo: the row, its stage, and whether it changed.
+
+    ``already`` is the idempotence flag: ``True`` means the stage was already where this call
+    wanted it (a double tap, or an undo of something that was never done), so nothing was
+    written. ``stage`` is the row's derived stage *after* the call.
+    """
+
+    row: PickRow
+    stage: str
+    already: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class _Wanted:
-    """One ``(order, SKU)`` pair the feed asked for, with its line items already summed."""
+    """One ``(order, SKU)`` pair the feed asked for, with its line items already summed.
+
+    ``fulfilled`` / ``carrier_name`` / ``tracking_code`` / ``dispatched_at`` are the fulfillment
+    evidence the same order carried: what lets :func:`record_units` finish a parcel without
+    anyone tapping it.
+    """
 
     quantity: int
     ordered_at: datetime | None = None
+    fulfilled: bool = False
+    carrier_name: str | None = None
+    tracking_code: str | None = None
+    dispatched_at: datetime | None = None
 
 
 # --------------------------------------------------------------------------- #
@@ -213,6 +238,12 @@ def record_units(
     created, and unpicked ones keep their quantity and date current; a row that is already
     ``picked_at`` is left exactly as it is, so re-reading the feed cannot reopen a finished pick.
 
+    Fulfillment evidence is applied **even to a row the operator already ticked**: the pick is a
+    stamp on this device, the feed is what knows the parcel left. A row eBay reports ``FULFILLED``
+    gets ``dispatched_at`` (never overwriting one it already has), the earlier stamps backfilled
+    and the carrier/tracking number stored — 0 extra calls, because the same payload carried all
+    of it.
+
     ``channel`` defaults to ``EBAY`` (the inventory sync's orders feed). The Vinted mirror writes
     its rows through :func:`app.services.vinted.dispatch.record_vinted_units`, which speaks the
     same table and the same ``(channel, order, SKU)`` key.
@@ -223,6 +254,7 @@ def record_units(
 
     products = _products_by_sku(db, {sku for _, sku in wanted})
     existing = _existing_units(db, wanted, channel=channel)
+    now = utcnow()
 
     written = 0
     for (order_id, sku), want in wanted.items():
@@ -233,22 +265,27 @@ def record_units(
             continue
         unit = existing.get((order_id, sku))
         if unit is None:
-            db.add(
-                DispatchUnit(
-                    product_id=product.id,
-                    sku_code=sku,
-                    channel=channel,
-                    ebay_order_id=order_id,
-                    marketplace_id=marketplace_id,
-                    quantity=want.quantity,
-                    ordered_at=want.ordered_at,
-                )
+            unit = DispatchUnit(
+                product_id=product.id,
+                sku_code=sku,
+                channel=channel,
+                ebay_order_id=order_id,
+                marketplace_id=marketplace_id,
+                quantity=want.quantity,
+                ordered_at=want.ordered_at,
             )
+            db.add(unit)
+            _apply_fulfillment(unit, want, now=now)
             written += 1
             continue
-        if unit.picked_at is not None:
-            continue
-        if _refresh(unit, product, want, marketplace_id=marketplace_id):
+        changed = (
+            _refresh(unit, product, want, marketplace_id=marketplace_id)
+            if unit.picked_at is None
+            else False
+        )
+        if _apply_fulfillment(unit, want, now=now):
+            changed = True
+        if changed:
             written += 1
 
     db.flush()
@@ -257,6 +294,44 @@ def record_units(
             "Dispatch: %d pick row(s) written for %s (%s)", written, marketplace_id, channel
         )
     return written
+
+
+def _apply_fulfillment(unit: DispatchUnit, want: _Wanted, *, now: datetime) -> bool:
+    """Record what the feed says about the parcel; ``True`` when anything actually changed.
+
+    Nothing is ever overwritten: a carrier or tracking number already stored stays, and a
+    ``dispatched_at`` that is already set is kept. The earlier stamps are backfilled when they
+    are still ``NULL`` and clamped so ``picked_at <= packed_at <= dispatched_at`` always holds —
+    an operator who taps *Picked* after eBay already shipped the parcel cannot end up with a
+    dispatch date before the pick.
+    """
+    changed = False
+    for attribute, value in (
+        ("carrier_name", want.carrier_name),
+        ("tracking_code", want.tracking_code),
+    ):
+        if value and getattr(unit, attribute) != value:
+            setattr(unit, attribute, value)
+            changed = True
+    if want.fulfilled and unit.dispatched_at is None:
+        moment = want.dispatched_at or now
+        for stamp in (unit.picked_at, unit.packed_at):
+            if stamp is not None:
+                moment = _at_least(moment, stamp)
+        unit.picked_at = unit.picked_at or moment
+        unit.packed_at = unit.packed_at or moment
+        unit.dispatched_at = moment
+        changed = True
+    if changed:
+        unit.updated_at = now
+    return changed
+
+
+def _at_least(moment: datetime, earlier: datetime | None) -> datetime:
+    """``moment``, or ``earlier`` when that is already later — the stamps never go backwards."""
+    if earlier is not None and earlier > moment:
+        return earlier
+    return moment
 
 
 def _refresh(
@@ -285,6 +360,8 @@ def _group_lines(lines: Iterable[OrderLine]) -> dict[tuple[str, str], _Wanted]:
 
     A line eBay sent without an ``orderId`` cannot name a parcel, and a blank SKU cannot name a
     shelf position; both are dropped here rather than producing a row nobody can act on.
+    Fulfillment details merge the same way the quantity does: one fulfilled line of a parcel is
+    enough, and the first carrier/tracking/ship date the feed gave is kept.
     """
     grouped: dict[tuple[str, str], _Wanted] = {}
     for line in lines:
@@ -293,12 +370,23 @@ def _group_lines(lines: Iterable[OrderLine]) -> dict[tuple[str, str], _Wanted]:
         key = (line.order_id, line.sku)
         current = grouped.get(key)
         if current is None:
-            grouped[key] = _Wanted(quantity=line.quantity, ordered_at=line.ordered_at)
+            grouped[key] = _Wanted(
+                quantity=line.quantity,
+                ordered_at=line.ordered_at,
+                fulfilled=line.fulfilled,
+                carrier_name=line.carrier_name,
+                tracking_code=line.tracking_code,
+                dispatched_at=line.dispatched_at,
+            )
         else:
             grouped[key] = _Wanted(
                 quantity=current.quantity + line.quantity,
                 # Earliest date wins, so a re-sent order keeps its original age.
                 ordered_at=current.ordered_at or line.ordered_at,
+                fulfilled=current.fulfilled or line.fulfilled,
+                carrier_name=current.carrier_name or line.carrier_name,
+                tracking_code=current.tracking_code or line.tracking_code,
+                dispatched_at=current.dispatched_at or line.dispatched_at,
             )
     return grouped
 
@@ -339,9 +427,8 @@ def open_picks(
     db: Session,
     *,
     channels: Iterable[str] = EBAY_CHANNELS,
-    include_picked: bool = False,
+    stage: str | None = None,
     limit: int = MAX_PICK_ROWS,
-    now: datetime | None = None,
 ) -> PickList:
     """The picks on ``channels`` in shelf-walk order, with their products.
 
@@ -355,26 +442,28 @@ def open_picks(
     "remaining" counter are eBay-only, so a Vinted row can never leak into them. The unified
     ``/api/v1/dispatch`` queue passes :data:`DISPATCH_CHANNELS`.
 
-    ``include_picked`` adds rows stamped within :data:`RECENT_PICKED_DAYS`, sorted **after**
-    the open ones, so a mis-tap can still be undone from a reloaded page. A picked row is a
-    stamp: re-reading the feed never reopens it, and :func:`unpick` is the only way back.
+    ``stage`` is the queue's filter. Left blank (the default) the list is **every parcel that
+    has not been dispatched yet** — ``OPEN``, ``PICKED`` and ``PACKED`` — so ticking a pick keeps
+    the row on screen with its next action instead of hiding it. ``"OPEN"`` is the legacy
+    to-do list, ``"DISPATCHED"`` is the shipped history and ``"ALL"`` drops the filter entirely.
+    Stages are derived from the stamps, so a row is in exactly one of them and the least
+    advanced stage always comes first.
     """
     wanted_channels = tuple(dict.fromkeys(channels))
     if not wanted_channels:
         return PickList()
-    moment = now or utcnow()
+    wanted_stage = str(stage or "").strip().upper() or None
     statement = (
         select(DispatchUnit)
         .where(DispatchUnit.channel.in_(wanted_channels))
         .options(selectinload(DispatchUnit.product))
     )
-    if include_picked:
-        cutoff = moment - timedelta(days=RECENT_PICKED_DAYS)
+    if wanted_stage != "ALL":
         statement = statement.where(
-            or_(DispatchUnit.picked_at.is_(None), DispatchUnit.picked_at >= cutoff)
+            DispatchUnit.dispatched_at.is_(None)
+            if wanted_stage is None
+            else _stage_clause(wanted_stage)
         )
-    else:
-        statement = statement.where(DispatchUnit.picked_at.is_(None))
 
     picks = [PickRow(unit=unit, product=unit.product) for unit in db.scalars(statement)]
     picks.sort(key=_pick_sort_key)
@@ -384,6 +473,31 @@ def open_picks(
         excluded=max(0, len(picks) - cap),
         open_total=open_count(db, channels=wanted_channels),
     )
+
+
+def _stage_clause(stage: str) -> Any:
+    """The SQL half of a stage filter — the same precedence as :attr:`DispatchUnit.stage`.
+
+    ``DISPATCHED`` beats ``PACKED`` beats ``PICKED`` beats ``OPEN``, so the four clauses
+    partition the table: no row is in two tabs and none falls between them.
+    """
+    if stage == "DISPATCHED":
+        return DispatchUnit.dispatched_at.is_not(None)
+    if stage == "PACKED":
+        return DispatchUnit.dispatched_at.is_(None) & DispatchUnit.packed_at.is_not(None)
+    if stage == "PICKED":
+        return (
+            DispatchUnit.dispatched_at.is_(None)
+            & DispatchUnit.packed_at.is_(None)
+            & DispatchUnit.picked_at.is_not(None)
+        )
+    if stage == "OPEN":
+        return (
+            DispatchUnit.dispatched_at.is_(None)
+            & DispatchUnit.packed_at.is_(None)
+            & DispatchUnit.picked_at.is_(None)
+        )
+    raise ValueError(f"Unknown dispatch stage: {stage!r}")
 
 
 def open_count(db: Session, *, channels: Iterable[str] = EBAY_CHANNELS) -> int:
@@ -403,11 +517,11 @@ def open_count(db: Session, *, channels: Iterable[str] = EBAY_CHANNELS) -> int:
 
 
 def _pick_sort_key(row: PickRow) -> tuple[Any, ...]:
-    """Shelf walk: open rows before recently picked ones, natural bin order, unassigned last."""
+    """Shelf walk: least advanced stage first, natural bin order, unassigned last."""
     ordered_at = row.unit.ordered_at
     return (
-        # ``False < True``: with ``include_picked`` the finished rows trail the to-do list.
-        row.unit.picked_at is not None,
+        # The to-do end of the list leads: OPEN, then PICKED, then PACKED, then DISPATCHED.
+        _stage_rank(row.unit.stage),
         bin_service.bin_sort_key(row.storage_bin),
         # ``False < True``, so dated parcels come before the undated ones.
         ordered_at is None,
@@ -416,6 +530,11 @@ def _pick_sort_key(row: PickRow) -> tuple[Any, ...]:
         row.unit.ebay_order_id,
         row.unit.sku_code,
     )
+
+
+def _stage_rank(stage: str) -> int:
+    """``OPEN`` 0 … ``DISPATCHED`` 3 — an unknown stage sorts after every known one."""
+    return DISPATCH_STAGES.index(stage) if stage in DISPATCH_STAGES else len(DISPATCH_STAGES)
 
 
 def mark_picked(
@@ -438,7 +557,8 @@ def mark_picked(
     already = unit.picked_at is not None
     if not already:
         # Keep the stamp in a local: ``picked_at`` is nullable, ``updated_at`` is not, and the
-        # two must carry the same moment.
+        # two must carry the same moment. A row already packed or dispatched keeps its later
+        # stamps, so re-stamping *Picked* can never put ``picked_at`` after them.
         stamped = now or utcnow()
         unit.picked_at = stamped
         unit.updated_at = stamped
@@ -453,18 +573,125 @@ def unpick(
     now: datetime | None = None,
     channel: str | None = None,
 ) -> UnpickedUnit:
-    """Clear ``picked_at`` so a mis-tapped row returns to the pick list.
+    """Clear ``picked_at`` (and any later stamp) so a mis-tapped row returns to the pick list.
 
-    Idempotent the other way round: an already-open row keeps its state and says
-    ``already_open=True``. The row is not deleted — nothing is, dispatch history is a stamp.
+    Packing and dispatching imply picking, so a row put back on the list cannot still claim to
+    be packed or sent: both later stamps are cleared with it. Idempotent the other way round —
+    an already-open row keeps its state and says ``already_open=True``. The row is not deleted:
+    nothing is, dispatch history is a stamp.
     """
     unit = _unit_for_pick(db, unit_id, channel=channel)
-    already = unit.picked_at is None
+    already = (
+        unit.picked_at is None and unit.packed_at is None and unit.dispatched_at is None
+    )
     if not already:
         unit.picked_at = None
+        unit.packed_at = None
+        unit.dispatched_at = None
         unit.updated_at = now or utcnow()
         db.flush()
     return UnpickedUnit(row=PickRow(unit=unit, product=unit.product), already_open=already)
+
+
+def mark_packed(
+    db: Session,
+    unit_id: int,
+    *,
+    now: datetime | None = None,
+    channel: str | None = None,
+) -> StagedUnit:
+    """Stamp ``packed_at``: the parcel is boxed. Idempotent, and backfills ``picked_at``.
+
+    Packing implies pulling, so a row packed straight from the to-do list has ``picked_at``
+    stamped at the same moment — the stamps read ``picked_at <= packed_at`` afterwards.
+    """
+    unit = _unit_for_pick(db, unit_id, channel=channel)
+    already = unit.packed_at is not None
+    if not already:
+        stamped = _at_least(now or utcnow(), unit.picked_at)
+        unit.picked_at = unit.picked_at or stamped
+        unit.packed_at = stamped
+        unit.updated_at = stamped
+        db.flush()
+    return StagedUnit(
+        row=PickRow(unit=unit, product=unit.product), stage=unit.stage, already=already
+    )
+
+
+def unpack(
+    db: Session,
+    unit_id: int,
+    *,
+    now: datetime | None = None,
+    channel: str | None = None,
+) -> StagedUnit:
+    """Undo a pack: clear ``packed_at`` and, with it, a ``dispatched_at`` that implied it.
+
+    ``picked_at`` is left alone, so the row falls back to *Picked* and can be packed again.
+    Idempotent: a row with neither stamp says ``already=True``.
+    """
+    unit = _unit_for_pick(db, unit_id, channel=channel)
+    already = unit.packed_at is None and unit.dispatched_at is None
+    if not already:
+        unit.packed_at = None
+        unit.dispatched_at = None
+        unit.updated_at = now or utcnow()
+        db.flush()
+    return StagedUnit(
+        row=PickRow(unit=unit, product=unit.product), stage=unit.stage, already=already
+    )
+
+
+def mark_dispatched(
+    db: Session,
+    unit_id: int,
+    *,
+    now: datetime | None = None,
+    channel: str | None = None,
+) -> StagedUnit:
+    """Stamp ``dispatched_at``: the parcel left. Idempotent, and backfills the earlier stamps.
+
+    A row dispatched straight from the pick list gets ``picked_at`` and ``packed_at`` at the
+    same moment, clamped after any stamp it already has — the operator did the work, the app
+    just records the order it must have happened in.
+    """
+    unit = _unit_for_pick(db, unit_id, channel=channel)
+    already = unit.dispatched_at is not None
+    if not already:
+        stamped = now or utcnow()
+        for stamp in (unit.picked_at, unit.packed_at):
+            stamped = _at_least(stamped, stamp)
+        unit.picked_at = unit.picked_at or stamped
+        unit.packed_at = unit.packed_at or stamped
+        unit.dispatched_at = stamped
+        unit.updated_at = stamped
+        db.flush()
+    return StagedUnit(
+        row=PickRow(unit=unit, product=unit.product), stage=unit.stage, already=already
+    )
+
+
+def undispatch(
+    db: Session,
+    unit_id: int,
+    *,
+    now: datetime | None = None,
+    channel: str | None = None,
+) -> StagedUnit:
+    """Undo a dispatch: clear ``dispatched_at`` only, leaving the pick and pack stamps.
+
+    The row returns to *Packed* (or *Picked* if it was never packed). Idempotent: a row that is
+    not dispatched says ``already=True``.
+    """
+    unit = _unit_for_pick(db, unit_id, channel=channel)
+    already = unit.dispatched_at is None
+    if not already:
+        unit.dispatched_at = None
+        unit.updated_at = now or utcnow()
+        db.flush()
+    return StagedUnit(
+        row=PickRow(unit=unit, product=unit.product), stage=unit.stage, already=already
+    )
 
 
 def _unit_for_pick(db: Session, unit_id: int, *, channel: str | None) -> DispatchUnit:
@@ -480,15 +707,19 @@ def _unit_for_pick(db: Session, unit_id: int, *, channel: str | None) -> Dispatc
 __all__ = [
     "EBAY_CHANNELS",
     "MAX_PICK_ROWS",
-    "RECENT_PICKED_DAYS",
     "PickList",
     "PickRow",
     "PickedUnit",
+    "StagedUnit",
     "UnpickedUnit",
+    "mark_dispatched",
+    "mark_packed",
     "mark_picked",
     "open_count",
     "open_picks",
     "record_units",
+    "undispatch",
+    "unpack",
     "unpick",
 ]
 

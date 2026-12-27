@@ -1,19 +1,23 @@
 /**
- * The dispatch queue's toolbar — channel filter, the show-picked toggle and the two local actions.
+ * The dispatch queue's toolbar — channel filter, the stage tabs and the two local actions.
  *
- * Everything here is a local control: filtering and the toggle only re-read `GET /dispatch`,
- * `Refresh Vinted` re-derives the Vinted rows from the mirror (0 Dotb calls — the mirror sync
- * lives on the Vinted page), and `Print` hands the page to the browser's print dialog so the
- * shelf walk can go on paper.
+ * Everything here is a local control: filtering by channel or stage only re-reads
+ * `GET /dispatch`, `Refresh Vinted` re-derives the Vinted rows from the mirror (0 Dotb calls —
+ * the mirror sync lives on the Vinted page), and `Print` hands the page to the browser's print
+ * dialog so the shelf walk can go on paper.
+ *
+ * The stage tabs replace the old "Show picked (last 7 days)" checkbox: the queue's default is
+ * every parcel that has **not** been dispatched yet, so ticking *Picked* keeps the row on screen
+ * with its next action instead of hiding it for a week.
  */
 
-import type { DispatchChannel, DispatchQueue } from "../../api/types";
+import type { DispatchChannel, DispatchQueue, DispatchStageFilter } from "../../api/types";
 
 interface DispatchToolbarProps {
   channel: DispatchChannel | "ALL";
   onChannelChange: (channel: DispatchChannel | "ALL") => void;
-  includePicked: boolean;
-  onIncludePickedChange: (includePicked: boolean) => void;
+  stage: DispatchStageFilter;
+  onStageChange: (stage: DispatchStageFilter) => void;
   queue: DispatchQueue;
   loading: boolean;
   refreshing: boolean;
@@ -28,11 +32,24 @@ const CHANNELS: { id: DispatchChannel | "ALL"; label: string }[] = [
   { id: "VINTED", label: "Vinted" },
 ];
 
+const STAGES: { id: DispatchStageFilter; label: string; hint: string }[] = [
+  {
+    id: "ACTIVE",
+    label: "Active",
+    hint: "Every parcel that has not been dispatched yet — to pick, picked or packed",
+  },
+  { id: "OPEN", label: "To pick", hint: "Nothing pulled off the shelf yet" },
+  { id: "PICKED", label: "Picked", hint: "Pulled, waiting to be boxed" },
+  { id: "PACKED", label: "Packed", hint: "Boxed, waiting to leave" },
+  { id: "DISPATCHED", label: "Dispatched", hint: "Already sent — the history" },
+  { id: "ALL", label: "All", hint: "Every row, dispatched or not" },
+];
+
 export function DispatchToolbar({
   channel,
   onChannelChange,
-  includePicked,
-  onIncludePickedChange,
+  stage,
+  onStageChange,
   queue,
   loading,
   refreshing,
@@ -67,16 +84,28 @@ export function DispatchToolbar({
           ))}
         </div>
 
-        <label className="flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700">
-          <input
-            type="checkbox"
-            checked={includePicked}
-            onChange={(event) => onIncludePickedChange(event.target.checked)}
-            className="h-3.5 w-3.5 rounded border-slate-300 text-brand-600"
-          />
-          Show picked
-          <span className="font-normal text-slate-400">(last 7 days)</span>
-        </label>
+        <div
+          className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-white p-1"
+          role="group"
+          aria-label="Stage filter"
+        >
+          {STAGES.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onStageChange(item.id)}
+              aria-pressed={stage === item.id}
+              title={item.hint}
+              className={`rounded-md px-2 py-1 text-xs font-medium ${
+                stage === item.id
+                  ? "bg-slate-800 text-white"
+                  : "text-slate-600 hover:bg-slate-100"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">

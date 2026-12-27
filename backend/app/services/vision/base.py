@@ -309,6 +309,8 @@ class ListingContext:
     seo_rules: dict[str, Any] = field(default_factory=dict)
     notes: str | None = None
     product_code: str | None = None
+    #: The product's leaf category name, used for category-specific guardrails (accessories).
+    category_name: str | None = None
     category_hints: tuple[str, ...] = ()
     photo_count: int = 0
     #: Aspect requirements of the picked category. Empty until a category is chosen *and* its

@@ -686,13 +686,32 @@ def test_patch_content_guardrails_refuse_copy_without_touching_the_row(
     before_calls = len(fake.requests)
     before = _item(client, draft.product_id)
 
-    for payload, term in (
-        ({"description": "Replica band tee."}, "Replica"),
-        ({"description": "Good condition throughout."}, "Good condition"),
-        ({"description": "Comes with the original box."}, "box"),
+    for payload, field, term in (
+        ({"description": "Replica band tee."}, "description", "Replica"),
+        ({"description": "Good condition throughout."}, "description", "Good condition"),
+        ({"description": "Comes with the original box."}, "description", "box"),
         (
             {"description": "Clean tee.\n\nCondition: Excellent\n\nReady to wear."},
+            "description",
             "Condition",
+        ),
+        (
+            {
+                "title": (
+                    "TomTom Via 52 sat nav GPS device with mount and in-car charger black screen"
+                )
+            },
+            "title",
+            "mount",
+        ),
+        (
+            {
+                "title": "Hynix 16GB DDR4 Laptop Memory SO-DIMM",
+                "description": "Hynix PC4-3200AA-R ECC Registered RDIMM server memory.",
+                "item_specifics": {"Form Factor": "SO-DIMM"},
+            },
+            "item_specifics",
+            "Server RAM",
         ),
     ):
         response = client.patch(f"{INVENTORY}/{draft.product_id}", json=payload)
@@ -700,7 +719,7 @@ def test_patch_content_guardrails_refuse_copy_without_touching_the_row(
         assert response.status_code == 422, response.text
         error = response.json()["error"]
         assert error["code"] == "LISTING_COPY_INVALID"
-        assert term in error["details"]["fields"]["description"]
+        assert term in error["details"]["fields"][field]
 
     # A refused edit is never applied and never reaches eBay.
     assert len(fake.requests) == before_calls

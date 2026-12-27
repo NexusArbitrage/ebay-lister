@@ -71,6 +71,107 @@ PACKAGING_WORDS: Final = (
     "blister packs",
 )
 
+#: Nouns that turn a primary-device title into an accessory bundle. eBay error 25019 blocks
+#: accessory mentions unless the item itself is the accessory. ``remote`` is deliberately not
+#: here: a Fire TV with an Alexa Voice Remote is a primary device, not an accessory mention.
+ACCESSORY_TITLE_NOUNS: Final = (
+    "charging station",
+    "charging cradle",
+    "charging cable",
+    "charging dock",
+    "screen protectors",
+    "screen protector",
+    "memory cards",
+    "memory card",
+    "sd cards",
+    "sd card",
+    "mounts",
+    "mount",
+    "chargers",
+    "charger",
+    "cables",
+    "cable",
+    "leads",
+    "lead",
+    "adapters",
+    "adapter",
+    "adaptors",
+    "adaptor",
+    "holders",
+    "holder",
+    "brackets",
+    "bracket",
+    "cradles",
+    "cradle",
+    "cases",
+    "case",
+    "covers",
+    "cover",
+    "pouches",
+    "pouch",
+    "sleeves",
+    "sleeve",
+    "straps",
+    "strap",
+    "batteries",
+    "battery",
+    "docks",
+    "dock",
+)
+
+#: Leaf category names that identify a genuine accessory. In these categories the accessory
+#: noun is the product itself and must stay in the title.
+ACCESSORY_CATEGORY_WORDS: Final = (
+    "accessories",
+    "accessory",
+    "mounts",
+    "mount",
+    "chargers",
+    "charger",
+    "cables",
+    "cable",
+    "leads",
+    "lead",
+    "adapters",
+    "adapter",
+    "adaptors",
+    "adaptor",
+    "cases",
+    "case",
+    "bags",
+    "bag",
+    "covers",
+    "cover",
+    "pouches",
+    "pouch",
+    "sleeves",
+    "sleeve",
+    "holders",
+    "holder",
+    "brackets",
+    "bracket",
+    "cradles",
+    "cradle",
+    "stands",
+    "stand",
+    "straps",
+    "strap",
+    "parts",
+    "part",
+    "ink",
+    "toner",
+    "batteries",
+    "battery",
+    "docks",
+    "dock",
+    "screen protectors",
+    "screen protector",
+    "memory cards",
+    "memory card",
+    "sd cards",
+    "sd card",
+)
+
 #: Notes are free text. These are the words that mean "there is a real flaw here".
 FLAW_TERMS: Final = (
     "flaw",
@@ -198,6 +299,8 @@ DEFAULT_SEO_RULES: dict[str, Any] = {
     "forbid_box_mentions": True,
     "forbid_condition_words_in_description": True,
     "omit_condition_section_unless_flawed": True,
+    "forbid_accessory_title_mentions": True,
+    "forbid_server_ram_contradictions": True,
     "banned_words": ["rep", "replica"],
     "append_bare_product_code": True,
 }
@@ -207,6 +310,8 @@ _BOOL_RULES: Final = (
     "forbid_box_mentions",
     "forbid_condition_words_in_description",
     "omit_condition_section_unless_flawed",
+    "forbid_accessory_title_mentions",
+    "forbid_server_ram_contradictions",
     "append_bare_product_code",
 )
 
@@ -221,6 +326,14 @@ MSG_PACKAGING: Final = (
 MSG_SECTION: Final = (
     "Remove the Condition/Flaw section; it is only allowed when the seller notes describe a "
     "real flaw."
+)
+MSG_ACCESSORY_TITLE: Final = (
+    'Remove the accessory mention "{term}" from the title — eBay 25019 blocks accessory '
+    "mentions unless the item itself is the accessory."
+)
+MSG_SERVER_RAM_CONTRADICTION: Final = (
+    "Server RAM cannot be described as Laptop, SO-DIMM or consumer Desktop DIMM — use "
+    "RDIMM/LRDIMM, ECC Registered and Server Memory."
 )
 MSG_DESCRIPTION_MISSING: Final = "A description is required."
 MSG_PRODUCT_CODE_FOOTER: Final = 'The description must end with the bare product code "{code}".'
@@ -290,6 +403,105 @@ _PACKAGING_RE = re.compile(
     r"shrinkwrap\b|shrink-wrap\b|blister\s+packs?\b)",
     re.IGNORECASE,
 )
+
+#: ``sleeve`` is a genuine accessory noun (phone/laptop sleeve) but also a garment attribute
+#: (short sleeve, long sleeve). Exclude the clothing qualifiers so a T-shirt title survives.
+_ACCESSORY_NON_SLEEVE_NOUNS: Final = tuple(
+    term for term in ACCESSORY_TITLE_NOUNS if term not in {"sleeve", "sleeves"}
+)
+_ACCESSORY_SLEEVE_PATTERN = (
+    r"(?<!short )(?<!short-)(?<!long )(?<!long-)(?<!half )(?<!full )(?<!3/4 )(?<!3/4-)sleeves?"
+)
+_ACCESSORY_NOUN_PATTERN = (
+    "|".join(
+        re.escape(term)
+        for term in sorted(_ACCESSORY_NON_SLEEVE_NOUNS, key=len, reverse=True)
+    )
+    + "|"
+    + _ACCESSORY_SLEEVE_PATTERN
+)
+
+_ACCESSORY_TITLE_RE = re.compile(
+    r"\b(?:" + _ACCESSORY_NOUN_PATTERN + r")\b",
+    re.IGNORECASE,
+)
+_ACCESSORY_CATEGORY_RE = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(term) for term in sorted(ACCESSORY_CATEGORY_WORDS, key=len, reverse=True)
+    )
+    + r")\b",
+    re.IGNORECASE,
+)
+#: A trailing bundle clause starts after one of these connectors.
+_ACCESSORY_CONNECTOR_RE = re.compile(
+    r"(?<!\S)(?P<conn>comes\s+with|with|w/|plus|including|includes|&|\+)(?!\S)",
+    re.IGNORECASE,
+)
+#: Items inside a trailing clause are separated by ``and`` / ``&`` / comma / plus (and, for
+#: resilience, another connector word when a clause nests).
+_ACCESSORY_ITEM_SPLIT_RE = re.compile(
+    r"(\s*(?:,|\+|&|(?<!\w)(?:comes\s+with|with|w/|plus|including|includes|and)(?!\w))\s*)",
+    re.IGNORECASE,
+)
+#: A stray accessory phrase removed from the core title: the noun plus up to two following
+#: descriptors (colour, screen, size...), but never across a connector into another clause.
+_ACCESSORY_PHRASE_RE = re.compile(
+    r"\b(?:" + _ACCESSORY_NOUN_PATTERN + r")\b"
+    r"(?:\s+(?!(?:comes|with|w/|plus|including|includes|and|or|for|of|to)\b)"
+    r"[A-Za-z0-9][A-Za-z0-9'’/.-]*){0,2}",
+    re.IGNORECASE,
+)
+_ACCESSORY_DANGLING_END_RE = re.compile(
+    r"(?:\s+(?:comes\s+with|with|w/|plus|including|includes|and|&|\+|,))+\s*$",
+    re.IGNORECASE,
+)
+_ACCESSORY_DANGLING_START_RE = re.compile(
+    r"^\s*(?:(?:comes\s+with|with|w/|plus|including|includes|and|&|\+|,)\s+)+",
+    re.IGNORECASE,
+)
+_ACCESSORY_DOUBLE_SEPARATOR_RE = re.compile(
+    r"\s+(?:(?:and|&|\+|,)\s+){1,}(?=(?:comes\s+with|with|w/|plus|including|includes|and|&|\+|,)\b)",
+    re.IGNORECASE,
+)
+_ACCESSORY_CONNECTOR_BEFORE_SEP_RE = re.compile(
+    r"\b(?:comes\s+with|with|including|includes|plus)\s+(?=(?:and|&|\+|,)\s+)",
+    re.IGNORECASE,
+)
+
+#: Physical memory-label indicators. The JEDEC suffix must be the **trailing** R (RDIMM) or L
+#: (LRDIMM): a low-voltage laptop code such as ``PC3L-12800S`` ends in S and is not server RAM.
+_SERVER_RDIMM_RE = re.compile(r"\bRDIMM\b", re.IGNORECASE)
+_SERVER_LRDIMM_RE = re.compile(r"\bLRDIMM\b", re.IGNORECASE)
+_SERVER_ECC_REGISTERED_RE = re.compile(
+    r"\b(?:ECC[-\s]?Registered|Registered[-\s]?ECC)\b", re.IGNORECASE
+)
+_SERVER_RX4_RE = re.compile(r"\b[124]Rx4\b", re.IGNORECASE)
+_SERVER_JEDEC_RE = re.compile(
+    r"\bPC[345]L?-(?:[A-Z0-9]+-)*[A-Z0-9]*?[RL]\b", re.IGNORECASE
+)
+_SERVER_JEDEC_R_RE = re.compile(
+    r"\bPC[345]L?-(?:[A-Z0-9]+-)*[A-Z0-9]*?R\b", re.IGNORECASE
+)
+_SERVER_JEDEC_L_RE = re.compile(
+    r"\bPC[345]L?-(?:[A-Z0-9]+-)*[A-Z0-9]*?L\b", re.IGNORECASE
+)
+_SERVER_RAM_INDICATORS: Final = (
+    _SERVER_RDIMM_RE,
+    _SERVER_LRDIMM_RE,
+    _SERVER_ECC_REGISTERED_RE,
+    _SERVER_RX4_RE,
+    _SERVER_JEDEC_RE,
+)
+_SERVER_SPECIFIC_KEYS: Final = frozenset(
+    {"form factor", "type", "mpn", "manufacturer part number"}
+)
+_SERVER_SODIMM_RE = re.compile(r"\bSO[-\s]?DIMMs?\b|\bSODIMMs?\b", re.IGNORECASE)
+_SERVER_LAPTOP_RE = re.compile(r"\bLaptop\b", re.IGNORECASE)
+_SERVER_LOW_FORM_RE = re.compile(
+    r"\bSO[-\s]?DIMMs?\b|\bSODIMMs?\b|\bLaptop\b", re.IGNORECASE
+)
+_SERVER_DESKTOP_RE = re.compile(r"\bDesktop\b", re.IGNORECASE)
 
 _SECTION_HEADING_RE = re.compile(
     r"^\s*(?:[-*]\s*)?"
@@ -373,6 +585,268 @@ def effective_banned_words(rules: Mapping[str, Any]) -> list[str]:
         )
     words = extras + list(HARD_BANNED_WORDS)
     return list(dict.fromkeys(word for word in words if word))
+
+
+@dataclass(frozen=True, slots=True)
+class _ServerRamProfile:
+    """What the physical labels say about one memory listing."""
+
+    present: bool
+    registered: bool
+    form_factor: str | None
+
+
+def _category_leaf(category_name: str | None) -> str:
+    """The leaf segment of a category name/path (``A > B > Cases`` → ``Cases``)."""
+    text = str(category_name or "").strip()
+    if not text:
+        return ""
+    for separator in (">", "/"):
+        if separator in text:
+            text = text.rsplit(separator, 1)[-1].strip()
+    return text
+
+
+def is_accessory_category(category_name: str | None) -> bool:
+    """``True`` when the leaf category names a genuine accessory product."""
+    leaf = _category_leaf(category_name)
+    return bool(leaf and _ACCESSORY_CATEGORY_RE.search(leaf))
+
+
+def _accessory_title_term(text: str) -> str | None:
+    match = _ACCESSORY_TITLE_RE.search(text or "")
+    return match.group(0) if match else None
+
+
+def _format_accessory_separator(separator: str | None) -> str:
+    cleaned = " ".join(str(separator or "and").split())
+    if cleaned == ",":
+        return ", "
+    return f" {cleaned} "
+
+
+def _clean_accessory_title(text: str) -> str:
+    """Tidy whitespace and remove dangling bundle connectors after accessory removal."""
+    cleaned = _SPACE_TIDY_RE.sub(" ", text or "").strip()
+    for _ in range(8):
+        before = cleaned
+        cleaned = _ACCESSORY_DANGLING_END_RE.sub("", cleaned).strip()
+        cleaned = _ACCESSORY_DANGLING_START_RE.sub("", cleaned).strip()
+        cleaned = _ACCESSORY_CONNECTOR_BEFORE_SEP_RE.sub("", cleaned)
+        cleaned = _ACCESSORY_DOUBLE_SEPARATOR_RE.sub(" ", cleaned)
+        cleaned = _SPACE_TIDY_RE.sub(" ", cleaned).strip()
+        if cleaned == before:
+            break
+    return cleaned.strip(" ,;&+")
+
+
+def _split_accessory_items(tail: str) -> list[tuple[str | None, str]]:
+    """Split a trailing clause into ``(separator_before, item)`` pairs."""
+    pieces = _ACCESSORY_ITEM_SPLIT_RE.split(tail)
+    entries: list[tuple[str | None, str]] = []
+    separator: str | None = None
+    for index, piece in enumerate(pieces):
+        if index % 2 == 0:
+            item = piece.strip()
+            if item:
+                entries.append((separator, item))
+                separator = None
+        else:
+            separator = piece.strip() or None
+    return entries
+
+
+def strip_accessory_title_mentions(
+    title: str, *, category_name: str | None = None
+) -> str:
+    """Remove accessory bundle clauses from *title* unless this is an accessory category.
+
+    A clause introduced by ``with`` / ``w/`` / ``plus`` / ``including`` / ``includes`` /
+    ``comes with`` / ``&`` / ``+`` is split on ``and`` / ``&`` / comma / ``+`` and each item is
+    classified by whether it names an accessory noun. A trailing descriptor after the noun
+    (``cable black``, ``charger black screen``) stays with that item and is removed too; a
+    permitted sibling item (``with remote control and cable black``) survives.
+    """
+    if is_accessory_category(category_name):
+        return title
+    text = _SPACE_TIDY_RE.sub(" ", title or "").strip()
+    if not _ACCESSORY_TITLE_RE.search(text):
+        return text
+
+    for _ in range(8):
+        changed = False
+        for match in _ACCESSORY_CONNECTOR_RE.finditer(text):
+            tail = text[match.end() :].strip()
+            if not _ACCESSORY_TITLE_RE.search(tail):
+                continue
+            entries = _split_accessory_items(tail)
+            if not any(_ACCESSORY_TITLE_RE.search(item) for _separator, item in entries):
+                continue
+
+            kept = [
+                (separator, item)
+                for separator, item in entries
+                if not _ACCESSORY_TITLE_RE.search(item)
+            ]
+            prefix = text[: match.start()].strip()
+            connector = match.group("conn")
+            if kept:
+                rebuilt = kept[0][1]
+                for separator, item in kept[1:]:
+                    rebuilt += _format_accessory_separator(separator) + item
+                candidate = f"{prefix} {connector} {rebuilt}".strip()
+            else:
+                candidate = prefix
+            candidate = _clean_accessory_title(candidate)
+            if candidate != text:
+                text = candidate
+                changed = True
+                break
+        if not changed:
+            break
+
+    # A stray accessory in the core (not behind a connector) still must not survive. Remove the
+    # noun plus up to two descriptors, never crossing into another connector clause.
+    for _ in range(8):
+        phrase_match = _ACCESSORY_PHRASE_RE.search(text)
+        if phrase_match is None:
+            break
+        candidate = _clean_accessory_title(
+            f"{text[: phrase_match.start()]} {text[phrase_match.end() :]}"
+        )
+        if candidate == text:
+            break
+        text = candidate
+    return _clean_accessory_title(text)
+
+
+def _normalise_specific_name(name: object) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", str(name or "").lower()).split())
+
+
+def _selected_server_specifics(item_specifics: Mapping[str, str] | None) -> list[str]:
+    return [
+        str(value or "")
+        for name, value in (item_specifics or {}).items()
+        if _normalise_specific_name(name) in _SERVER_SPECIFIC_KEYS
+    ]
+
+
+def _server_ram_profile(
+    title: str | None,
+    description: str | None,
+    product_code: str | None,
+    item_specifics: Mapping[str, str] | None,
+) -> _ServerRamProfile:
+    """Read server indicators from copy, product code and the label-bearing aspects."""
+    joined = "\n".join(
+        [
+            str(title or ""),
+            str(description or ""),
+            str(product_code or ""),
+            *_selected_server_specifics(item_specifics),
+        ]
+    )
+    present = any(pattern.search(joined) for pattern in _SERVER_RAM_INDICATORS)
+    has_lrdimm = bool(_SERVER_LRDIMM_RE.search(joined) or _SERVER_JEDEC_L_RE.search(joined))
+    has_rdimm = bool(
+        _SERVER_RDIMM_RE.search(joined)
+        or _SERVER_ECC_REGISTERED_RE.search(joined)
+        or _SERVER_JEDEC_R_RE.search(joined)
+    )
+    registered = has_lrdimm or has_rdimm
+    form_factor = "LRDIMM" if has_lrdimm else "RDIMM" if has_rdimm else None
+    return _ServerRamProfile(present=present, registered=registered, form_factor=form_factor)
+
+
+def _server_contradiction_term(text: str, profile: _ServerRamProfile) -> str | None:
+    if not profile.present or not text:
+        return None
+    low = _SERVER_LOW_FORM_RE.search(text)
+    if low is not None:
+        return low.group(0)
+    if profile.registered:
+        desktop = _SERVER_DESKTOP_RE.search(text)
+        if desktop is not None:
+            return desktop.group(0)
+    return None
+
+
+def _form_factor_value(item_specifics: Mapping[str, str] | None) -> str:
+    for name, value in (item_specifics or {}).items():
+        if _normalise_specific_name(name) == "form factor":
+            return str(value or "")
+    return ""
+
+
+def server_ram_contradiction_errors(
+    *,
+    title: str,
+    description: str | None,
+    product_code: str | None,
+    item_specifics: Mapping[str, str] | None,
+) -> dict[str, str]:
+    """Field-mapped contradiction errors for a server-memory listing."""
+    profile = _server_ram_profile(title, description, product_code, item_specifics)
+    errors: dict[str, str] = {}
+    if _server_contradiction_term(title or "", profile) is not None:
+        errors["title"] = MSG_SERVER_RAM_CONTRADICTION
+    if _server_contradiction_term(_form_factor_value(item_specifics), profile) is not None:
+        errors["item_specifics"] = MSG_SERVER_RAM_CONTRADICTION
+    return errors
+
+
+def _replace_case(text: str, pattern: re.Pattern[str], replacement: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        source = match.group(0)
+        if source.isupper():
+            return replacement.upper()
+        if source[:1].isupper():
+            return replacement[:1].upper() + replacement[1:]
+        return replacement
+
+    return pattern.sub(replace, text)
+
+
+def _collapse_repeated_form(text: str, form_factor: str) -> str:
+    return re.sub(
+        rf"\b{re.escape(form_factor)}(?:\s+{re.escape(form_factor)}\b)+",
+        form_factor,
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
+def _correct_server_ram_title(title: str, profile: _ServerRamProfile) -> str:
+    """Correct a contradictory memory title only when the label identifies the form factor."""
+    if (
+        not title
+        or not profile.present
+        or profile.form_factor is None
+        or _server_contradiction_term(title, profile) is None
+    ):
+        return title
+    corrected = _replace_case(title, _SERVER_SODIMM_RE, profile.form_factor)
+    corrected = _replace_case(corrected, _SERVER_LAPTOP_RE, "Server")
+    if profile.registered:
+        corrected = _replace_case(corrected, _SERVER_DESKTOP_RE, "Server")
+    return _SPACE_TIDY_RE.sub(" ", corrected).strip()
+
+
+def _correct_form_factor_value(value: str, profile: _ServerRamProfile) -> str:
+    """Correct a contradictory Form Factor aspect from the physical label's form factor."""
+    if (
+        not value
+        or not profile.present
+        or profile.form_factor is None
+        or _server_contradiction_term(value, profile) is None
+    ):
+        return value
+    corrected = _replace_case(value, _SERVER_LOW_FORM_RE, profile.form_factor)
+    if profile.registered:
+        corrected = _replace_case(corrected, _SERVER_DESKTOP_RE, profile.form_factor)
+    corrected = _collapse_repeated_form(corrected, profile.form_factor)
+    return _SPACE_TIDY_RE.sub(" ", corrected).strip()
 
 
 @dataclass(frozen=True, slots=True)
@@ -630,6 +1104,7 @@ def sanitize_listing_copy(
     notes: str | None,
     product_code: str | None,
     previous_code: str | None = None,
+    category_name: str | None = None,
 ) -> ListingCopy:
     """Apply every deterministic guardrail to model output.
 
@@ -640,6 +1115,11 @@ def sanitize_listing_copy(
     banned = _banned_pattern(effective_banned_words(rules))
     has_flaw = notes_report_flaw(notes)
     code = (product_code or "").strip()
+    server_ram = (
+        _server_ram_profile(title, description, code, item_specifics)
+        if rules["forbid_server_ram_contradictions"]
+        else _ServerRamProfile(present=False, registered=False, form_factor=None)
+    )
 
     # Tidy runs before the banned/condition/code passes so a bare product-code footer stays
     # the last line and no markdown characters hide a banned word.
@@ -658,6 +1138,12 @@ def sanitize_listing_copy(
     cleaned_title = _strip_banned(tidy_listing_copy(title or ""), banned)
     if rules["append_bare_product_code"]:
         cleaned_title = strip_product_code_from_title(cleaned_title, code)
+    if rules["forbid_accessory_title_mentions"]:
+        cleaned_title = strip_accessory_title_mentions(
+            cleaned_title, category_name=category_name
+        )
+    if rules["forbid_server_ram_contradictions"]:
+        cleaned_title = _correct_server_ram_title(cleaned_title, server_ram)
     # Never fall back to the original here: if every word was a guardrail violation, the neutral
     # FALLBACK_TITLE below is safer than smuggling the banned text through.
     cleaned_title = _clamp_title(cleaned_title, rules["title_max_chars"])
@@ -673,6 +1159,11 @@ def sanitize_listing_copy(
         text = _strip_banned(str(value or ""), banned).strip()
         if condition_pattern is not None:
             text = _strip_banned(text, condition_pattern).strip()
+        if (
+            rules["forbid_server_ram_contradictions"]
+            and _normalise_specific_name(aspect) == "form factor"
+        ):
+            text = _correct_form_factor_value(text, server_ram)
         if aspect and text:
             specifics[aspect] = text
 
@@ -700,6 +1191,7 @@ def listing_copy_errors(
     seo_rules: Mapping[str, Any],
     notes: str | None,
     product_code: str | None = None,
+    category_name: str | None = None,
     require_product_code_footer: bool = False,
     require_description: bool = True,
 ) -> dict[str, str]:
@@ -718,6 +1210,11 @@ def listing_copy_errors(
     term = _first_match(banned, title or "")
     if term is not None:
         _merge_message(errors, "title", MSG_BANNED.format(term=term, label="title"))
+
+    if rules["forbid_accessory_title_mentions"] and not is_accessory_category(category_name):
+        accessory = _accessory_title_term(title or "")
+        if accessory is not None:
+            _merge_message(errors, "title", MSG_ACCESSORY_TITLE.format(term=accessory))
 
     if not (description or "").strip():
         if require_description:
@@ -758,6 +1255,15 @@ def listing_copy_errors(
                 MSG_BANNED.format(term=term, label=f'item specific "{name}"'),
             )
 
+    if rules["forbid_server_ram_contradictions"]:
+        for field, message in server_ram_contradiction_errors(
+            title=title,
+            description=description,
+            product_code=product_code,
+            item_specifics=item_specifics,
+        ).items():
+            _merge_message(errors, field, message)
+
     code = (product_code or "").strip()
     if (
         require_product_code_footer
@@ -775,18 +1281,22 @@ def listing_copy_errors(
 
 
 __all__ = [
+    "ACCESSORY_CATEGORY_WORDS",
+    "ACCESSORY_TITLE_NOUNS",
     "CONDITION_WORDS",
     "DEFAULT_SEO_RULES",
     "DEFAULT_TITLE_MAX_CHARS",
     "HARD_BANNED_WORDS",
     "LISTING_COPY_INVALID_CODE",
     "ListingCopy",
+    "MSG_ACCESSORY_TITLE",
     "MSG_BANNED",
     "MSG_CONDITION",
     "MSG_DESCRIPTION_MISSING",
     "MSG_PACKAGING",
     "MSG_PRODUCT_CODE_FOOTER",
     "MSG_SECTION",
+    "MSG_SERVER_RAM_CONTRADICTION",
     "PACKAGING_WORDS",
     "SEO_RULES_KEY",
     "TITLE_HARD_LIMIT",
@@ -794,10 +1304,13 @@ __all__ = [
     "apply_uk_spelling",
     "effective_banned_words",
     "has_condition_section",
+    "is_accessory_category",
     "listing_copy_errors",
     "normalise_seo_rules",
     "notes_report_flaw",
     "sanitize_listing_copy",
+    "server_ram_contradiction_errors",
+    "strip_accessory_title_mentions",
     "strip_condition_sections",
     "strip_condition_words",
     "strip_markdown_and_emoji",

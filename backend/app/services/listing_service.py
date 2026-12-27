@@ -434,6 +434,12 @@ def update_product(db: Session, product_id: int, patch: ProductUpdate) -> Produc
         item_specifics=changes.get("item_specifics", product.item_specifics),
         seo_rules=rules,
         notes=changes["notes"] if "notes" in changes else product.notes,
+        product_code=(
+            changes["product_code"] if "product_code" in changes else product.product_code
+        ),
+        category_name=(
+            changes["category_name"] if "category_name" in changes else product.category_name
+        ),
         # A notes/bin/cost PATCH never touches the prose: the "a description is required" rule
         # belongs to the write that sets or clears the description (the editor's Save sends the
         # whole form), to Approve and to publishing. A brand-new draft stays saveable for its

@@ -10,6 +10,12 @@ Deliberate details:
 * The filter is ``creationdate:[<lookback>..<now>]`` so a long-lived account does not replay
   years of orders on every sync. ``EBAY_SALES_LOOKBACK_DAYS`` bounds it.
 * Refunds are subtracted rather than counted: an order whose line item came back never sold.
+* **The same order also says whether the parcel left.** ``orderFulfillmentStatus`` and
+  ``lineItems[].lineItemFulfillmentStatus`` (``FULFILLED``) plus whatever ``shipments[]`` the
+  feed carries inline (``shippingCarrierCode``, ``shipmentTrackingNumber``, ``shippedDate``) are
+  read here, from the payload the paging walk has already paid for — there is **no**
+  ``fulfillmentHrefs`` follow-up, so auto-dispatch costs zero extra calls. Every field is read
+  defensively: a missing or unknown value degrades to ``None`` rather than a guess.
 * ``403`` is handled by the *caller* (:mod:`app.services.inventory_sync`), because reading
   orders needs ``sell.fulfillment`` and a token minted before that scope existed is a
   degraded-but-still-useful sync, not a failure.
@@ -17,7 +23,7 @@ Deliberate details:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -31,6 +37,11 @@ ORDERS_PATH = "/sell/fulfillment/v1/order"
 
 #: eBay's timestamp format inside a filter (milliseconds + ``Z``).
 FILTER_DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S.000Z"
+
+#: The one fulfillment state that means "the parcel left" — shared by the order and its lines.
+#: ``PARTIALLY_FULFILLED`` is deliberately not it: that says *some* line shipped, and the line
+#: items say which.
+FULFILLED_STATUS = "FULFILLED"
 
 
 def iter_orders(
@@ -87,12 +98,22 @@ def sold_units_by_sku(orders: Iterable[Mapping[str, Any]]) -> dict[str, int]:
 
 @dataclass(frozen=True, slots=True)
 class OrderLine:
-    """One non-refunded ``(order, SKU)`` line — the unit "sold" and "to pick" are both built on."""
+    """One non-refunded ``(order, SKU)`` line — the unit "sold" and "to pick" are both built on.
+
+    ``fulfilled`` and the carrier/tracking pair are what the *same* payload says about the
+    parcel: the line that says "sold" also says "already shipped", which is how a pick row
+    leaves the queue without anyone tapping it. ``dispatched_at`` is eBay's ``shippedDate`` when
+    the feed sent one (``None`` otherwise — the caller stamps its own moment).
+    """
 
     order_id: str
     sku: str
     quantity: int
     ordered_at: datetime | None
+    fulfilled: bool = False
+    carrier_name: str | None = None
+    tracking_code: str | None = None
+    dispatched_at: datetime | None = None
 
 
 def sold_line_items(orders: Iterable[Mapping[str, Any]]) -> list[OrderLine]:
@@ -102,6 +123,10 @@ def sold_line_items(orders: Iterable[Mapping[str, Any]]) -> list[OrderLine]:
     "what counts as a sale" (order refunded, line refunded, blank SKU, non-positive quantity) is
     decided in exactly one place. ``order_id`` is ``""`` when eBay omitted it; such a line still
     counts as a sale but cannot become a pick-list row.
+
+    Each line also carries the fulfillment evidence the order already holds: an order or line
+    item eBay reports as ``FULFILLED``, plus the carrier and tracking number of the shipment
+    that names it. Nothing here follows ``fulfillmentHrefs`` — that would be a call per order.
     """
     lines: list[OrderLine] = []
     for order in orders:
@@ -112,6 +137,9 @@ def sold_line_items(orders: Iterable[Mapping[str, Any]]) -> list[OrderLine]:
             continue
         order_id = str(order.get("orderId") or "").strip()
         ordered_at = _as_datetime(order.get("creationDate"))
+        order_fulfilled = _is_fulfilled(order.get("orderFulfillmentStatus"))
+        shipments = order.get("shipments")
+        shipment_rows = shipments if isinstance(shipments, list) else []
         for line_item in line_items:
             if not isinstance(line_item, Mapping) or _is_refunded(line_item):
                 continue
@@ -121,15 +149,100 @@ def sold_line_items(orders: Iterable[Mapping[str, Any]]) -> list[OrderLine]:
             quantity = _as_int(line_item.get("quantity"))
             if quantity is None or quantity <= 0:
                 continue
+            shipment = _shipment_for(shipment_rows, line_item)
+            carrier_name, tracking_code, shipped_at = _shipment_details(shipment)
             lines.append(
                 OrderLine(
                     order_id=order_id,
                     sku=sku,
                     quantity=quantity,
                     ordered_at=ordered_at,
+                    # An order-level FULFILLED covers every line; otherwise the line must say
+                    # so itself (a PARTIALLY_FULFILLED order ships some of its lines).
+                    fulfilled=order_fulfilled
+                    or _is_fulfilled(line_item.get("lineItemFulfillmentStatus")),
+                    carrier_name=carrier_name,
+                    tracking_code=tracking_code,
+                    dispatched_at=shipped_at,
                 )
             )
     return lines
+
+
+def _is_fulfilled(value: Any) -> bool:
+    """``True`` only for eBay's ``FULFILLED`` (case- and whitespace-tolerant)."""
+    return str(value or "").strip().upper() == FULFILLED_STATUS
+
+
+def _shipment_for(
+    shipments: Sequence[Any], line_item: Mapping[str, Any]
+) -> Mapping[str, Any] | None:
+    """The ``shipments[]`` entry that carries this line, when the feed names one.
+
+    eBay links a shipment to its lines through ``shipmentLineItem[].lineItemId``. When *no*
+    shipment names any line at all, an order with exactly one shipment can only mean this line;
+    as soon as one names its lines, a line that is not among them gets ``None`` rather than
+    another parcel's tracking number.
+    """
+    rows = [row for row in shipments if isinstance(row, Mapping)]
+    if not rows:
+        return None
+    line_id = _text(line_item.get("lineItemId"))
+    named = False
+    if line_id:
+        for row in rows:
+            refs = _line_refs(row)
+            if refs:
+                named = True
+            if line_id in refs:
+                return row
+    if named:
+        return None
+    return rows[0] if len(rows) == 1 else None
+
+
+def _line_refs(shipment: Mapping[str, Any]) -> set[str]:
+    """The ``lineItemId``s a shipment says it carries (empty when eBay sent none)."""
+    refs = shipment.get("shipmentLineItem") or shipment.get("shipmentLineItems")
+    if not isinstance(refs, list):
+        return set()
+    return {
+        line_id
+        for ref in refs
+        if isinstance(ref, Mapping) and (line_id := _text(ref.get("lineItemId")))
+    }
+
+
+def _shipment_details(
+    shipment: Mapping[str, Any] | None,
+) -> tuple[str | None, str | None, datetime | None]:
+    """``(carrier, tracking, shipped_at)`` off one shipment; every part may be missing.
+
+    eBay's own names come first (``shippingCarrierCode``, ``shipmentTrackingNumber``,
+    ``shippedDate``); the plain spellings are accepted too because a fixture or an older
+    payload may use them, and a shipment with no carrier simply yields ``None``.
+    """
+    if shipment is None:
+        return None, None, None
+    carrier = (
+        _text(shipment.get("shippingCarrierCode"))
+        or _text(shipment.get("carrierName"))
+        or _text(shipment.get("carrierCode"))
+    )
+    tracking = _text(shipment.get("shipmentTrackingNumber")) or _text(
+        shipment.get("trackingNumber")
+    )
+    shipped_at = _as_datetime(shipment.get("shippedDate") or shipment.get("shipmentDate"))
+    return carrier, tracking, shipped_at
+
+
+def _text(value: Any) -> str | None:
+    """A trimmed, non-empty string, else ``None`` — a blank tracking number is not a value."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
 
 
 def _is_refunded(entry: Mapping[str, Any]) -> bool:
@@ -161,6 +274,7 @@ def _as_datetime(value: Any) -> datetime | None:
 
 __all__ = [
     "FILTER_DATETIME_FORMAT",
+    "FULFILLED_STATUS",
     "ORDERS_PATH",
     "OrderLine",
     "iter_orders",

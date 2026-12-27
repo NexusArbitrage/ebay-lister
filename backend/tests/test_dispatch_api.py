@@ -65,6 +65,9 @@ ITEM_KEYS = {
     "available",
     "ordered_at",
     "picked_at",
+    "packed_at",
+    "dispatched_at",
+    "stage",
     "thumbnail_url",
     "buyer_name",
     "account_login",
@@ -73,6 +76,8 @@ ITEM_KEYS = {
     "tracking_code",
     "shipping_label_url",
 }
+#: Every key a stage route (pack / unpack / dispatch / undispatch) is allowed to carry.
+STAGE_KEYS = {"item", "already", "stage", "remaining"}
 UNLINKED_KEYS = {
     "order_ref",
     "title",
@@ -324,6 +329,9 @@ def test_a_vinted_sync_writes_the_pick_rows_that_the_queue_reads_free(
     assert item["storage_bin"] == BIN
     assert item["ordered_at"]
     assert item["picked_at"] is None
+    assert item["packed_at"] is None
+    assert item["dispatched_at"] is None
+    assert item["stage"] == "OPEN"
     # Fulfillment is a local join off the mirror, 0 calls.
     assert item["thumbnail_url"] == f"/api/v1/media/photos/{photo_id}?size=thumb"
     assert item["buyer_name"] == "Camille Martin"
@@ -419,15 +427,18 @@ def test_pick_and_unpick_round_trip_never_moves_stock(client, dotb: FakeDotb) ->
     again = client.post(f"{DISPATCH}/{unit_id}/pick").json()
     assert again["already_picked"] is True
     assert again["remaining"] == 0
-    assert client.get(DISPATCH).json()["total"] == 0
 
-    # The toggle brings it back so a mis-tap can be undone after a reload.
-    shown = client.get(DISPATCH, params={"include_picked": "true"}).json()
+    # The picked row stays on screen (stage PICKED) so its next action is one tap away…
+    shown = client.get(DISPATCH).json()
     assert shown["total"] == 1
     assert shown["open_total"] == 0
     assert shown["picked"] == 1
     assert (shown["units"], shown["orders"], shown["short"]) == (0, 0, 0)
     assert shown["items"][0]["unit_id"] == unit_id
+    assert shown["items"][0]["stage"] == "PICKED"
+    # …while the stage tabs still separate the to-do list from the work in progress.
+    assert client.get(DISPATCH, params={"stage": "OPEN"}).json()["total"] == 0
+    assert client.get(DISPATCH, params={"stage": "PICKED"}).json()["total"] == 1
 
     undone = client.post(f"{DISPATCH}/{unit_id}/unpick")
 
@@ -436,7 +447,9 @@ def test_pick_and_unpick_round_trip_never_moves_stock(client, dotb: FakeDotb) ->
     assert undone.json()["already_open"] is False
     assert undone.json()["remaining"] == 1
     assert undone.json()["item"]["picked_at"] is None
+    assert undone.json()["item"]["stage"] == "OPEN"
     assert client.get(DISPATCH).json()["total"] == 1
+    assert client.get(DISPATCH, params={"stage": "OPEN"}).json()["total"] == 1
 
     # Unpicking an open row is a no-op that says so.
     assert client.post(f"{DISPATCH}/{unit_id}/unpick").json()["already_open"] is True
@@ -447,6 +460,133 @@ def test_pick_and_unpick_on_an_unknown_unit_are_404s(client, dotb: FakeDotb) -> 
         response = client.post(f"{DISPATCH}/424242/{action}")
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "NOT_FOUND"
+    assert dotb.requests == []
+
+
+# --------------------------------------------------------------------------- #
+# Stage routes — pick → pack → dispatch, and the three undos (all 0 calls)
+# --------------------------------------------------------------------------- #
+def test_pack_and_dispatch_round_trip_never_moves_stock(client, dotb: FakeDotb) -> None:
+    _sync(client)
+    product_id, _ = _catalogue()
+    unit_id = _units("VINTED")[0].id
+    calls_before = len(dotb.requests)
+
+    packed = client.post(f"{DISPATCH}/{unit_id}/pack")
+
+    assert packed.status_code == 200, packed.text
+    assert len(dotb.requests) == calls_before
+    body = packed.json()
+    _assert_no_money_keys(body)
+    assert set(body) == STAGE_KEYS
+    assert (body["already"], body["stage"], body["remaining"]) == (False, "PACKED", 0)
+    assert set(body["item"]) == ITEM_KEYS
+    assert body["item"]["stage"] == "PACKED"
+    # Packing a row straight from the list backfills the pick stamp it implies.
+    assert body["item"]["picked_at"] is not None
+    assert body["item"]["packed_at"] is not None
+    assert body["item"]["dispatched_at"] is None
+    assert _stock(product_id) == 3
+
+    # The row stays on screen with its next action, and each tab shows exactly one stage.
+    assert client.get(DISPATCH).json()["total"] == 1
+    assert client.get(DISPATCH, params={"stage": "PACKED"}).json()["total"] == 1
+    assert client.get(DISPATCH, params={"stage": "OPEN"}).json()["total"] == 0
+
+    # A second tap is a no-op that says so.
+    assert client.post(f"{DISPATCH}/{unit_id}/pack").json()["already"] is True
+
+    sent = client.post(f"{DISPATCH}/{unit_id}/dispatch")
+
+    assert sent.status_code == 200, sent.text
+    assert set(sent.json()) == STAGE_KEYS
+    assert (sent.json()["stage"], sent.json()["already"]) == ("DISPATCHED", False)
+    assert sent.json()["item"]["dispatched_at"] is not None
+    assert len(dotb.requests) == calls_before
+    assert _stock(product_id) == 3
+    # A dispatched parcel is off the work list but still in the history.
+    assert client.get(DISPATCH).json()["total"] == 0
+    assert client.get(DISPATCH, params={"stage": "DISPATCHED"}).json()["total"] == 1
+    assert client.get(DISPATCH, params={"stage": "ALL"}).json()["total"] == 1
+    assert client.post(f"{DISPATCH}/{unit_id}/dispatch").json()["already"] is True
+
+    # The undos walk the row back one stage at a time.
+    dispatched_undo = client.post(f"{DISPATCH}/{unit_id}/undispatch").json()
+    assert (dispatched_undo["stage"], dispatched_undo["already"]) == ("PACKED", False)
+    assert dispatched_undo["item"]["dispatched_at"] is None
+    assert client.post(f"{DISPATCH}/{unit_id}/undispatch").json()["already"] is True
+
+    unpacked = client.post(f"{DISPATCH}/{unit_id}/unpack").json()
+    assert (unpacked["stage"], unpacked["already"]) == ("PICKED", False)
+    assert unpacked["item"]["packed_at"] is None
+    assert client.post(f"{DISPATCH}/{unit_id}/unpack").json()["already"] is True
+
+    # Back at PICKED the row is on the default list again, ready to be packed or unpicked.
+    assert client.get(DISPATCH).json()["total"] == 1
+    assert client.get(DISPATCH).json()["items"][0]["stage"] == "PICKED"
+    assert len(dotb.requests) == calls_before
+
+
+def test_stage_routes_on_an_unknown_unit_are_404s(client, dotb: FakeDotb) -> None:
+    for action in ("pack", "unpack", "dispatch", "undispatch"):
+        response = client.post(f"{DISPATCH}/424242/{action}")
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "NOT_FOUND"
+    assert dotb.requests == []
+
+
+def test_the_legacy_list_stays_unpicked_only_after_a_stage_stamp(
+    client, dotb: FakeDotb
+) -> None:
+    product_id, _ = _catalogue()
+    ebay_unit_id = _seed_ebay_unit(product_id)
+    assert client.get(f"{INVENTORY}/dispatch").json()["total"] == 1
+
+    assert client.post(f"{DISPATCH}/{ebay_unit_id}/pick").status_code == 200
+
+    # The unified queue keeps the picked row on screen; the legacy contract is "unpicked rows".
+    assert client.get(DISPATCH).json()["total"] == 1
+    legacy = client.get(f"{INVENTORY}/dispatch").json()
+    assert legacy == {"items": [], "total": 0, "units": 0, "orders": 0, "short": 0}
+
+
+def test_a_dispatched_ebay_row_carries_the_tracking_the_feed_reported(
+    client, dotb: FakeDotb
+) -> None:
+    """The sync stamps the shipment onto the row; the queue reads it back for 0 calls."""
+    product_id, _ = _catalogue()
+    shipped_at = datetime(2026, 12, 2, 10, 0)
+    with session_scope() as db:
+        db.add(
+            DispatchUnit(
+                product_id=product_id,
+                sku_code="SKU-0001",
+                channel="EBAY",
+                ebay_order_id="EBAY-SENT",
+                marketplace_id="EBAY_US",
+                quantity=1,
+                ordered_at=datetime(2026, 12, 1, 9, 30),
+                picked_at=shipped_at,
+                packed_at=shipped_at,
+                dispatched_at=shipped_at,
+                carrier_name="RoyalMail",
+                tracking_code="RM123456789GB",
+            )
+        )
+        db.flush()
+
+    # A dispatched parcel is off the default (work) list and in the history tab.
+    assert client.get(DISPATCH).json()["total"] == 0
+    sent = client.get(DISPATCH, params={"stage": "DISPATCHED"}).json()
+    assert sent["total"] == 1
+    item = sent["items"][0]
+    _assert_no_money_keys(item)
+    assert set(item) == ITEM_KEYS
+    assert (item["carrier_name"], item["tracking_code"]) == ("RoyalMail", "RM123456789GB")
+    assert item["stage"] == "DISPATCHED"
+    assert item["dispatched_at"] == "2026-12-02T10:00:00Z"
+    # No eBay mirror exists for the buyer side, and opening the queue still costs nothing.
+    assert item["buyer_name"] is None
     assert dotb.requests == []
 
 
@@ -511,9 +651,13 @@ def test_no_dispatch_response_carries_a_money_key(client, dotb: FakeDotb) -> Non
 
     payloads = [
         client.get(DISPATCH).json(),
-        client.get(DISPATCH, params={"include_picked": "true", "limit": 1}).json(),
+        client.get(DISPATCH, params={"stage": "ALL", "limit": 1}).json(),
         client.post(f"{DISPATCH}/{vinted_unit_id}/pick").json(),
         client.post(f"{DISPATCH}/{ebay_unit_id}/pick").json(),
+        client.post(f"{DISPATCH}/{ebay_unit_id}/pack").json(),
+        client.post(f"{DISPATCH}/{ebay_unit_id}/dispatch").json(),
+        client.post(f"{DISPATCH}/{ebay_unit_id}/undispatch").json(),
+        client.post(f"{DISPATCH}/{ebay_unit_id}/unpack").json(),
         client.post(f"{DISPATCH}/{vinted_unit_id}/unpick").json(),
         client.post(f"{DISPATCH}/vinted/refresh").json(),
     ]

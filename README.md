@@ -271,10 +271,14 @@ data/
 
 | Method | Path | Purpose | Calls |
 |---|---|---|---|
-| GET | `/api/v1/dispatch` | one shelf-walk pick list across `EBAY` + `VINTED` (`channel`, `include_picked` = last 7 days, `limit` ≤ 500): `total`/`open_total`/`units`/`orders`/`short`/`picked`/`by_channel`/`truncated`, each row with `order_ref`, `storage_bin`, `to_pick`, `available` and the locally-joined fulfillment basics (`thumbnail_url`, `buyer_name`, `account_login`, `shipping_deadline_date`, `carrier_name`, `tracking_code`, `shipping_label_url`), plus `unlinked_vinted_count`/`unlinked_vinted_items` (pickable Vinted lines with no catalogue SKU, capped at 50) | 0 |
+| GET | `/api/v1/dispatch` | one shelf-walk list across `EBAY` + `VINTED` (`channel`, `stage` = `OPEN`/`PICKED`/`PACKED`/`DISPATCHED`/`ALL` — blank means every parcel not yet dispatched, `limit` ≤ 500): `total`/`open_total`/`units`/`orders`/`short`/`picked`/`by_channel`/`truncated`, each row with `order_ref`, `storage_bin`, `to_pick`, `available`, `picked_at`/`packed_at`/`dispatched_at`/`stage` and the locally-joined fulfillment basics (`thumbnail_url`, `buyer_name`, `account_login`, `shipping_deadline_date`, `carrier_name`, `tracking_code`, `shipping_label_url`), plus `unlinked_vinted_count`/`unlinked_vinted_items` (pickable Vinted lines with no catalogue SKU, capped at 50) | 0 |
 | POST | `/api/v1/dispatch/vinted/refresh` | re-derive the `VINTED` rows from the **local mirror** → `{written, open_total, unlinked_vinted_count, unlinked_vinted_items}`; never calls Dotb (the mirror sync stays `POST /vinted/sync`) | 0 |
 | POST | `/api/v1/dispatch/{unit_id}/pick` | stamp `picked_at` on either channel; idempotent (`already_picked`), reports `remaining`; never touches stock | 0 |
-| POST | `/api/v1/dispatch/{unit_id}/unpick` | clear `picked_at` (the undo of a mis-tap); idempotent (`already_open`), reports `remaining` | 0 |
+| POST | `/api/v1/dispatch/{unit_id}/unpick` | clear `picked_at` — and the pack/dispatch stamps it implied; idempotent (`already_open`), reports `remaining` | 0 |
+| POST | `/api/v1/dispatch/{unit_id}/pack` | stamp `packed_at` (backfills `picked_at`); → `{item, already, stage, remaining}` | 0 |
+| POST | `/api/v1/dispatch/{unit_id}/unpack` | clear `packed_at` (and a `dispatched_at` it implied); back to `PICKED` | 0 |
+| POST | `/api/v1/dispatch/{unit_id}/dispatch` | stamp `dispatched_at` (backfills `picked_at`/`packed_at`); the parcel leaves the work list | 0 |
+| POST | `/api/v1/dispatch/{unit_id}/undispatch` | clear `dispatched_at` only; back to `PACKED` | 0 |
 
 **Settings (Step 6)**
 
@@ -749,14 +753,33 @@ table can never disagree. A red `available` means the shelf cannot cover the pic
 "Dispatch" in the side nav). `dispatch_units` keeps one table, keyed `(channel, order_ref, sku_code)`;
 the legacy `/inventory/dispatch` routes stay eBay-only and their JSON contract is unchanged.
 
-- **0 outbound calls.** `GET /dispatch`, `POST /dispatch/{id}/pick`, `POST /dispatch/{id}/unpick` and
-  `POST /dispatch/vinted/refresh` only read/write SQLite. Vinted rows are derived from the local
-  mirror — by `POST /vinted/sync` (reported as `dispatch_units_recorded`) and, on demand, by
-  `POST /dispatch/vinted/refresh` — and the Dotb sync remains the only route that calls Dotb.
-- **Picked is a stamp.** Picking never touches `products.quantity`, is idempotent, and a re-derive
-  (or a re-sync) never reopens a picked row. `unpick` is the deliberate undo, and
-  `GET /dispatch?include_picked=true` lists the pick stamps of the last 7 days behind the open rows
-  so a mis-tap on a phone can be corrected after a reload.
+- **0 outbound calls.** `GET /dispatch`, the six stage routes (`pick`/`unpick`, `pack`/`unpack`,
+  `dispatch`/`undispatch`) and `POST /dispatch/vinted/refresh` only read/write SQLite. Vinted rows
+  are derived from the local mirror — by `POST /vinted/sync` (reported as
+  `dispatch_units_recorded`) and, on demand, by `POST /dispatch/vinted/refresh` — and the Dotb sync
+  remains the only route that calls Dotb.
+- **Every stage is a stamp (migration 0023).** `picked_at` → `packed_at` → `dispatched_at`, each
+  set once, idempotent, never overwriting an earlier stamp, and always read as
+  `picked_at <= packed_at <= dispatched_at` (a stage tapped out of order backfills the ones it
+  implies). `stage` is derived from them — `OPEN` / `PICKED` / `PACKED` / `DISPATCHED` — never a
+  stored column. The queue's default list is **every parcel not yet dispatched**, so ticking
+  *Picked* keeps the row on screen with its *Packed* action; the page's stage tabs (`Active`,
+  `To pick`, `Picked`, `Packed`, `Dispatched`, `All`) replace the old "Show picked (last 7 days)"
+  checkbox. `unpick` / `unpack` / `undispatch` clear only what they name (plus any later stamp
+  that implied it), and `open_total` still counts unpicked rows only.
+- **The orders feed finishes a parcel for free.** When eBay reports the order or a line
+  `FULFILLED`, the same `getOrders` page already carries the shipment (`shippingCarrierCode`,
+  `shipmentTrackingNumber`, `shippedDate`), so the inventory sync stamps `dispatched_at` and stores
+  `carrier_name` / `tracking_code` — 0 extra calls, no `fulfillmentHrefs` follow-up. A
+  `PARTIALLY_FULFILLED` order only dispatches the line whose `lineItemFulfillmentStatus` says
+  `FULFILLED`; anything unknown or missing degrades to `None` and leaves the row open.
+- **Selling out is read from whichever eBay count answers (0023 sync fix).** `GET /inventory_item`
+  is the documented source of `availability.shipToLocationAvailability.quantity`, but the paged
+  collection has been seen without that block. The same run's per-SKU offer lookup carries
+  `availableQuantity` and `listing.soldQuantity`, so a published offer at 0 units with a sale —
+  `listing.listingStatus: "OUT_OF_STOCK"`, `soldQuantity: 1` — is marked `SOLD` instead of staying
+  live, and `quantity_sold` survives a sale older than `EBAY_SALES_LOOKBACK_DAYS`. An out-of-stock
+  listing with **no** sale is never marked sold.
 - **Vinted eligibility is an exclude-list.** A Vinted order is pickable when it is `IN_TRANSIT`
   **and** its `normalized_status` is not `shipped`; `packed`, an unknown status and a missing one all
   stay pickable, so a new Dotb status can never silently hide work. One Vinted item row is one unit
@@ -799,7 +822,12 @@ recorded on the worker's status instead of killing the thread.
   (`NOT_LISTED`). A SKU eBay *refuses*, on the other hand, is reported in `errors` and on that
   row's `last_sync_error` — one malformed SKU never aborts the run.
 * `quantity_sold` comes from the Sell Fulfillment orders feed (`EBAY_SALES_LOOKBACK_DAYS`), the
-  only place eBay says how many units left the shelf; refunded orders do not count.
+  only place eBay says how many units left the shelf; refunded orders do not count. The larger of
+  that count and the offer's own `listing.soldQuantity` is kept, so a sale older than the window
+  is still a sale.
+* The quantity comes from `availability.shipToLocationAvailability.quantity` when the inventory
+  item carries it, else from the offer's `availableQuantity` — the paged collection has been seen
+  without the availability block, and a missing count is not a zero.
 * A `403` on the orders feed (a refresh token minted before `sell.fulfillment`) degrades rather
   than fails: quantity and status still sync and the response carries `orders_error`.
 * An omitted eBay quantity means "unknown", never `0`, so a partial response cannot mark your

@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 from app.db.enums import OfferStatus, ProductStatus, SkuStatus
+from app.models.dispatch import DispatchUnit
 from app.models.ebay import ProductListing
 from app.models.product import Product
 from app.models.sku import Sku
@@ -101,15 +102,37 @@ def _item(sku: str, quantity: int | None) -> dict[str, Any]:
     return item
 
 
-def _offer(sku: str, *, status: str = "PUBLISHED", price: str = "24.50") -> dict[str, Any]:
-    return {
+def _offer(
+    sku: str,
+    *,
+    status: str = "PUBLISHED",
+    price: str = "24.50",
+    available_quantity: int | None = None,
+    listing_status: str | None = None,
+    sold_quantity: int | None = None,
+) -> dict[str, Any]:
+    """One ``GET /offer`` row.
+
+    ``available_quantity`` / ``listing_status`` / ``sold_quantity`` model what eBay answers for
+    a listing that sold out: the offer stays ``PUBLISHED`` at ``availableQuantity: 0`` with
+    ``listing.listingStatus: "OUT_OF_STOCK"`` and ``listing.soldQuantity`` beside it.
+    """
+    listing: dict[str, Any] = {"listingId": f"LISTING-OFFER-{sku}"}
+    if listing_status is not None:
+        listing["listingStatus"] = listing_status
+    if sold_quantity is not None:
+        listing["soldQuantity"] = sold_quantity
+    offer: dict[str, Any] = {
         "offerId": f"OFFER-{sku}",
         "sku": sku,
         "status": status,
         "marketplaceId": MARKETPLACE,
         "pricingSummary": {"price": {"value": price, "currency": "USD"}},
-        "listing": {"listingId": f"LISTING-OFFER-{sku}"},
+        "listing": listing,
     }
+    if available_quantity is not None:
+        offer["availableQuantity"] = available_quantity
+    return offer
 
 
 def _listing_row(db: Session, product: Product) -> ProductListing:
@@ -280,6 +303,125 @@ def test_sync_marks_a_sold_out_listing_as_sold(db_session, fake, sync_client) ->
     assert listing.quantity == 0
     assert listing.quantity_sold == 1
     assert outcome.sold_skus == 1
+
+
+def test_sync_marks_a_sold_out_listing_as_sold_when_the_item_omits_availability(
+    db_session, fake, sync_client
+) -> None:
+    """The item has no ``availability`` block; the offer already proves the sale."""
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", None)]
+    # Exactly what a sold-out test sale left behind: PUBLISHED at 0, OUT_OF_STOCK, one sold.
+    fake.all_offers = [
+        _offer("SKU-0001", available_quantity=0, listing_status="OUT_OF_STOCK", sold_quantity=1)
+    ]
+
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert product.status is ProductStatus.SOLD
+    assert product.sold_at is not None
+    listing = _listing_row(db_session, product)
+    assert listing.offer_status is OfferStatus.SOLD
+    assert listing.quantity == 0
+    assert listing.quantity_sold == 1
+
+
+def test_sync_reads_the_quantity_from_the_offer_when_the_item_omits_it(
+    db_session, fake, sync_client
+) -> None:
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", None)]
+    fake.all_offers = [_offer("SKU-0001", available_quantity=4)]
+
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    # The offer's own count is the fallback, so stock still reconciles with 0 extra calls.
+    assert product.quantity == 4
+    assert _listing_row(db_session, product).quantity == 4
+    assert product.status is ProductStatus.PUBLISHED
+
+
+def test_sync_never_marks_an_out_of_stock_listing_with_no_sales_as_sold(
+    db_session, fake, sync_client
+) -> None:
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", None)]
+    # Out of stock with nothing sold is an ended stock position, not a sale: it must not be SOLD.
+    fake.all_offers = [
+        _offer("SKU-0001", available_quantity=0, listing_status="OUT_OF_STOCK", sold_quantity=0)
+    ]
+
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert product.status is ProductStatus.PUBLISHED
+    listing = _listing_row(db_session, product)
+    assert listing.offer_status is OfferStatus.PUBLISHED
+    assert listing.quantity == 0
+    assert listing.quantity_sold == 0
+
+
+def test_sync_trusts_the_listing_sold_count_when_the_orders_window_missed_the_sale(
+    db_session, fake, sync_client
+) -> None:
+    settings, client = sync_client
+    product = _seed(db_session, sku="SKU-0001", quantity=5)
+    fake.inventory_items = [_item("SKU-0001", 4)]
+    # No orders in the lookback window: the sale is older than EBAY_SALES_LOOKBACK_DAYS.
+    fake.all_offers = [_offer("SKU-0001", available_quantity=4, sold_quantity=3)]
+
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    listing = _listing_row(db_session, product)
+    assert listing.quantity_sold == 3
+    assert listing.sold_at is not None
+    assert outcome.sold_skus == 0
+    # Stock is still there, so the listing is not SOLD — only the sold count was recovered.
+    assert product.status is ProductStatus.PUBLISHED
+
+
+def test_sync_stamps_a_fulfilled_order_as_dispatched_with_its_delivery_details(
+    db_session, fake, sync_client
+) -> None:
+    settings, client = sync_client
+    _seed(db_session, sku="SKU-0001", quantity=1)
+    fake.inventory_items = [_item("SKU-0001", 0)]
+    fake.all_offers = [_offer("SKU-0001")]
+    fake.orders = [
+        {
+            "orderId": "O-SENT",
+            "orderFulfillmentStatus": "FULFILLED",
+            "lineItems": [
+                {
+                    "lineItemId": "LI-1",
+                    "sku": "SKU-0001",
+                    "quantity": 1,
+                    "lineItemFulfillmentStatus": "FULFILLED",
+                }
+            ],
+            "shipments": [
+                {
+                    "shippingCarrierCode": "RoyalMail",
+                    "shipmentTrackingNumber": "RM123456789GB",
+                    "shippedDate": "2026-12-02T10:00:00.000Z",
+                    "shipmentLineItem": [{"lineItemId": "LI-1"}],
+                }
+            ],
+        }
+    ]
+
+    # The pick row and the dispatch stamp both come from the same feed: 0 extra eBay calls.
+    outcome = inventory_sync.sync_inventory(db_session, client, settings=settings)
+
+    assert outcome.dispatch_units == 1
+    unit = db_session.scalar(select(DispatchUnit))
+    assert unit is not None
+    assert unit.stage == "DISPATCHED"
+    assert (unit.carrier_name, unit.tracking_code) == ("RoyalMail", "RM123456789GB")
+    assert unit.picked_at == unit.packed_at == unit.dispatched_at
+    assert unit.dispatched_at is not None
 
 
 def test_sync_marks_an_ended_offer_as_ended(db_session, fake, sync_client) -> None:

@@ -509,9 +509,15 @@ def list_dispatch(db: DbSession) -> DispatchPickList:
     and the stock table always agree.
 
     Phase 2B: this legacy list is **eBay-only** (``channels=("EBAY",)``); Vinted rows live in the
-    unified ``/api/v1/dispatch`` queue and can never leak into this JSON contract.
+    unified ``/api/v1/dispatch`` queue and can never leak into this JSON contract. It is also
+    pinned to ``stage="OPEN"``: the unified queue keeps picked and packed rows on screen, but
+    this contract has always been "the unpicked rows" and stays that way.
     """
-    return _pick_list(dispatch_service.open_picks(db, channels=dispatch_service.EBAY_CHANNELS))
+    return _pick_list(
+        dispatch_service.open_picks(
+            db, channels=dispatch_service.EBAY_CHANNELS, stage="OPEN"
+        )
+    )
 
 
 @router.post(

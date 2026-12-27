@@ -255,6 +255,9 @@ def test_preview_renders_the_prompt_without_calling_the_model(client, inbox: Pat
     assert len(body["photo_ids"]) == 1
     assert body["photo_ids"][0] != seeded.photo_ids[0]  # the label shot is not usable
     assert "Title: at most 80 characters" in body["rule_instructions"]
+    assert "Accessory-free title" in body["rule_instructions"]
+    assert "Server memory" in body["rule_instructions"]
+    assert "-R/R = ECC Registered RDIMM" in body["user_prompt"]
 
     # A preview writes nothing and spends nothing.
     assert client.get(GENERATIONS.format(product_id=seeded.product_id)).json() == []

@@ -26,6 +26,14 @@ A box means: **done** when the feature is in `main`, `make lint && make typechec
       `GET /inventory/dispatch` + `POST /inventory/dispatch/{unit_id}/pick` (idempotent stamp),
       the dispatch table under `/inventory` with `Available` joined from the product's current
       quantity, and the opt-in `EBAY_BACKGROUND_SYNC_MINUTES` poller (0 = off, the default)
+- [x] Dispatch stages & sold-out detection (migration `0023_dispatch_stages`): `packed_at` /
+      `dispatched_at` / `carrier_name` / `tracking_code` on `dispatch_units` with a derived
+      `stage` (`OPEN`/`PICKED`/`PACKED`/`DISPATCHED`), `POST /api/v1/dispatch/{id}/pack`,
+      `/unpack`, `/dispatch`, `/undispatch` (all 0 calls, idempotent, one `stage` filter on
+      `GET /dispatch` replacing `include_picked`), auto-dispatch + tracking from eBay's own
+      `getOrders` fulfillment fields (0 extra calls), and sold-out detection falling back to the
+      offer's `availableQuantity` / `listing.soldQuantity` so a sold-out test sale is marked
+      `SOLD` instead of staying live
 
 ## Prioritized Pre-Live Roadmap
 

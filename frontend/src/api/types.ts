@@ -1741,6 +1741,17 @@ export interface DispatchPickResponse {
 /** Which marketplace the parcel was sold on. */
 export type DispatchChannel = "EBAY" | "VINTED";
 
+/**
+ * The four stages a parcel moves through, derived from its stamps (never a stored column).
+ *
+ * `OPEN` → `PICKED` → `PACKED` → `DISPATCHED`; every stage is a timestamp, so the row stays on
+ * screen from one stage to the next and can always be walked back.
+ */
+export type DispatchStage = "OPEN" | "PICKED" | "PACKED" | "DISPATCHED";
+
+/** The stage tabs: one stage, `ALL` (the whole history) or `ACTIVE` (nothing dispatched yet). */
+export type DispatchStageFilter = DispatchStage | "ALL" | "ACTIVE";
+
 /** One pick row: what to pull, where the shelf is, and the parcel's fulfillment basics. */
 export interface DispatchItem {
   unit_id: number;
@@ -1757,6 +1768,12 @@ export interface DispatchItem {
   available: number;
   ordered_at: string | null;
   picked_at: string | null;
+  /** Stamped when the parcel is boxed. */
+  packed_at: string | null;
+  /** Stamped when the parcel left — by the operator, or by the eBay orders feed (`FULFILLED`). */
+  dispatched_at: string | null;
+  /** Where the row is right now, derived from the three stamps. */
+  stage: DispatchStage;
   /** The product's primary photo, else the Vinted item's own thumbnail. */
   thumbnail_url: string | null;
   buyer_name: string | null;
@@ -1793,7 +1810,7 @@ export interface DispatchQueue {
   orders: number;
   /** Open rows the shelf cannot cover (`available < to_pick`). */
   short: number;
-  /** Returned rows already picked (only with `include_picked=true`). */
+  /** Returned rows already picked (the PICKED / PACKED / DISPATCHED stages). */
   picked: number;
   /** Returned rows per channel. */
   by_channel: Partial<Record<DispatchChannel, number>>;
@@ -1815,6 +1832,20 @@ export interface DispatchPickResult {
 export interface DispatchUnpickResult {
   item: DispatchItem;
   already_open: boolean;
+  remaining: number;
+}
+
+/**
+ * `POST /dispatch/{unit_id}/{pack,unpack,dispatch,undispatch}` — one shape for all four.
+ *
+ * `already` is the idempotence flag (a double tap, or an undo of something never done);
+ * `stage` is the row's stage after the call and `remaining` counts unpicked rows on both
+ * channels. Every one of these routes is a local write: 0 network calls, stock never moves.
+ */
+export interface DispatchStageResult {
+  item: DispatchItem;
+  already: boolean;
+  stage: DispatchStage;
   remaining: number;
 }
 

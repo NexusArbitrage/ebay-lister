@@ -741,16 +741,19 @@ def _apply_product(
 ) -> _Applied:
     """Write one product's eBay state onto ``products`` and its ``product_listings`` row."""
     offer = _primary_offer(product_offers, product)
-    ebay_quantity = inventory.availability_quantity(item)
+    ebay_quantity = _ebay_quantity(item, offer)
     ebay_price_cents, ebay_currency = _offer_price(offer)
     raw_offer_status = _raw_offer_status(offer)
     ebay_listing_status = _offer_listing_status(offer)
     status = _offer_status(offer)
     offer_id = _offer_id(offer) or str(product.ebay_offer_id or "").strip()
     listing_id = _listing_id(offer)
+    # The orders feed is windowed, so a sale can predate it; the listing's own ``soldQuantity``
+    # still counts it. The larger of the two keeps both signals honest without double counting.
+    sold_count = max(units_sold, inventory.offer_listing_sold_quantity(offer) or 0)
     # eBay keeps the offer published while the count reaches zero, so "published at 0 units
     # after some sold" is the one shape that is really a SOLD listing.
-    sold_out = status is OfferStatus.PUBLISHED and ebay_quantity == 0 and units_sold > 0
+    sold_out = status is OfferStatus.PUBLISHED and ebay_quantity == 0 and sold_count > 0
     # A product we believed was live, which eBay now knows nothing about: worth reporting,
     # but never a reason to abort the run or to blank the stored numbers.
     missing = offer is None and item is None and not sync_error and _claims_ebay_presence(product)
@@ -854,8 +857,8 @@ def _apply_product(
         final_status = OfferStatus.SOLD if sold_out else status
         if final_status is not None:
             listing.offer_status = final_status
-        if units_sold > 0:
-            listing.quantity_sold = max(int(listing.quantity_sold or 0), units_sold)
+        if sold_count > 0:
+            listing.quantity_sold = max(int(listing.quantity_sold or 0), sold_count)
             listing.sold_at = listing.sold_at or now
         if offer is not None:
             listing.raw = offer
@@ -1431,6 +1434,22 @@ def _offer_listing_status(offer: dict[str, Any] | None) -> str:
         if nested:
             return nested
     return str(offer.get("listingStatus") or "").strip().upper()
+
+
+def _ebay_quantity(item: dict[str, Any] | None, offer: dict[str, Any] | None) -> int | None:
+    """Units eBay says are left for one SKU: the item's availability block, else the offer's.
+
+    ``GET /sell/inventory/v1/inventory_item`` is the documented source
+    (``availability.shipToLocationAvailability.quantity``), but the collection a catalogue sync
+    walks has been observed without that block — which used to leave every sold-out test sale
+    looking live, because ``None`` is not ``0``. The offer the same run already looked up
+    carries ``availableQuantity``, so it is the fallback that costs nothing; both missing still
+    means "eBay told us nothing" and nothing is written.
+    """
+    quantity = inventory.availability_quantity(item)
+    if quantity is not None:
+        return quantity
+    return inventory.offer_available_quantity(offer)
 
 
 def _offer_price(offer: dict[str, Any] | None) -> tuple[int | None, str]:

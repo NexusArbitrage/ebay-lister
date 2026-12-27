@@ -1661,6 +1661,157 @@ def test_ebay_category_conditions_0021_migration_round_trips(tmp_path) -> None:
     assert "ebay_category_conditions" in tables
 
 
+def test_prompt_v3_guardrails_0022_merges_idempotently_and_downgrades_narrowly(tmp_path) -> None:
+    """``0022`` adds both flags without clobbering a custom document or explicit ``false``."""
+    import json
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "prompt_v3.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    local = create_engine(f"sqlite:///{db_path}")
+
+    def read_doc() -> dict | None:
+        with local.connect() as connection:
+            row = connection.execute(
+                text("SELECT value FROM app_settings WHERE key = 'listing.seo_rules'")
+            ).first()
+        if row is None:
+            return None
+        return json.loads(row[0]) if isinstance(row[0], str) else row[0]
+
+    try:
+        command.upgrade(config, "0021")
+        custom = {
+            "title_max_chars": 70,
+            "seo_optimize": True,
+            "forbid_server_ram_contradictions": False,
+            "custom_rule": "keep-me",
+        }
+        with local.begin() as connection:
+            connection.execute(
+                text("UPDATE app_settings SET value = :value WHERE key = 'listing.seo_rules'"),
+                {"value": json.dumps(custom)},
+            )
+
+        command.upgrade(config, "head")
+        merged = read_doc()
+        assert merged is not None
+        assert merged["forbid_accessory_title_mentions"] is True
+        assert merged["forbid_server_ram_contradictions"] is False
+        assert merged["title_max_chars"] == 70
+        assert merged["custom_rule"] == "keep-me"
+
+        command.upgrade(config, "head")
+        assert read_doc() == merged  # idempotent
+
+        command.downgrade(config, "0021")
+        downgraded = read_doc()
+        assert downgraded is not None
+        assert "forbid_accessory_title_mentions" not in downgraded
+        assert "forbid_server_ram_contradictions" not in downgraded
+        assert downgraded["title_max_chars"] == 70
+        assert downgraded["custom_rule"] == "keep-me"
+
+        command.upgrade(config, "head")
+        remerged = read_doc()
+        assert remerged is not None
+        assert remerged["forbid_accessory_title_mentions"] is True
+        assert remerged["forbid_server_ram_contradictions"] is True
+        assert remerged["custom_rule"] == "keep-me"
+
+        command.downgrade(config, "0021")
+        with local.begin() as connection:
+            connection.execute(
+                text("UPDATE app_settings SET value = 'not-json' WHERE key = 'listing.seo_rules'")
+            )
+        command.upgrade(config, "head")
+        repaired = read_doc()
+        assert repaired is not None
+        assert repaired["forbid_accessory_title_mentions"] is True
+        assert repaired["forbid_server_ram_contradictions"] is True
+        assert "custom_rule" not in repaired
+
+        command.downgrade(config, "0021")
+        with local.begin() as connection:
+            connection.execute(text("DELETE FROM app_settings WHERE key = 'listing.seo_rules'"))
+        command.upgrade(config, "head")
+        restored = read_doc()
+        assert restored is not None
+        assert restored["forbid_accessory_title_mentions"] is True
+        assert restored["forbid_server_ram_contradictions"] is True
+    finally:
+        local.dispose()
+
+
+def test_dispatch_stages_0023_adds_and_drops_its_columns(tmp_path) -> None:
+    """``0023`` adds the pack/dispatch stamps and carrier details, and downgrades cleanly."""
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "dispatch_stages.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    def describe() -> tuple[set[str], set[str], set[str]]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                indexes = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                    )
+                }
+                columns = {
+                    row[1]
+                    for row in connection.exec_driver_sql("PRAGMA table_info(dispatch_units)")
+                }
+                table_sql = str(
+                    connection.exec_driver_sql(
+                        "SELECT sql FROM sqlite_master "
+                        "WHERE type='table' AND name='dispatch_units'"
+                    ).scalar_one()
+                )
+        finally:
+            local.dispose()
+        return indexes, columns, table_sql
+
+    command.upgrade(config, "head")
+    indexes, columns, table_sql = describe()
+    assert {"packed_at", "dispatched_at", "carrier_name", "tracking_code"} <= columns
+    assert "ix_dispatch_units_channel_dispatched" in indexes
+    # The 0020 constraints survive: plain ADD COLUMN never rebuilds the table.
+    assert "ck_dispatch_units_channel" in table_sql
+    assert "ck_dispatch_units_quantity_positive" in table_sql
+    assert "uq_dispatch_units_channel_order_sku" in table_sql
+
+    command.downgrade(config, "0022")
+    indexes, columns, table_sql = describe()
+    assert not ({"packed_at", "dispatched_at", "carrier_name", "tracking_code"} & columns)
+    assert "ix_dispatch_units_channel_dispatched" not in indexes
+    assert "ix_dispatch_units_channel_picked" in indexes
+    assert "ck_dispatch_units_channel" in table_sql
+    # The pick history is not part of this revision.
+    assert "picked_at" in columns
+
+    command.upgrade(config, "head")
+    indexes, columns, _table_sql = describe()
+    assert "dispatched_at" in columns
+    assert "ix_dispatch_units_channel_dispatched" in indexes
+
+
 def test_ebay_category_conditions_0021_guards_uniqueness_and_positive_ids(engine) -> None:
     """The unique key stops a duplicate grade and the CHECK stops a non-positive id."""
     insert = text(

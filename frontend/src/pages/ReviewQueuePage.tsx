@@ -200,7 +200,14 @@ export function ReviewQueuePage() {
   const [notesSaving, setNotesSaving] = useState(false);
   /** Product id whose notes-only save just succeeded (drives the subtle "Saved" hint). */
   const [notesSavedFor, setNotesSavedFor] = useState<number | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNoticeState] = useState<{
+    tone: "success" | "warn";
+    text: string;
+  } | null>(null);
+  /** Default every existing notice to success; batch publish opts into amber explicitly. */
+  const setNotice = useCallback((text: string | null) => {
+    setNoticeState(text === null ? null : { tone: "success", text });
+  }, []);
   const [error, setError] = useState<string | null>(null);
   /** Non-fatal warnings from the last generation/category pass (eBay unreachable, …). */
   const [warnings, setWarnings] = useState<string[]>([]);
@@ -1053,11 +1060,17 @@ export function ReviewQueuePage() {
           title: `${dryRun ? "Dry run" : "Publish run"} #${finished.id} — ${finished.status}`,
           result,
         });
-        setNotice(
-          `Run #${finished.id}: ${finished.actual_ebay_calls}/${finished.estimated_ebay_calls} ` +
+        const hasIssues =
+          finished.status === "COMPLETED_WITH_ERRORS" ||
+          result.failed > 0 ||
+          result.skipped > 0;
+        setNoticeState({
+          tone: hasIssues ? "warn" : "success",
+          text:
+            `Run #${finished.id}: ${finished.actual_ebay_calls}/${finished.estimated_ebay_calls} ` +
             `eBay calls, ${result.succeeded} succeeded, ${result.skipped} skipped, ` +
             `${result.failed} failed.`,
-        );
+        });
         await refreshList();
         reloadDetail();
       } catch (caught) {
@@ -1121,7 +1134,7 @@ export function ReviewQueuePage() {
       />
 
       {error ? <Callout tone="error">{error}</Callout> : null}
-      {notice ? <Callout tone="success">{notice}</Callout> : null}
+      {notice ? <Callout tone={notice.tone}>{notice.text}</Callout> : null}
       {warnings.length > 0 ? (
         <WarningsBanner warnings={warnings} onDismiss={() => setWarnings([])} />
       ) : null}
@@ -1338,11 +1351,19 @@ function WarningsBanner({
   );
 }
 
-function Callout({ tone, children }: { tone: "error" | "success"; children: string }) {
+function Callout({
+  tone,
+  children,
+}: {
+  tone: "error" | "success" | "warn";
+  children: string;
+}) {
   const styles =
     tone === "error"
       ? "border-rose-200 bg-rose-50 text-rose-700"
-      : "border-emerald-200 bg-emerald-50 text-emerald-700";
+      : tone === "warn"
+        ? "border-amber-200 bg-amber-50 text-amber-800"
+        : "border-emerald-200 bg-emerald-50 text-emerald-700";
   return (
     <div role="status" className={`mb-4 rounded-lg border px-3 py-2 text-sm ${styles}`}>
       {children}

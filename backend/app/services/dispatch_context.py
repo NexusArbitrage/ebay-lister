@@ -6,12 +6,14 @@ The pick list itself is :mod:`app.services.dispatch_service`; this module joins 
 * ``thumbnail_url`` — the product's primary photo (same URL the review editor shows), falling
   back to the Vinted item's own thumbnail when the product has no photos;
 * ``buyer_name`` / ``account_login`` / ``shipping_deadline_date`` / ``carrier_name`` /
-  ``tracking_code`` / ``shipping_label_url`` — read straight off the local Vinted mirror.
+  ``tracking_code`` / ``shipping_label_url`` — read straight off the local Vinted mirror;
+* for **eBay** rows, ``carrier_name`` / ``tracking_code`` come from the ``dispatch_units`` row
+  itself: the inventory sync stamps them from the shipment the orders feed reported when eBay
+  marked the parcel fulfilled (migration 0023). There is still no eBay buyer mirror, so
+  ``buyer_name`` / ``account_login`` / the label stay ``None`` on that channel.
 
-There is deliberately no eBay equivalent for the shipping fields: the eBay side has no local
-orders mirror (the feed is read during a sync and not stored), so an eBay row carries
-``None`` there. Nothing here calls Dotb, eBay or Xero, and **nothing here reads a money
-column**: the queue is a staff surface, not a finances one.
+Nothing here calls Dotb, eBay or Xero, and **nothing here reads a money column**: the queue is a
+staff surface, not a finances one.
 """
 
 from __future__ import annotations
@@ -66,19 +68,29 @@ def load(db: Session, rows: Iterable[PickRow]) -> dict[int, RowContext]:
         unit = row.unit
         thumbnail = thumbnails.get(int(unit.product_id))
         if row.channel != VINTED_CHANNEL:
-            contexts[int(unit.id)] = RowContext(thumbnail_url=thumbnail)
+            # An eBay row has no mirror to join: what the orders feed said about the shipment
+            # lives on the pick row itself (carrier / tracking, migration 0023).
+            contexts[int(unit.id)] = RowContext(
+                thumbnail_url=thumbnail,
+                carrier_name=unit.carrier_name,
+                tracking_code=unit.tracking_code,
+            )
             continue
         order = orders.get(row.order_ref)
         if order is None:
-            contexts[int(unit.id)] = RowContext(thumbnail_url=thumbnail)
+            contexts[int(unit.id)] = RowContext(
+                thumbnail_url=thumbnail,
+                carrier_name=unit.carrier_name,
+                tracking_code=unit.tracking_code,
+            )
             continue
         contexts[int(unit.id)] = RowContext(
             thumbnail_url=thumbnail or _item_thumbnail(order, row),
             buyer_name=order.buyer_name,
             account_login=order.account_login,
             shipping_deadline_date=order.shipping_deadline_date,
-            carrier_name=order.carrier_name,
-            tracking_code=order.tracking_code,
+            carrier_name=order.carrier_name or unit.carrier_name,
+            tracking_code=order.tracking_code or unit.tracking_code,
             shipping_label_url=order.shipping_label_url,
         )
     return contexts

@@ -26,6 +26,7 @@ from app.services.listing_rules import (
     DEFAULT_TITLE_MAX_CHARS,
     SEO_RULES_KEY,
     effective_banned_words,
+    is_accessory_category,
     normalise_seo_rules,
     sanitize_listing_copy,
 )
@@ -39,7 +40,7 @@ from app.services.vision.base import (
 
 #: Version stamped on ``ai_generations.prompt_version``; bump when the contract changes
 #: (it is part of the input hash, so a bump invalidates every cached draft).
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 
 #: Caps for the rendered aspect block: a large category publishes 60+ aspects, and pasting all
 #: of them (with every allowed value) would cost more prompt tokens than the photos.
@@ -65,6 +66,16 @@ Rules that always apply:
 - Write in British English (colour, centre, grey, aluminium, jewellery, organise).
 - A QR label in a photo identifies the item's SKU; a label shot is not a product photo and
   must never be described as one.
+- A memory module's physical label decides its form factor. Decode it before naming or
+  classifying the item: -R / trailing R = ECC Registered RDIMM; -L / trailing L = LRDIMM;
+  -E / trailing E = ECC Unbuffered UDIMM; -U / trailing U = Non-ECC Desktop UDIMM; -S /
+  trailing S (or about 68 mm) = Laptop SO-DIMM; 1Rx4 / 2Rx4 / x4 = server-only. Full-length
+  server modules (about 133 mm, 240/288-pin) are never Laptop SO-DIMM or consumer Desktop
+  DIMM; describe them as ECC Registered RDIMM/LRDIMM, include the exact PC*-*R / PC*-*L
+  code and the term "Server Memory".
+- Titles name only the primary item. Never append accessory clauses such as "with mount",
+  "and charger", "plus cable" or "with case" (eBay error 25019) unless the item itself is
+  the accessory; a remote control that is part of the product name is fine.
 - Describe what a buyer needs to decide: what it is, what it fits, the visible features,
   the material and colour, and anything included.
 - Return exactly one JSON object that matches the response schema. No markdown fences, no
@@ -84,14 +95,22 @@ How to write it:
 1. Study every photo first: identify the item, its visible features, the material and
    colours, any label, tag, part number or stamp, and any flaw, wear or damage. Then read
    the seller's notes again: a fact only the notes can supply (a measurement, a colourway
-   name, a material, a flaw, a model or product code) belongs in the copy.
+   name, a material, a flaw, a model or product code) belongs in the copy. For a memory
+   module, decode the label before deciding what it is: -R/R = ECC Registered RDIMM, -L/L
+   = LRDIMM, -E/E = ECC Unbuffered UDIMM, -U/U = Non-ECC Desktop UDIMM, -S/S or about
+   68 mm = Laptop SO-DIMM, 1Rx4/2Rx4/x4 = server-only; full-length (about 133 mm,
+   240/288-pin) server RAM is never SO-DIMM or consumer Desktop DIMM.
 2. title: 72-80 characters where the item allows it, and never more than the limit in the
    rules above. Put the words in the order a UK buyer searches them: Brand, Model/Style,
-   Item Type, Department/Fit, Size/Key Spec, Colour/Material/MPN. Use normal sentence case
-   and British English; never ALL CAPS, promotional filler ("L@@K", "must see", "bargain"),
-   symbols or repeated keywords.
+   Item Type, Department/Fit, Size/Key Spec, Colour/Material/MPN. Name only the primary
+   item: never append accessory clauses ("with mount", "and charger", "plus cable", "with
+   case") unless the item itself is the accessory. Use normal sentence case and British
+   English; never ALL CAPS, promotional filler ("L@@K", "must see", "bargain"), symbols or
+   repeated keywords.
 3. description: 120-220 words of plain text in British English. Open with 2-3 sentences
-   saying what the item is, its visible features and what it fits. Follow with 4-7 short
+   saying what the item is, its visible features and what it fits. For server memory use
+   "ECC Registered", "RDIMM" or "LRDIMM", the exact PC*-*R / PC*-*L code and "Server
+   Memory"; never call full-length server RAM Laptop or SO-DIMM. Follow with 4-7 short
    bullet lines, each starting with "- ", covering the details a buyer needs: measurements,
    material, colour, visible flaws, what is included. Lines starting with "- " are plain
    text and welcome; markdown headings (#), bold or italics (** or __), backticks and emoji
@@ -133,7 +152,9 @@ RESPONSE_SCHEMA: dict[str, Any] = {
             "type": "string",
             "description": (
                 "eBay listing title in British English: sentence case, 72-80 characters "
-                "(hard max 80), UK buyer-search word order, no filler or symbols."
+                "(hard max 80), UK buyer-search word order, no filler or symbols. Name only "
+                "the primary item; no accessory mentions (mount, charger, cable, case) "
+                "unless the item itself is the accessory."
             ),
         },
         "description": {
@@ -331,7 +352,9 @@ def render_aspect_fill_prompt(
 # --------------------------------------------------------------------------- #
 # Rule instructions
 # --------------------------------------------------------------------------- #
-def render_rule_instructions(seo_rules: dict[str, Any]) -> str:
+def render_rule_instructions(
+    seo_rules: dict[str, Any], *, category_name: str | None = None
+) -> str:
     """Turn the rule flags into the bullet list embedded in the user prompt."""
     rules = normalise_seo_rules(seo_rules)
     lines = [
@@ -351,6 +374,30 @@ def render_rule_instructions(seo_rules: dict[str, Any]) -> str:
         lines.append(
             "- Packaging: never mention the box, packaging, bag, sleeve, case or manual, and "
             "never promise original packaging."
+        )
+
+    if rules["forbid_accessory_title_mentions"]:
+        if is_accessory_category(category_name):
+            lines.append(
+                "- Accessory title: this is an accessory category, so name the accessory "
+                "itself and never add other bundled accessories."
+            )
+        else:
+            lines.append(
+                "- Accessory-free title: name only the primary item. Never append accessory "
+                'clauses such as "with mount", "and charger", "plus cable" or "with case" '
+                "(eBay error 25019). A remote control that is part of the product name is fine."
+            )
+
+    if rules["forbid_server_ram_contradictions"]:
+        lines.append(
+            "- Server memory: decode the physical label before naming the form factor — -R/R "
+            "= ECC Registered RDIMM, -L/L = LRDIMM, -E/E = ECC Unbuffered UDIMM, -U/U = "
+            "Non-ECC Desktop UDIMM, -S/S or about 68 mm = Laptop SO-DIMM, 1Rx4/2Rx4/x4 = "
+            "server-only. Full-length (about 133 mm, 240/288-pin) server RAM is never Laptop "
+            'SO-DIMM or consumer Desktop DIMM. Use "ECC Registered", "RDIMM" or "LRDIMM", '
+            'the exact PC*-*R / PC*-*L code and "Server Memory"; never call server RAM '
+            "Laptop or SO-DIMM."
         )
 
     if rules["forbid_condition_words_in_description"]:
@@ -470,7 +517,10 @@ def render_prompt(template: PromptTemplateLike | None, context: ListingContext) 
     ``prompt_templates`` table has not been seeded yet.
     """
     rules = normalise_seo_rules(context.seo_rules)
-    instructions = render_rule_instructions(rules)
+    rule_category = context.category_name or (
+        context.category_hints[0] if context.category_hints else None
+    )
+    instructions = render_rule_instructions(rules, category_name=rule_category)
     aspect_block = _aspects_block(context)
 
     system_prompt = (getattr(template, "system_prompt", None) or SYSTEM_PROMPT).strip()
@@ -531,6 +581,7 @@ def enforce_listing_rules(
     *,
     notes: str | None = None,
     previous_code: str | None = None,
+    category_name: str | None = None,
 ) -> VisionResult:
     """Apply the rules that must hold regardless of what the model produced.
 
@@ -539,6 +590,9 @@ def enforce_listing_rules(
       the legal floor (:data:`HARD_BANNED_WORDS`) is always included.
     * condition claims and packaging promises — removed from the description.
     * a Condition/Flaw section — removed unless :func:`notes_report_flaw` is true.
+    * accessory bundle clauses — removed from the title unless the leaf category is the
+      accessory itself.
+    * server-RAM contradictions — corrected from the physical label's form factor when known.
     * ``append_bare_product_code`` — the code ends the description with no label exactly once.
     """
     cleaned = sanitize_listing_copy(
@@ -550,6 +604,7 @@ def enforce_listing_rules(
         notes=notes,
         product_code=product_code,
         previous_code=previous_code,
+        category_name=category_name,
     )
     return VisionResult.model_validate(
         {

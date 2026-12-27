@@ -22,6 +22,9 @@ from app.schemas.common import UtcDatetime
 #: The two sales channels a pick row can come from.
 DispatchChannel = Literal["EBAY", "VINTED"]
 
+#: The four stages a parcel moves through. Derived from the stamps — never a stored column.
+DispatchStage = Literal["OPEN", "PICKED", "PACKED", "DISPATCHED"]
+
 
 class DispatchItemRead(BaseModel):
     """One pick row: what to pull, where the shelf is, and the parcel's fulfillment basics.
@@ -29,7 +32,9 @@ class DispatchItemRead(BaseModel):
     ``available`` is the product's *current* quantity joined at read time (never stored on the
     row), so the queue and the stock table cannot disagree. ``order_ref`` is the channel's own
     order id — an eBay order id or a Dotb order uuid. The fulfillment fields are a read-only
-    local join: an eBay row has no local orders mirror, so they are ``None`` there.
+    local join: an eBay row has no buyer mirror, so ``buyer_name`` stays ``None`` there, while
+    ``carrier_name`` / ``tracking_code`` are filled from the shipment the orders feed reported
+    (0 extra calls) as soon as eBay marks the order fulfilled.
     """
 
     unit_id: int
@@ -47,6 +52,12 @@ class DispatchItemRead(BaseModel):
     available: int = 0
     ordered_at: UtcDatetime | None = None
     picked_at: UtcDatetime | None = None
+    #: Stamped when the parcel is boxed (migration 0023); ``None`` until then.
+    packed_at: UtcDatetime | None = None
+    #: Stamped when the parcel left — by the operator, or by the orders feed (``FULFILLED``).
+    dispatched_at: UtcDatetime | None = None
+    #: Where the row is right now, derived from the three stamps.
+    stage: DispatchStage = "OPEN"
     # --- fulfillment (read-only local join, never money) ------------------ #
     #: The product's primary photo, else the Vinted item's own thumbnail.
     thumbnail_url: str | None = None
@@ -78,25 +89,25 @@ class DispatchUnlinkedRead(BaseModel):
 class DispatchListResponse(BaseModel):
     """``GET /api/v1/dispatch`` — the queue, its header numbers and the unlinked Vinted lanes.
 
-    ``total`` is the rows returned; ``open_total`` is every open row on the requested channels
-    regardless of ``limit`` (the number a "still to pull" badge shows). ``units``/``orders``/
-    ``short``/``picked`` describe the returned rows; ``units``/``orders``/``short`` count open
-    work only, while ``by_channel`` counts every returned row. ``truncated`` is ``True`` when
-    the limit dropped rows.
+    ``total`` is the rows returned; ``open_total`` is every *unpicked* row on the requested
+    channels regardless of ``limit`` or the stage filter (the number a "still to pull" badge
+    shows). ``units``/``orders``/``short`` count unpicked work only, ``picked`` counts the
+    returned rows past ``OPEN`` and ``by_channel`` counts every returned row. ``truncated`` is
+    ``True`` when the limit dropped rows.
     """
 
     items: list[DispatchItemRead] = Field(default_factory=list)
     #: Rows returned (one per order and SKU).
     total: int = 0
-    #: Every open row on the requested channels, capped by nothing.
+    #: Every unpicked row on the requested channels, capped by nothing.
     open_total: int = 0
-    #: Physical units to pull across the open rows returned.
+    #: Physical units to pull across the unpicked rows returned.
     units: int = 0
-    #: Distinct parcels across the open rows returned.
+    #: Distinct parcels across the unpicked rows returned.
     orders: int = 0
-    #: Open rows the shelf cannot cover (``available < to_pick``).
+    #: Unpicked rows the shelf cannot cover (``available < to_pick``).
     short: int = 0
-    #: Returned rows already stamped ``picked_at`` (only with ``include_picked=true``).
+    #: Returned rows already stamped ``picked_at`` (the PICKED / PACKED / DISPATCHED stages).
     picked: int = 0
     #: Returned rows per channel (``{"EBAY": n, "VINTED": m}``).
     by_channel: dict[str, int] = Field(default_factory=dict)
@@ -126,6 +137,24 @@ class DispatchUnpickResponse(BaseModel):
     remaining: int = 0
 
 
+class DispatchStageResponse(BaseModel):
+    """``POST /api/v1/dispatch/{unit_id}/{pack,unpack,dispatch,undispatch}`` — all idempotent.
+
+    One shape for the four stage routes: the row as it now stands (``item.stage`` says which
+    stage), whether this call was a no-op (``already`` — a double tap, or an undo of something
+    that was never done) and how much unpicked work is left across every channel. No money
+    field, like everything else here: these routes only ever stamp timestamps.
+    """
+
+    item: DispatchItemRead
+    #: ``True`` when the stage was already where this call wanted it and nothing was written.
+    already: bool = False
+    #: The row's stage after this call.
+    stage: DispatchStage = "OPEN"
+    #: Unpicked (``OPEN``) rows left across every channel after this call.
+    remaining: int = 0
+
+
 class DispatchVintedRefreshResponse(BaseModel):
     """``POST /api/v1/dispatch/vinted/refresh`` — a local re-derive, **0 Dotb calls**."""
 
@@ -142,6 +171,8 @@ __all__ = [
     "DispatchItemRead",
     "DispatchListResponse",
     "DispatchPickResponse",
+    "DispatchStage",
+    "DispatchStageResponse",
     "DispatchUnlinkedRead",
     "DispatchUnpickResponse",
     "DispatchVintedRefreshResponse",

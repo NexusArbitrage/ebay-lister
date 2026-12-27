@@ -24,6 +24,8 @@ import type {
   DispatchPickResponse,
   DispatchPickResult,
   DispatchQueue,
+  DispatchStageFilter,
+  DispatchStageResult,
   DispatchUnpickResult,
   DispatchVintedRefreshResult,
   FinancesPayoutDetail,
@@ -711,19 +713,20 @@ export const dispatchApi = {
   /** `GET /dispatch` — the queue, its counts and the unlinked Vinted warning lines. */
   list: ({
     channel,
-    includePicked = false,
+    stage = "ACTIVE",
     limit,
     signal,
   }: {
     channel?: DispatchChannel;
-    includePicked?: boolean;
+    /** `ACTIVE` (default) is every parcel not yet dispatched; `ALL` is the whole history. */
+    stage?: DispatchStageFilter;
     limit?: number;
     signal?: AbortSignal;
   } = {}): Promise<DispatchQueue> =>
     request<DispatchQueue>(
       `/dispatch${queryString({
         channel,
-        include_picked: includePicked ? "true" : undefined,
+        stage: stage === "ACTIVE" ? undefined : stage,
         limit,
       })}`,
       { signal },
@@ -736,6 +739,22 @@ export const dispatchApi = {
   /** Undo a mis-tap: put the row back on the list (idempotent, local). */
   unpick: (unitId: number): Promise<DispatchUnpickResult> =>
     request<DispatchUnpickResult>(`/dispatch/${unitId}/unpick`, { method: "POST" }),
+
+  /** Stamp the pack moment; the row stays on screen with its Dispatched action. */
+  pack: (unitId: number): Promise<DispatchStageResult> =>
+    request<DispatchStageResult>(`/dispatch/${unitId}/pack`, { method: "POST" }),
+
+  /** Undo a pack — back to Picked (idempotent, local). */
+  unpack: (unitId: number): Promise<DispatchStageResult> =>
+    request<DispatchStageResult>(`/dispatch/${unitId}/unpack`, { method: "POST" }),
+
+  /** Stamp the dispatch moment — the parcel left (idempotent, local, 0 calls). */
+  dispatchUnit: (unitId: number): Promise<DispatchStageResult> =>
+    request<DispatchStageResult>(`/dispatch/${unitId}/dispatch`, { method: "POST" }),
+
+  /** Undo a dispatch — back to Packed (idempotent, local). */
+  undispatch: (unitId: number): Promise<DispatchStageResult> =>
+    request<DispatchStageResult>(`/dispatch/${unitId}/undispatch`, { method: "POST" }),
 
   /** Re-derive the Vinted pick rows from the local mirror — 0 Dotb calls. */
   refreshVinted: (): Promise<DispatchVintedRefreshResult> =>

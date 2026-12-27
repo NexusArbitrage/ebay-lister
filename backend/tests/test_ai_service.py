@@ -487,6 +487,39 @@ def test_generation_strips_condition_and_packaging_claims(client, inbox: Path) -
     assert "light stain on the cuff" in (outcome.product.description or "")
 
 
+def test_generation_strips_accessory_title_clauses_and_fixes_server_ram_form_factor(
+    client, inbox: Path
+) -> None:
+    seeded = seed_product(client, inbox)
+    provider = FakeVisionProvider(
+        payload={
+            "title": (
+                "Hynix 16GB DDR4 Laptop Memory SO-DIMM with mount and charger black screen"
+            ),
+            "description": "Hynix PC4-3200AA-R ECC Registered RDIMM server memory.",
+            "brand": "Hynix",
+            "item_specifics": [
+                {"name": "Form Factor", "value": "SO-DIMM"},
+                {"name": "Type", "value": "DDR4 SDRAM"},
+            ],
+            "suggested_condition_code": "USED_GOOD",
+            "confidence": 0.8,
+        }
+    )
+
+    outcome = generate(seeded.product_id, provider=provider)
+
+    assert outcome.succeeded is True
+    title = outcome.product.title or ""
+    assert "Laptop" not in title
+    assert "SO-DIMM" not in title
+    assert "mount" not in title.lower()
+    assert "charger" not in title.lower()
+    assert "Server Memory" in title
+    assert "RDIMM" in title
+    assert outcome.product.item_specifics["Form Factor"] == "RDIMM"
+
+
 # --------------------------------------------------------------------------- #
 # Session B: grounded category allocation + same-run aspect/condition fill
 # --------------------------------------------------------------------------- #

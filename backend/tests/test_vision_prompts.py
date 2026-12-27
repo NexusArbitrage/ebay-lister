@@ -13,7 +13,12 @@ from typing import Any
 
 import pytest
 from app.services.listing_rules import (
+    MSG_ACCESSORY_TITLE,
+    MSG_SERVER_RAM_CONTRADICTION,
     apply_uk_spelling,
+    listing_copy_errors,
+    sanitize_listing_copy,
+    strip_accessory_title_mentions,
     strip_markdown_and_emoji,
     tidy_listing_copy,
 )
@@ -91,6 +96,8 @@ def test_rule_instructions_track_the_toggles() -> None:
     assert "at most 80 characters" in default
     assert "- SEO:" in default
     assert "never mention the box" in default
+    assert "Accessory-free title" in default
+    assert "Server memory" in default
     assert "never use rep, reps, replica, replicas" in default
     assert "bare number" in default
 
@@ -102,6 +109,8 @@ def test_rule_instructions_track_the_toggles() -> None:
             "forbid_box_mentions": False,
             "forbid_condition_words_in_description": False,
             "omit_condition_section_unless_flawed": False,
+            "forbid_accessory_title_mentions": False,
+            "forbid_server_ram_contradictions": False,
             "banned_words": [],
             "append_bare_product_code": False,
         }
@@ -111,6 +120,8 @@ def test_rule_instructions_track_the_toggles() -> None:
     assert "never mention the box" not in stripped
     assert "Condition wording" not in stripped
     assert "Condition section" not in stripped
+    assert "Accessory-free title" not in stripped
+    assert "Server memory" not in stripped
     # The hard floor survives even when the stored list is empty.
     assert "never use rep, reps, replica, replicas" in stripped
     assert "bare number" not in stripped
@@ -509,3 +520,168 @@ def test_enforcement_tidies_model_copy_before_the_code_footer() -> None:
     assert "- Clean hem" in cleaned.description
     assert "- No holes" in cleaned.description
     assert cleaned.description.endswith("\n\n774920")
+
+
+# --------------------------------------------------------------------------- #
+# Prompt v3 guardrails
+# --------------------------------------------------------------------------- #
+def test_prompt_v3_carries_ram_label_decoding_and_accessory_free_title_rule() -> None:
+    rendered = render_prompt(None, context(category_hints=()))
+
+    assert PROMPT_VERSION == "v3"
+    assert rendered.prompt_version == "v3"
+    assert "-R / trailing R = ECC Registered RDIMM" in rendered.system_prompt
+    assert "-L / trailing L = LRDIMM" in rendered.system_prompt
+    assert "never SO-DIMM or consumer Desktop DIMM" in rendered.user_prompt
+    assert "never append accessory clauses" in rendered.user_prompt
+    assert "no accessory mentions" in rendered.response_schema["properties"]["title"]["description"]
+    assert "- Accessory-free title:" in rendered.rule_instructions
+    assert "- Server memory:" in rendered.rule_instructions
+
+
+def test_accessory_title_clauses_drop_trailing_descriptors_and_keep_remotes() -> None:
+    assert strip_accessory_title_mentions(
+        "TomTom Via 52 sat nav GPS device with mount and in-car charger black screen"
+    ) == "TomTom Via 52 sat nav GPS device"
+    assert strip_accessory_title_mentions(
+        "Amazon Fire TV Stick streaming media player with remote control and cable black"
+    ) == "Amazon Fire TV Stick streaming media player with remote control"
+    assert strip_accessory_title_mentions("Fire TV with Alexa Voice Remote") == (
+        "Fire TV with Alexa Voice Remote"
+    )
+    # Garment sleeve lengths are not accessory nouns.
+    assert strip_accessory_title_mentions(
+        "Vintage Band Graphic T-Shirt Black Cotton Short Sleeve Tee"
+    ) == "Vintage Band Graphic T-Shirt Black Cotton Short Sleeve Tee"
+
+    draft = result(
+        title="TomTom Via 52 sat nav GPS device with mount and in-car charger black screen"
+    )
+    cleaned = enforce_listing_rules(draft, DEFAULT_SEO_RULES)
+    assert cleaned.title == "TomTom Via 52 sat nav GPS device"
+
+
+def test_accessory_title_rule_exempts_genuine_accessory_leaf_categories() -> None:
+    title = "TomTom Via 52 sat nav GPS device with mount and in-car charger black screen"
+    assert strip_accessory_title_mentions(title, category_name="Chargers & Cradles") == title
+    errors = listing_copy_errors(
+        title=title,
+        description="Black sat nav with a clear screen.",
+        brand=None,
+        item_specifics={},
+        seo_rules=DEFAULT_SEO_RULES,
+        notes=None,
+        category_name="Chargers & Cradles",
+    )
+    assert "title" not in errors
+
+
+def test_accessory_and_server_ram_guardrails_honour_their_toggles() -> None:
+    rules = {
+        **DEFAULT_SEO_RULES,
+        "forbid_accessory_title_mentions": False,
+        "forbid_server_ram_contradictions": False,
+    }
+    title = "TomTom Via 52 sat nav GPS device with mount and in-car charger black screen"
+    errors = listing_copy_errors(
+        title=title,
+        description="Hynix PC4-3200AA-R ECC Registered RDIMM server memory.",
+        brand=None,
+        item_specifics={"Form Factor": "SO-DIMM"},
+        seo_rules=rules,
+        notes=None,
+    )
+    assert errors == {}
+
+    cleaned = sanitize_listing_copy(
+        title="Hynix 16GB DDR4 Laptop Memory SO-DIMM with mount",
+        description="Hynix PC4-3200AA-R ECC Registered RDIMM server memory.",
+        brand=None,
+        item_specifics={"Form Factor": "SO-DIMM"},
+        seo_rules=rules,
+        notes=None,
+        product_code=None,
+    )
+    assert cleaned.title == "Hynix 16GB DDR4 Laptop Memory SO-DIMM with mount"
+    assert cleaned.item_specifics["Form Factor"] == "SO-DIMM"
+
+
+def test_accessory_title_rule_returns_a_field_mapped_error() -> None:
+    errors = listing_copy_errors(
+        title="Amazon Fire TV Stick streaming media player with remote control and cable black",
+        description="Streaming media player with voice remote.",
+        brand=None,
+        item_specifics={},
+        seo_rules=DEFAULT_SEO_RULES,
+        notes=None,
+    )
+    assert MSG_ACCESSORY_TITLE.format(term="cable") in errors["title"]
+
+
+def test_server_ram_requires_a_trailing_jedec_r_or_l_suffix() -> None:
+    laptop_errors = listing_copy_errors(
+        title="Hynix 16GB DDR4 Laptop Memory SO-DIMM",
+        description="Hynix PC3L-12800S 1600MHz laptop memory module.",
+        brand="Hynix",
+        item_specifics={"Form Factor": "SO-DIMM"},
+        seo_rules=DEFAULT_SEO_RULES,
+        notes=None,
+    )
+    assert laptop_errors == {}
+
+    server_errors = listing_copy_errors(
+        title="Hynix 16GB DDR4 Laptop Memory SO-DIMM",
+        description="Hynix PC4-3200AA-R ECC Registered RDIMM server memory.",
+        brand="Hynix",
+        item_specifics={"Form Factor": "SO-DIMM"},
+        seo_rules=DEFAULT_SEO_RULES,
+        notes=None,
+    )
+    assert server_errors["title"] == MSG_SERVER_RAM_CONTRADICTION
+    assert server_errors["item_specifics"] == MSG_SERVER_RAM_CONTRADICTION
+
+
+def test_server_ram_contradictions_are_corrected_from_a_known_label() -> None:
+    draft = result(
+        title="Hynix 16GB DDR4 Laptop Memory SO-DIMM",
+        description="Hynix PC4-3200AA-R ECC Registered RDIMM server memory.",
+        item_specifics=[
+            {"name": "Form Factor", "value": "SO-DIMM"},
+            {"name": "Type", "value": "DDR4 SDRAM"},
+        ],
+    )
+
+    cleaned = enforce_listing_rules(draft, DEFAULT_SEO_RULES)
+
+    assert "Laptop" not in cleaned.title
+    assert "SO-DIMM" not in cleaned.title
+    assert "Server Memory" in cleaned.title
+    assert "RDIMM" in cleaned.title
+    assert cleaned.item_specifics["Form Factor"] == "RDIMM"
+
+
+def test_ambiguous_server_ram_label_is_left_for_validation() -> None:
+    rules = DEFAULT_SEO_RULES
+    errors = listing_copy_errors(
+        title="Hynix 16GB DDR4 Laptop Memory SO-DIMM",
+        description="Hynix 1Rx4 DDR4 memory module.",
+        brand="Hynix",
+        item_specifics={"Form Factor": "SO-DIMM"},
+        seo_rules=rules,
+        notes=None,
+    )
+    assert errors["title"] == MSG_SERVER_RAM_CONTRADICTION
+    assert errors["item_specifics"] == MSG_SERVER_RAM_CONTRADICTION
+
+    cleaned = sanitize_listing_copy(
+        title="Hynix 16GB DDR4 Laptop Memory SO-DIMM",
+        description="Hynix 1Rx4 DDR4 memory module.",
+        brand="Hynix",
+        item_specifics={"Form Factor": "SO-DIMM"},
+        seo_rules=rules,
+        notes=None,
+        product_code=None,
+    )
+    # 1Rx4 is server-only but does not identify RDIMM vs LRDIMM, so sanitising does not guess.
+    assert cleaned.title == "Hynix 16GB DDR4 Laptop Memory SO-DIMM"
+    assert cleaned.item_specifics["Form Factor"] == "SO-DIMM"

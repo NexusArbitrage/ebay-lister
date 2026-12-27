@@ -152,6 +152,7 @@ def validate_for_approval(
         seo_rules=settings_service.seo_rules(db),
         notes=product.notes,
         product_code=product.product_code,
+        category_name=product.category_name,
         require_product_code_footer=True,
     )
     for field, message in copy_errors.items():

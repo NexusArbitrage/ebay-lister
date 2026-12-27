@@ -58,6 +58,18 @@ const ITEM_TONES: Record<string, string> = {
 };
 
 type Busy = "estimate" | "dry" | "live" | "retry" | "refresh" | null;
+type MessageTone = "ok" | "warn" | "error";
+
+/** A run banner is green only when everything asked for succeeded with no skips. */
+function runMessageTone(run: PublishRun): MessageTone {
+  if (run.status === "COMPLETED" && run.counts.failed === 0 && run.counts.skipped === 0) {
+    return "ok";
+  }
+  if (run.status === "COMPLETED" || run.status === "COMPLETED_WITH_ERRORS") {
+    return "warn";
+  }
+  return "error";
+}
 
 function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return error.message;
@@ -239,7 +251,7 @@ export function PublishPage() {
   const [details, setDetails] = useState<Record<number, PublishRunDetail>>({});
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [busy, setBusy] = useState<Busy>(null);
-  const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [message, setMessage] = useState<{ tone: MessageTone; text: string } | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
 
   const reload = useCallback(() => setReloadToken((token) => token + 1), []);
@@ -298,10 +310,7 @@ export function PublishPage() {
       setExpandedId(started.id);
       const finished = await poll(started.id);
       setMessage({
-        tone:
-          finished.status === "COMPLETED" || finished.status === "COMPLETED_WITH_ERRORS"
-            ? "ok"
-            : "error",
+        tone: runMessageTone(finished),
         text:
           `${dryRun ? "Dry run" : "Publish run"} #${finished.id}: ${finished.status} — ` +
           `${finished.actual_ebay_calls}/${finished.estimated_ebay_calls} eBay calls, ` +
@@ -323,7 +332,7 @@ export function PublishPage() {
       setExpandedId(started.id);
       const finished = await poll(started.id);
       setMessage({
-        tone: finished.counts.failed === 0 ? "ok" : "error",
+        tone: runMessageTone(finished),
         text:
           `Retry run #${finished.id}: ${finished.status} — ` +
           `${finished.counts.succeeded} succeeded, ${finished.counts.failed} still failing.`,
@@ -450,7 +459,9 @@ export function PublishPage() {
             className={`mt-3 rounded-lg px-3 py-2 text-xs ${
               message.tone === "ok"
                 ? "bg-emerald-50 text-emerald-700"
-                : "bg-rose-50 text-rose-700"
+                : message.tone === "warn"
+                  ? "bg-amber-50 text-amber-800"
+                  : "bg-rose-50 text-rose-700"
             }`}
           >
             {message.text}

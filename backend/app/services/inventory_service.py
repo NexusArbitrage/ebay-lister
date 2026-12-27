@@ -704,6 +704,8 @@ def update_listing_details(
             item_specifics=content.get("item_specifics", row.product.item_specifics),
             seo_rules=rules,
             notes=row.product.notes,
+            product_code=content.get("product_code", row.product.product_code),
+            category_name=content.get("category_name", row.product.category_name),
         )
         if copy_errors:
             raise ValidationAppError(

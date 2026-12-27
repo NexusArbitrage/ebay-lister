@@ -4,12 +4,15 @@
  * The warehouse screen: one shelf walk across both marketplaces, written by the eBay inventory
  * sync and the Vinted mirror's derivation, read here for **0 network calls**.
  *
- * 1. **Every route is free.** The list, the pick stamp, the unpick undo and `Refresh Vinted`
- *    (a re-derive of the local mirror, never a Dotb sync) are all local SQLite reads/writes.
+ * 1. **Every route is free.** The list, the pick/pack/dispatch stamps, their three undos and
+ *    `Refresh Vinted` (a re-derive of the local mirror, never a Dotb sync) are all local SQLite
+ *    reads/writes.
  * 2. **No money on this screen.** The payload has no price, fee or payout field at all, so a
  *    picker can work the queue without ever having the finances side in front of them.
- * 3. **Picked is a stamp.** Picking never moves stock; the row keeps its history and can be
- *    undone from the `Show picked` toggle (last 7 days) after an accidental tap.
+ * 3. **Every stage is a stamp.** Picking, packing and dispatching never move stock; the row
+ *    stays on the list until it is dispatched, so each tap leaves its next action one click
+ *    away, and every stage has an undo for a mis-tap. A parcel eBay already reports `FULFILLED`
+ *    arrives dispatched, with its carrier and tracking number, at 0 calls.
  * 4. **Unlinked Vinted lines are surfaced.** A Vinted item with no catalogue SKU cannot become a
  *    pick row, so it appears in a warning panel beside the queue instead of being missed.
  */
@@ -18,7 +21,12 @@ import { useEffect, useState } from "react";
 
 import { ApiError } from "../api/client";
 import { dispatchApi } from "../api/endpoints";
-import type { DispatchChannel, DispatchItem, DispatchQueue } from "../api/types";
+import type {
+  DispatchChannel,
+  DispatchItem,
+  DispatchQueue,
+  DispatchStageFilter,
+} from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { DispatchTable } from "../components/dispatch/DispatchTable";
 import { DispatchToolbar } from "../components/dispatch/DispatchToolbar";
@@ -45,7 +53,7 @@ function errorMessage(error: unknown): string {
 
 export function DispatchPage() {
   const [channel, setChannel] = useState<DispatchChannel | "ALL">("ALL");
-  const [includePicked, setIncludePicked] = useState(false);
+  const [stage, setStage] = useState<DispatchStageFilter>("ACTIVE");
   const [queue, setQueue] = useState<DispatchQueue>(EMPTY_QUEUE);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -63,7 +71,7 @@ export function DispatchPage() {
     dispatchApi
       .list({
         channel: channel === "ALL" ? undefined : channel,
-        includePicked,
+        stage,
         signal: controller.signal,
       })
       .then((result) => {
@@ -81,7 +89,7 @@ export function DispatchPage() {
       active = false;
       controller.abort();
     };
-  }, [channel, includePicked, reloadToken]);
+  }, [channel, stage, reloadToken]);
 
   const markPicked = async (row: DispatchItem) => {
     setBusyUnitId(row.unit_id);
@@ -94,7 +102,7 @@ export function DispatchPage() {
           (result.already_picked
             ? `${row.order_ref} was already picked`
             : `Picked ${row.to_pick} × ${row.sku_code} for ${row.order_ref}`) +
-          ` — ${result.remaining} open row(s) left.`,
+          ` — ${result.remaining} open row(s) left, ready to pack.`,
       });
       reload();
     } catch (failure) {
@@ -116,6 +124,84 @@ export function DispatchPage() {
             ? `${row.order_ref} was already on the list`
             : `${row.order_ref} put back on the pick list`) +
           ` — ${result.remaining} open row(s) left.`,
+      });
+      reload();
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusyUnitId(null);
+    }
+  };
+
+  const markPacked = async (row: DispatchItem) => {
+    setBusyUnitId(row.unit_id);
+    setError(null);
+    try {
+      const result = await dispatchApi.pack(row.unit_id);
+      setMessage({
+        tone: "ok",
+        text:
+          (result.already
+            ? `${row.order_ref} was already packed`
+            : `Packed ${row.order_ref} — one click from dispatched`) +
+          ` — ${result.remaining} open row(s) left.`,
+      });
+      reload();
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusyUnitId(null);
+    }
+  };
+
+  const markUnpacked = async (row: DispatchItem) => {
+    setBusyUnitId(row.unit_id);
+    setError(null);
+    try {
+      const result = await dispatchApi.unpack(row.unit_id);
+      setMessage({
+        tone: "ok",
+        text: result.already
+          ? `${row.order_ref} was not packed`
+          : `${row.order_ref} is back at picked — ${result.remaining} open row(s) left.`,
+      });
+      reload();
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusyUnitId(null);
+    }
+  };
+
+  const markDispatched = async (row: DispatchItem) => {
+    setBusyUnitId(row.unit_id);
+    setError(null);
+    try {
+      const result = await dispatchApi.dispatchUnit(row.unit_id);
+      setMessage({
+        tone: "ok",
+        text: result.already
+          ? `${row.order_ref} was already dispatched`
+          : `Dispatched ${row.order_ref} — it left the queue.`,
+      });
+      reload();
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusyUnitId(null);
+    }
+  };
+
+  const markUndispatched = async (row: DispatchItem) => {
+    setBusyUnitId(row.unit_id);
+    setError(null);
+    try {
+      const result = await dispatchApi.undispatch(row.unit_id);
+      setMessage({
+        tone: "ok",
+        text: result.already
+          ? `${row.order_ref} was not dispatched`
+          : `${row.order_ref} is back on the work list — ${result.remaining} open row(s) left.`,
       });
       reload();
     } catch (failure) {
@@ -152,15 +238,15 @@ export function DispatchPage() {
     <>
       <PageHeader
         title="Dispatch"
-        subtitle="One pick list across eBay and Vinted. Every row is written locally by the eBay inventory sync or the Vinted mirror, so opening this page, ticking a pick and undoing it cost nothing — nothing here talks to eBay, Dotb or Xero."
+        subtitle="One pick list across eBay and Vinted. Every row is written locally by the eBay inventory sync or the Vinted mirror, so opening this page, stamping a pick, pack or dispatch and undoing it cost nothing — nothing here talks to eBay, Dotb or Xero."
         badge="Pick list"
       />
 
       <DispatchToolbar
         channel={channel}
         onChannelChange={setChannel}
-        includePicked={includePicked}
-        onIncludePickedChange={setIncludePicked}
+        stage={stage}
+        onStageChange={setStage}
         queue={queue}
         loading={loading}
         refreshing={refreshing}
@@ -199,6 +285,10 @@ export function DispatchPage() {
         busyUnitId={busyUnitId}
         onPick={(row) => void markPicked(row)}
         onUnpick={(row) => void markUnpicked(row)}
+        onPack={(row) => void markPacked(row)}
+        onUnpack={(row) => void markUnpacked(row)}
+        onDispatch={(row) => void markDispatched(row)}
+        onUndispatch={(row) => void markUndispatched(row)}
       />
 
       <UnlinkedVintedPanel

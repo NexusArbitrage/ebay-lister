@@ -452,6 +452,25 @@ def test_manual_copy_guardrails_return_field_mapped_errors(client, inbox: Path) 
     seeded = make_product(client, inbox)
     cases = [
         ({"title": "Replica Band Tee"}, "title", "Replica"),
+        (
+            {
+                "title": (
+                    "TomTom Via 52 sat nav GPS device with mount and in-car charger black screen"
+                )
+            },
+            "title",
+            "mount",
+        ),
+        (
+            {
+                "title": (
+                    "Amazon Fire TV Stick streaming media player with remote control and "
+                    "cable black"
+                )
+            },
+            "title",
+            "cable",
+        ),
         ({"description": "Good condition throughout."}, "description", "Good condition"),
         ({"description": "Comes with the original box."}, "description", "box"),
         (
@@ -473,6 +492,39 @@ def test_manual_copy_guardrails_return_field_mapped_errors(client, inbox: Path) 
     body = detail(client, seeded.product_id)
     assert body["title"] == "Vintage 1994 Band Graphic T-Shirt"
     assert "Black cotton band tee" in body["description"]
+
+
+def test_manual_server_ram_contradictions_are_field_mapped(client, inbox: Path) -> None:
+    seeded = make_product(client, inbox)
+
+    response = client.patch(
+        f"{PRODUCTS}/{seeded.product_id}",
+        json={
+            "title": "Hynix 16GB DDR4 Laptop Memory SO-DIMM",
+            "description": "Hynix PC4-3200AA-R ECC Registered RDIMM server memory.",
+            "item_specifics": {"Form Factor": "SO-DIMM", "Type": "DDR4 SDRAM"},
+        },
+    )
+
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "LISTING_COPY_INVALID"
+    fields = error["details"]["fields"]
+    assert fields["title"] == listing_rules.MSG_SERVER_RAM_CONTRADICTION
+    assert fields["item_specifics"] == listing_rules.MSG_SERVER_RAM_CONTRADICTION
+    stored = detail(client, seeded.product_id)
+    assert stored["title"] == "Vintage 1994 Band Graphic T-Shirt"
+
+
+def test_accessory_title_is_allowed_in_an_accessory_category(client, inbox: Path) -> None:
+    seeded = make_product(
+        client,
+        inbox,
+        title="Phone Charger",
+        description="Mains charger with a coiled cable.",
+        patch={"category_name": "Chargers & Cradles"},
+    )
+    assert detail(client, seeded.product_id)["title"] == "Phone Charger"
 
 
 def test_non_copy_edits_do_not_demand_a_description(client, inbox: Path) -> None:

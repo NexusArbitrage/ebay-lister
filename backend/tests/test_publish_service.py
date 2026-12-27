@@ -481,6 +481,7 @@ def test_a_rejected_offer_batch_stores_ebays_reason_and_keeps_the_ledger_honest(
             assert error["inputRefIds"] == ["currency"]
             assert error["parameters"] == [{"name": "paramPath", "value": "USD"}]
             assert item.ebay_http_status == 400
+            assert item.finished_at is not None
 
     assert fake.count(INVENTORY_PATH) == 1
     assert fake.count(OFFER_PATH) == 1
@@ -780,6 +781,7 @@ def test_a_retry_refreshes_the_offer_a_failed_publish_already_created(
         item = publisher.list_items(db, run_id)[0]
         assert item.stage is PublishStage.PUBLISH
         assert item.status is PublishItemStatus.FAILED
+        assert item.finished_at is not None
         # Saved before the publish stage ran, so the retry can find it again.
         assert item.offer_id == offer_id
 

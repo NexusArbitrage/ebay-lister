@@ -1335,10 +1335,13 @@ def _record_result(item: PublishItem, result: BulkItemResult | None, stage: Publ
                 "message": "eBay did not return a result for this product.",
             }
         ]
+        item.finished_at = utcnow()
         return
     item.ebay_http_status = result.status_code
     item.ebay_errors = [dict(error) for error in result.errors] or None
     item.status = PublishItemStatus.SUCCESS if result.ok else PublishItemStatus.FAILED
+    if not result.ok:
+        item.finished_at = utcnow()
 
 
 def _fail_item(

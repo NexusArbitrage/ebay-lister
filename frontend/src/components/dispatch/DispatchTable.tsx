@@ -6,12 +6,17 @@
  * re-sorts, so the paper printout can never disagree with the screen. Each row shows what to
  * pull, which parcel it is for and the fulfillment basics the backend joined locally: the
  * queue carries no price, no fee and no payout anywhere.
+ *
+ * Every row carries one **stage** badge and the button that moves it forward — *Picked* →
+ * *Packed* → *Dispatched* — plus the undo for the stage it is in, because a stage is a stamp
+ * and a mis-tap must always be correctable. A parcel eBay already reports `FULFILLED` arrives
+ * here *Dispatched* with its carrier and tracking number filled in, 0 calls spent.
  */
 
 import { Fragment } from "react";
 
 import { absoluteMediaUrl } from "../../api/endpoints";
-import type { DispatchItem } from "../../api/types";
+import type { DispatchItem, DispatchStage } from "../../api/types";
 
 interface PickGroup {
   key: string;
@@ -66,12 +71,30 @@ const CHANNEL_STYLES: Record<DispatchItem["channel"], string> = {
   VINTED: "bg-teal-50 text-teal-700 ring-teal-100",
 };
 
+const STAGE_LABELS: Record<DispatchStage, string> = {
+  OPEN: "To pick",
+  PICKED: "Picked",
+  PACKED: "Packed",
+  DISPATCHED: "Dispatched",
+};
+
+const STAGE_STYLES: Record<DispatchStage, string> = {
+  OPEN: "bg-slate-100 text-slate-600 ring-slate-200",
+  PICKED: "bg-emerald-50 text-emerald-700 ring-emerald-100",
+  PACKED: "bg-indigo-50 text-indigo-700 ring-indigo-100",
+  DISPATCHED: "bg-slate-800 text-white ring-slate-700",
+};
+
 interface DispatchTableProps {
   items: DispatchItem[];
   loading: boolean;
   busyUnitId: number | null;
   onPick: (row: DispatchItem) => void;
   onUnpick: (row: DispatchItem) => void;
+  onPack: (row: DispatchItem) => void;
+  onUnpack: (row: DispatchItem) => void;
+  onDispatch: (row: DispatchItem) => void;
+  onUndispatch: (row: DispatchItem) => void;
 }
 
 export function DispatchTable({
@@ -80,6 +103,10 @@ export function DispatchTable({
   busyUnitId,
   onPick,
   onUnpick,
+  onPack,
+  onUnpack,
+  onDispatch,
+  onUndispatch,
 }: DispatchTableProps) {
   if (items.length === 0) {
     return (
@@ -87,7 +114,7 @@ export function DispatchTable({
         <p className="px-4 py-6 text-sm text-slate-500">
           {loading
             ? "Loading the pick list…"
-            : "No open picks. Sync eBay from the Inventory page or Vinted from the Vinted page and every sold SKU appears here with its bin."}
+            : "Nothing waiting. Sync eBay from the Inventory page or Vinted from the Vinted page and every sold SKU appears here with its bin; a parcel stays on this list until it is dispatched, and eBay's own tracking marks it dispatched for you."}
         </p>
       </section>
     );
@@ -133,6 +160,10 @@ export function DispatchTable({
                     busy={busyUnitId === row.unit_id}
                     onPick={() => onPick(row)}
                     onUnpick={() => onUnpick(row)}
+                    onPack={() => onPack(row)}
+                    onUnpack={() => onUnpack(row)}
+                    onDispatch={() => onDispatch(row)}
+                    onUndispatch={() => onUndispatch(row)}
                   />
                 ))}
               </Fragment>
@@ -155,9 +186,22 @@ interface DispatchRowProps {
   busy: boolean;
   onPick: () => void;
   onUnpick: () => void;
+  onPack: () => void;
+  onUnpack: () => void;
+  onDispatch: () => void;
+  onUndispatch: () => void;
 }
 
-function DispatchRow({ row, busy, onPick, onUnpick }: DispatchRowProps) {
+function DispatchRow({
+  row,
+  busy,
+  onPick,
+  onUnpick,
+  onPack,
+  onUnpack,
+  onDispatch,
+  onUndispatch,
+}: DispatchRowProps) {
   const picked = row.picked_at !== null;
   const short = !picked && row.available < row.to_pick;
   return (
@@ -187,11 +231,12 @@ function DispatchRow({ row, busy, onPick, onUnpick }: DispatchRowProps) {
               >
                 {CHANNEL_LABELS[row.channel]}
               </span>
-              {picked ? (
-                <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-100">
-                  Picked
-                </span>
-              ) : null}
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ring-1 ring-inset ${STAGE_STYLES[row.stage]}`}
+                title={stageHint(row)}
+              >
+                {STAGE_LABELS[row.stage]}
+              </span>
             </div>
             <p className="mt-0.5 max-w-[180px] truncate font-mono text-[11px] text-slate-600">
               {row.order_ref}
@@ -242,27 +287,88 @@ function DispatchRow({ row, busy, onPick, onUnpick }: DispatchRowProps) {
         {row.available}
       </td>
       <td className="px-3 py-2 text-right" data-print="hide">
-        {picked ? (
-          <button
-            type="button"
-            onClick={onUnpick}
-            disabled={busy}
-            className="rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
-          >
-            {busy ? "Saving…" : "Unpick"}
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={onPick}
-            disabled={busy}
-            className="rounded-md border border-emerald-300 px-2 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
-          >
-            {busy ? "Saving…" : "Picked"}
-          </button>
-        )}
+        <div className="flex flex-wrap items-center justify-end gap-1">
+          {row.stage === "OPEN" ? (
+            <ActionButton tone="advance" busy={busy} busyLabel="Saving…" onClick={onPick}>
+              Picked
+            </ActionButton>
+          ) : null}
+          {row.stage === "PICKED" ? (
+            <>
+              <ActionButton tone="advance" busy={busy} busyLabel="Saving…" onClick={onPack}>
+                Packed
+              </ActionButton>
+              <ActionButton tone="undo" busy={busy} busyLabel="Saving…" onClick={onUnpick}>
+                Unpick
+              </ActionButton>
+            </>
+          ) : null}
+          {row.stage === "PACKED" ? (
+            <>
+              <ActionButton tone="advance" busy={busy} busyLabel="Saving…" onClick={onDispatch}>
+                Dispatched
+              </ActionButton>
+              <ActionButton tone="undo" busy={busy} busyLabel="Saving…" onClick={onUnpack}>
+                Unpack
+              </ActionButton>
+            </>
+          ) : null}
+          {row.stage === "DISPATCHED" ? (
+            <ActionButton tone="undo" busy={busy} busyLabel="Saving…" onClick={onUndispatch}>
+              Undispatch
+            </ActionButton>
+          ) : null}
+        </div>
       </td>
     </tr>
+  );
+}
+
+/** The tooltip on a stage badge: what the row's stamps say, with the moments when known. */
+function stageHint(row: DispatchItem): string {
+  if (row.stage === "DISPATCHED") {
+    const when = formatStamp(row.dispatched_at);
+    return when ? `Dispatched ${when}` : "Dispatched";
+  }
+  if (row.stage === "PACKED") {
+    const when = formatStamp(row.packed_at);
+    return when ? `Packed ${when}` : "Packed, not sent yet";
+  }
+  if (row.stage === "PICKED") {
+    const when = formatStamp(row.picked_at);
+    return when ? `Picked ${when}` : "Picked, not packed yet";
+  }
+  return "Nothing pulled off the shelf yet";
+}
+
+/** `2026-12-10T14:03:00Z` → `10 Dec 14:03`, or `null` when the stamp is missing. */
+function formatStamp(value: string | null): string | null {
+  return value ? formatDateTime(value) : null;
+}
+
+interface ActionButtonProps {
+  tone: "advance" | "undo";
+  busy: boolean;
+  busyLabel: string;
+  onClick: () => void;
+  children: string;
+}
+
+/** One stage button: the advance tone is coloured, the undo is neutral. */
+function ActionButton({ tone, busy, busyLabel, onClick, children }: ActionButtonProps) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={busy}
+      className={`rounded-md border px-2 py-1 text-xs font-medium disabled:opacity-50 ${
+        tone === "advance"
+          ? "border-emerald-300 text-emerald-800 hover:bg-emerald-50"
+          : "border-slate-300 text-slate-700 hover:bg-slate-100"
+      }`}
+    >
+      {busy ? busyLabel : children}
+    </button>
   );
 }
 

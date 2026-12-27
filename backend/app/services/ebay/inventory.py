@@ -122,6 +122,37 @@ def availability_quantity(item: dict[str, Any] | None) -> int | None:
     return _as_non_negative_int(ship_to.get("quantity"))
 
 
+def offer_available_quantity(offer: dict[str, Any] | None) -> int | None:
+    """``Offer.availableQuantity`` — the count eBay keeps on the offer itself, or ``None``.
+
+    ``GET /inventory_item`` is the documented home of
+    ``availability.shipToLocationAvailability.quantity``, but the collection a catalogue sync
+    walks has been observed without that block; the per-SKU offer lookup the same run already
+    paid for carries ``availableQuantity`` (``0`` on a sold-out listing). ``None`` still means
+    "eBay told us nothing" — distinct from ``0``, so a missing count is never written as a zero.
+    """
+    if not isinstance(offer, dict):
+        return None
+    return _as_non_negative_int(offer.get("availableQuantity"))
+
+
+def offer_listing_sold_quantity(offer: dict[str, Any] | None) -> int | None:
+    """``Offer.listing.soldQuantity`` — how many units the published listing has sold.
+
+    eBay keeps a published offer alive at ``availableQuantity: 0`` with
+    ``listing.listingStatus: "OUT_OF_STOCK"`` once its stock sells, and reports the count beside
+    it. The orders feed stays the authority on *which* orders sold (and which came back), but
+    that feed is windowed by ``EBAY_SALES_LOOKBACK_DAYS`` — a sale older than the window is only
+    visible here. ``None`` when eBay omitted the block.
+    """
+    if not isinstance(offer, dict):
+        return None
+    listing = offer.get("listing")
+    if not isinstance(listing, dict):
+        return None
+    return _as_non_negative_int(listing.get("soldQuantity"))
+
+
 def _as_non_negative_int(value: Any) -> int | None:
     try:
         number = int(value)
@@ -138,6 +169,8 @@ __all__ = [
     "availability_quantity",
     "bulk_create_or_replace_inventory_item",
     "bulk_update_price_quantity",
+    "offer_available_quantity",
+    "offer_listing_sold_quantity",
     "create_or_replace_inventory_item",
     "get_inventory_item",
     "iter_inventory_items",

@@ -230,6 +230,7 @@ def build_context(
         seo_rules=seo_rules,
         notes=product.notes,
         product_code=product.product_code,
+        category_name=product.category_name,
         category_hints=(product.category_name,) if product.category_name else (),
         photo_count=len(photos),
         aspect_hints=aspect_hints_for(db, product),
@@ -769,6 +770,7 @@ def generate_for_product(
                 rules,
                 product.product_code,
                 notes=product.notes,
+                category_name=product.category_name,
             )
             apply_result(db, product, cached_result)
             logger.info("Reused generation %s for product %s", cached.id, product.id)
@@ -823,7 +825,11 @@ def generate_for_product(
         )
 
     result = enforce_listing_rules(
-        response.result, rules, product.product_code, notes=product.notes
+        response.result,
+        rules,
+        product.product_code,
+        notes=product.notes,
+        category_name=product.category_name,
     )
     generation.status = AiGenerationStatus.SUCCESS
     generation.raw_response = (response.raw_response or "")[:RAW_RESPONSE_LIMIT]
@@ -932,6 +938,7 @@ def apply_generation(
         settings_service.seo_rules(db),
         product.product_code,
         notes=product.notes,
+        category_name=product.category_name,
     )
     apply_result(db, product, result)
     logger.info("Applied generation %s to product %s", generation_id, product_id)
