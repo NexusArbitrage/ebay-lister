@@ -1,9 +1,9 @@
 # Pre-Live Roadmap — What Ships Before Real Inventory
 
-> **Status:** P1–P9, P2-9, P2-11 and P2-12 are implemented (P2-12 through Phase 2B; its live
-> validation and the listing mirror are still open below). The *Completed Baseline* plus those
-> priorities describe what the code does today, and this file records what remains before live
-> inventory.
+> **Status:** P1–P9, P2-9, P2-11 and P2-12 are implemented (P2-12 through Phase 2B, with its first
+> live Dotb smoke sync verified; the listing mirror and the Vinted → Xero push are still open
+> below). The *Completed Baseline* plus those priorities describe what the code does today, and
+> this file records what remains before live inventory.
 > **Companion docs:** `PLAN.md` is the Phase 1 build plan (source of truth for what was built),
 > `README.md` documents the shipped behaviour, endpoint by endpoint.
 
@@ -236,17 +236,21 @@ are additive. Each priority is independently shippable and independently testabl
       bar, order drawer, bank-CSV import and manual-withdrawal dialogs) and the
       `UnlinkedVintedPanel` on `/dispatch`, and `tests/vinted_factory.py` +
       `test_vinted_{client,mapper,signing,sync,api,invoicing,payouts,dispatch}.py` (165 tests, all
-      offline). **Dormant by default and never yet exercised live:** `DOTB_API_TOKEN` is blank,
-      every write method on the provider raises `VintedWriteDisabledError` before the socket
-      (`VINTED_WRITE_ENABLED=false`, `VINTED_DIRECT_PUBLISH_ENABLED=false`), and the webhook
+      offline). **Dormant for writes, live-verified for reads:** the read path was exercised
+      against the live Dotb API on 2026-12-27 (see the smoke-sync item below), while every write
+      method on the provider still raises `VintedWriteDisabledError` before the socket
+      (`VINTED_WRITE_ENABLED=false`, `VINTED_DIRECT_PUBLISH_ENABLED=false`) and the webhook
       receiver refuses every delivery until `DOTB_WEBHOOK_SECRET` is set.
 
 ## Vinted via Dotb (ROADMAP P2-12) — what is shipped and what is not
 
-The Vinted side is **fixture-tested, not live-tested**: the mapper, the sync, the invoicing and
-the payout ledger are covered by 165 offline tests against `tests/vinted_factory.py`, but no Dotb
-payload has ever reached them and every `vinted_*` table is still empty. Phases 1A–2B are in
-`main`; what follows is the honest list of what is left.
+The Vinted read path is **fixture-tested and now live-tested**: the mapper, the sync, the
+invoicing and the payout ledger are covered by 165 offline tests against
+`tests/vinted_factory.py`, and one real Dotb sync on 2026-12-27 mirrored 5 orders, 5 items and
+3 events through the same code without a single mapper change. Invoicing, credit notes and the
+payout ledger are still unexercised against real money (that run issued 0 invoices —
+`accounting.vinted_invoicing.enabled` and `auto_issue_on_sync` are both off by default). Phases
+1A–2B are in `main`; what follows is the honest list of what is left.
 
 - [x] **Phase 1A — read-only mirror:** accounts, orders, order items and events, one sync path
       (`POST /vinted/sync`), the local `IN_TRANSIT` / `DELIVERED_HOLD` / `CLEARED_AVAILABLE` /
@@ -266,15 +270,39 @@ payload has ever reached them and every `vinted_*` table is still empty. Phases 
       derived from the local mirror (`POST /dispatch/vinted/refresh`, 0 Dotb calls), a catalogue
       SKU join, and the unlinked-items panel for pickable Vinted lines with no shelf position.
 
-Remaining:
+The live-smoke gate is closed; what remains:
 
-- [ ] **First live Dotb smoke sync:** put `DOTB_API_TOKEN` in `backend/.env`, restart the API and
-      run `POST /api/v1/vinted/sync` (accounts → orders → per-order refresh → events), then
-      `POST /api/v1/dispatch/vinted/refresh`. Success means mirrored accounts/orders/items/events
-      land, `GET /vinted/sync/status` reports `configured=true` with the call count, `VINTED`
-      dispatch rows appear for pickable lines, and the unlinked panel lists anything whose SKU has
-      no catalogue product. This is the gate that proves the fixture-shaped mapper survives real
-      Dotb payloads; whatever it rejects gets fixed before any further Vinted work.
+- [x] **First live Dotb smoke sync — verified 2026-12-27.** `DOTB_API_TOKEN` set in
+      `backend/.env`, API restarted, then `POST /api/v1/vinted/sync` (60-day window: accounts →
+      orders → per-order refresh → events); `POST /api/v1/dispatch/vinted/refresh` is the 0-call
+      follow-up and has nothing to write until a SKU links (finding (b) below).
+      `vinted_sync_runs.id = 6` is `MANUAL` / `COMPLETED` with `errors NULL`, 0.5 s and 10 Dotb
+      calls (1 `/accounts`, 1 `/orders`, 5 order refreshes, 1 `/events`, 2 event-driven
+      refreshes): 3 accounts, **5 real orders** (5 created), **5 order items** (7 upserts — the 2
+      `order.created` events re-refresh orders 1 and 2 onto the same rows), **3 events** (2
+      `order.created` + 1 `order.flow` `label_ordered`, all `PROCESSED`, 0 failed),
+      `products_linked = 0`. Mapper fidelity checked field by field against the stored `raw`
+      payloads: every key `map_order` / `map_order_item` reads is present, GBP and VAT land as
+      exact pence (`subtotal "19.00"` → 1900, `subtotal_vat "3.17"` → 317, `shipping "2.29"` →
+      229, `vat_rate "0.2000"`), `item_count` matches the item rows, and the lifecycle is right
+      (`payment_received` / `shipped` → `IN_TRANSIT`; the delivered order → `CLEARED_AVAILABLE`
+      with `estimated_clear_at = delivered_at + 14d`). Every `NULL` column the run left behind
+      (`shipping_label_url`, `dotb_invoice_id`, `note`, `ready_for_pickup_at`, `gross_profit`,
+      `total_cost`, `sku`, `purchase_price`, `supplier_link`) is `null` in Dotb's own payload, so
+      the mapper passed clean and needed no fix.
+      **Two live-payload findings, recorded for the phases below (neither is a mapper bug):**
+      (a) Dotb's `/orders` payload leaves `shipping_label_url` `null` on all 5 orders — even the
+      one whose `flow_events` already carry `label_ordered` at 2026-12-27T23:17:04Z — so a label
+      URL has to come from a dedicated Dotb call, not from the order mapper;
+      (b) existing Vinted listings arrive with `sku: null` on every item, so `products_linked = 0`
+      is correct and **no `VINTED` `dispatch_units` rows can exist yet** — `dispatch._plan` over
+      this data yields 0 pickable units and 2 unlinked lines (the two `payment_received` orders).
+      One of those, the TomTom GO 620, does match catalogue `SKU-0032`, but nothing can set that
+      link: `PATCH /vinted/orders/{order}/items/{item}` only sets `vat_treatment_override`, so a
+      manual **Link to SKU** action is needed before existing listings generate `/dispatch` pick
+      rows.
+      `buyer.email`, `buyer.vinted_id` and `account.has_company` are the only Dotb fields left
+      unmapped; they stay in `raw`.
 - [ ] **Vinted listing mirror (`GET /items`) + cross-channel stock sync / cross-listing:** there is
       no Vinted inventory mirror today — a Vinted sale never decrements `products.quantity`, and
       there is no price/quantity write path back to Dotb. Scope the item mirror, the SKU ↔ `items`

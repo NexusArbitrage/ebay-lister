@@ -326,6 +326,11 @@ def extract_order_id_from_event(payload: Mapping[str, Any] | None) -> str | None
     Dotb documents ``data`` as an open object, so this reads it defensively: ``order_id`` /
     ``dotb_order_id`` first, then a nested ``order.id``, then the bare ``id`` of an
     ``order.*`` event. Anything else returns ``None`` (the event is stored and ignored).
+
+    Live payloads resolve through that last branch: a real ``order.created`` delivery put the
+    whole order object under ``data`` with no ``order_id``, ``dotb_order_id`` or ``order`` key,
+    so the id came from ``data.id`` alone. Keep the ``is_order_event`` branch in any refactor —
+    drop it and every live event reads as "carries no order id" and is stored ``IGNORED``.
     """
     if not isinstance(payload, Mapping):
         return None
@@ -343,6 +348,7 @@ def extract_order_id_from_event(payload: Mapping[str, Any] | None) -> str | None
         if isinstance(value, str) and value.strip():
             return value.strip()
     if is_order_event(event_type):
+        # The live ``order.created`` shape: the whole order object under ``data`` (see docstring).
         value = data.get("id")
         if isinstance(value, str) and value.strip():
             return value.strip()
