@@ -131,6 +131,10 @@ import type {
   VintedBankCsvImportPayload,
   VintedBankCsvImportResult,
   VintedBankCsvPreview,
+  VintedBrandListResponse,
+  VintedCatalogListResponse,
+  VintedCatalogOptionsResponse,
+  VintedColorListResponse,
   VintedEventPage,
   VintedEventStatus,
   VintedInvoice,
@@ -138,6 +142,16 @@ import type {
   VintedInvoiceGenerateRequest,
   VintedInvoiceGenerateResponse,
   VintedInvoiceListResponse,
+  VintedListing,
+  VintedListingCreatePayload,
+  VintedListingDeleteResponse,
+  VintedListingListResponse,
+  VintedListingPreviewResponse,
+  VintedListingPushResponse,
+  VintedListingSettingsResponse,
+  VintedListingSettingsUpdatePayload,
+  VintedListingStatus,
+  VintedListingUpdatePayload,
   VintedMatchPreviewRequest,
   VintedMatchPreviewResponse,
   VintedOrderDetail,
@@ -147,6 +161,8 @@ import type {
   VintedPayout,
   VintedPayoutCreatePayload,
   VintedPayoutPage,
+  VintedSellingAccountListResponse,
+  VintedSellingAccountUpdatePayload,
   VintedSyncRequest,
   VintedSyncResult,
   VintedSyncStatusResponse,
@@ -1176,8 +1192,12 @@ export const xeroApi = {
  * Phase 2A helper (`balance`, `payouts`, `payout`, `matchPreview`, `recordPayout`,
  * `previewBankCsv`, `importBankCsv`, `vatSummary`) are **0 Dotb calls** local reads/writes of
  * SQLite. `sync` is the one route that reads Dotb (accounts, orders, one refresh per
- * new/changed order, events) and reports `dotb_calls`. There is still no write back to Vinted:
- * every write method on the provider refuses while `VINTED_WRITE_ENABLED=false`.
+ * new/changed order, events) and reports `dotb_calls`.
+ *
+ * The Stage 2A helpers at the bottom of this object are the exception to the read-only story:
+ * `pushListing` ("Prepare Dotb draft") creates a Dotb **pending** item plus its photos and
+ * `deleteListing` drops it again. Neither publishes anything, and every write method on the
+ * provider still refuses while `VINTED_WRITE_ENABLED=false`.
  */
 export const vintedApi = {
   /** `GET /vinted/accounts` — mirrored Vinted accounts (0 calls). */
@@ -1385,4 +1405,130 @@ export const vintedApi = {
       `/vinted/vat-summary${queryString({ from, to, currency })}`,
       { signal },
     ),
+
+  // ------------------------------------------------------------------------- //
+  // Stage 2A — the selling-account lock, the listing settings, the drafts and
+  // the taxonomy reads. Everything here is a 0 Dotb call local read/write
+  // except `pushListing` ("Prepare Dotb draft") and `deleteListing` (≤ 1 call).
+  // Stage 2B's `…/schedule` routes are gated and deliberately not exposed.
+  // ------------------------------------------------------------------------- //
+
+  /** `GET /vinted/selling-account` — which account drafts are created on (0 calls). */
+  sellingAccount: (signal?: AbortSignal): Promise<VintedSellingAccountListResponse> =>
+    request<VintedSellingAccountListResponse>("/vinted/selling-account", { signal }),
+
+  /** `PUT /vinted/selling-account` — opt an account in (or out) as the selling one (0 calls). */
+  setSellingAccount: (
+    payload: VintedSellingAccountUpdatePayload,
+  ): Promise<VintedSellingAccountListResponse> =>
+    request<VintedSellingAccountListResponse>("/vinted/selling-account", {
+      method: "PUT",
+      body: payload,
+    }),
+
+  /** `GET /vinted/listing-settings` — the `vinted.listing` document (0 calls). */
+  listingSettings: (signal?: AbortSignal): Promise<VintedListingSettingsResponse> =>
+    request<VintedListingSettingsResponse>("/vinted/listing-settings", { signal }),
+
+  /** `PUT /vinted/listing-settings` — update any subset of the document (0 calls). */
+  updateListingSettings: (
+    payload: VintedListingSettingsUpdatePayload,
+  ): Promise<VintedListingSettingsResponse> =>
+    request<VintedListingSettingsResponse>("/vinted/listing-settings", {
+      method: "PUT",
+      body: payload,
+    }),
+
+  /** `GET /vinted/listings` — one page of drafts with their Dotb status (0 calls). */
+  listings: (
+    {
+      status,
+      productId,
+      q,
+      limit,
+      offset,
+      signal,
+    }: {
+      status?: VintedListingStatus;
+      productId?: number;
+      q?: string;
+      limit?: number;
+      offset?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<VintedListingListResponse> =>
+    request<VintedListingListResponse>(
+      `/vinted/listings${queryString({
+        status,
+        product_id: productId,
+        q,
+        limit,
+        offset,
+      })}`,
+      { signal },
+    ),
+
+  /** `POST /vinted/listings` — create a **local** draft for a product (0 calls). */
+  createListing: (payload: VintedListingCreatePayload): Promise<VintedListing> =>
+    request<VintedListing>("/vinted/listings", { method: "POST", body: payload }),
+
+  /** `GET /vinted/listings/{id}` — one row with its photo state (0 calls). */
+  listing: (listingId: number, signal?: AbortSignal): Promise<VintedListing> =>
+    request<VintedListing>(`/vinted/listings/${listingId}`, { signal }),
+
+  /** `PATCH /vinted/listings/{id}` — edit the local draft (0 calls). */
+  updateListing: (
+    listingId: number,
+    payload: VintedListingUpdatePayload,
+  ): Promise<VintedListing> =>
+    request<VintedListing>(`/vinted/listings/${listingId}`, { method: "PATCH", body: payload }),
+
+  /** `DELETE /vinted/listings/{id}` — the row and its Dotb pending item (≤ 1 call). */
+  deleteListing: (listingId: number): Promise<VintedListingDeleteResponse> =>
+    request<VintedListingDeleteResponse>(`/vinted/listings/${listingId}`, { method: "DELETE" }),
+
+  /** `GET /vinted/listings/{id}/payload` — the exact `POST /items` body (0 calls). */
+  listingPayload: (listingId: number): Promise<VintedListingPreviewResponse> =>
+    request<VintedListingPreviewResponse>(`/vinted/listings/${listingId}/payload`),
+
+  /** `POST /vinted/listings/{id}/push` — "Prepare Dotb draft": a pending item, never a publish. */
+  pushListing: (listingId: number): Promise<VintedListingPushResponse> =>
+    request<VintedListingPushResponse>(`/vinted/listings/${listingId}/push`, {
+      method: "POST",
+      timeoutMs: 120_000,
+    }),
+
+  /** `POST /vinted/listings/{id}/photos` — upload the photos Dotb lacks (1 call each). */
+  uploadListingPhotos: (listingId: number): Promise<VintedListingPushResponse> =>
+    request<VintedListingPushResponse>(`/vinted/listings/${listingId}/photos`, {
+      method: "POST",
+      timeoutMs: 120_000,
+    }),
+
+  /** `GET /vinted/taxonomy/catalogs` — the catalog tree for the country (cached 1 hour). */
+  taxonomyCatalogs: (country?: string, signal?: AbortSignal): Promise<VintedCatalogListResponse> =>
+    request<VintedCatalogListResponse>(`/vinted/taxonomy/catalogs${queryString({ country })}`, {
+      signal,
+    }),
+
+  /** `GET /vinted/taxonomy/catalogs/{id}/options` — conditions, sizes, attributes (cached). */
+  catalogOptions: (
+    catalogId: number,
+    country?: string,
+    signal?: AbortSignal,
+  ): Promise<VintedCatalogOptionsResponse> =>
+    request<VintedCatalogOptionsResponse>(
+      `/vinted/taxonomy/catalogs/${catalogId}/options${queryString({ country })}`,
+      { signal },
+    ),
+
+  /** `GET /vinted/taxonomy/brands?q=` — brand search (cached 1 hour; blank costs nothing). */
+  taxonomyBrands: (q: string, signal?: AbortSignal): Promise<VintedBrandListResponse> =>
+    request<VintedBrandListResponse>(`/vinted/taxonomy/brands${queryString({ q })}`, { signal }),
+
+  /** `GET /vinted/taxonomy/colors` — every Vinted color for the country (cached 1 hour). */
+  taxonomyColors: (country?: string, signal?: AbortSignal): Promise<VintedColorListResponse> =>
+    request<VintedColorListResponse>(`/vinted/taxonomy/colors${queryString({ country })}`, {
+      signal,
+    }),
 };

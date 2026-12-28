@@ -7,11 +7,17 @@
  * stay shown read-only on purpose: nothing writes back to Vinted.
  */
 
-import type { VintedSyncStatusResponse } from "../../api/types";
+import type {
+  VintedSellingAccountListResponse,
+  VintedSyncStatusResponse,
+} from "../../api/types";
 import { LIFECYCLE_LABELS, LIFECYCLE_ORDER, LIFECYCLE_TONES } from "./lifecycleStyles";
+import { SellingAccountPill } from "./SellingAccountLock";
 
 interface VintedSyncBarProps {
   status: VintedSyncStatusResponse | null;
+  /** `GET /vinted/selling-account` as the page fetched it — rendered as one gate pill. */
+  sellingAccount: VintedSellingAccountListResponse | null;
   syncing: boolean;
   onSync: () => void;
 }
@@ -20,7 +26,7 @@ function formatMoment(value: string | null): string {
   return value ? new Date(value).toLocaleString() : "never";
 }
 
-export function VintedSyncBar({ status, syncing, onSync }: VintedSyncBarProps) {
+export function VintedSyncBar({ status, sellingAccount, syncing, onSync }: VintedSyncBarProps) {
   if (status === null) {
     return (
       <div className="mb-4 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
@@ -73,6 +79,7 @@ export function VintedSyncBar({ status, syncing, onSync }: VintedSyncBarProps) {
             >
               {status.invoicing_enabled ? "invoicing on" : "invoicing off"}
             </span>
+            <SellingAccountPill state={sellingAccount} />
           </div>
           <p className="text-[11px] text-slate-500">
             {status.base_url}

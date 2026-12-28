@@ -1,17 +1,19 @@
 /**
- * Vinted — mirrored orders, their money-cycle state, the Dotb sync, the invoices, the
- * cash-basis payouts and the VAT summary (`/vinted`).
+ * Vinted — mirrored orders, their money-cycle state, the Dotb sync, the listing drafts, the
+ * invoices, the cash-basis payouts and the VAT summary (`/vinted`).
  *
  * Call budget is the contract:
  *
- * 1. **Everything on screen is free.** The status strip, the balance KPI bar, the orders
- *    table, the filters, the order drawer, the Payouts tab (record a withdrawal, import a
- *    bank CSV, export a payout) and the VAT tab are local reads/writes of SQLite (0 Dotb
- *    calls).
+ * 1. **Almost everything on screen is free.** The status strip (with the selling-account pill),
+ *    the balance KPI bar, the orders table, the filters, the order drawer, the Listings tab's
+ *    drafts, the Payouts tab (record a withdrawal, import a bank CSV, export a payout) and the
+ *    VAT tab are local reads/writes of SQLite (0 Dotb calls).
  * 2. **Sync is the one button that reads Dotb.** It mirrors accounts, orders, items and events
  *    and reports exactly how many Dotb calls it spent.
  * 3. **Nothing is written to Vinted.** `VINTED_WRITE_ENABLED=false` and
  *    `VINTED_DIRECT_PUBLISH_ENABLED=false`; every write method refuses before the transport.
+ *    Stage 2A's "Prepare Dotb draft" only creates (or refreshes) a Dotb **pending** item — it
+ *    never schedules and never publishes, and the schedule routes are not wired into the UI.
  */
 
 import { useEffect, useState } from "react";
@@ -22,10 +24,12 @@ import type {
   VintedBalanceResponse,
   VintedOrder,
   VintedOrderLifecycle,
+  VintedSellingAccountListResponse,
   VintedSyncStatusResponse,
 } from "../api/types";
 import { EmptyState } from "../components/EmptyState";
 import { PageHeader } from "../components/PageHeader";
+import { ListingsTab } from "../components/vinted/ListingsTab";
 import { PayoutsTab } from "../components/vinted/PayoutsTab";
 import { VatSummaryTab } from "../components/vinted/VatSummaryTab";
 import { VintedKpiBar } from "../components/vinted/VintedKpiBar";
@@ -36,10 +40,11 @@ import { LIFECYCLE_LABELS, LIFECYCLE_ORDER } from "../components/vinted/lifecycl
 
 const PAGE_SIZE = 50;
 
-type Tab = "orders" | "payouts" | "vat";
+type Tab = "orders" | "listings" | "payouts" | "vat";
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "orders", label: "Orders" },
+  { id: "listings", label: "Listings" },
   { id: "payouts", label: "Payouts" },
   { id: "vat", label: "VAT" },
 ];
@@ -52,6 +57,9 @@ function errorMessage(error: unknown): string {
 export function VintedOrdersPage() {
   const [status, setStatus] = useState<VintedSyncStatusResponse | null>(null);
   const [balance, setBalance] = useState<VintedBalanceResponse | null>(null);
+  const [sellingAccount, setSellingAccount] = useState<VintedSellingAccountListResponse | null>(
+    null,
+  );
   const [tab, setTab] = useState<Tab>("orders");
   const [rows, setRows] = useState<VintedOrder[]>([]);
   const [total, setTotal] = useState(0);
@@ -109,6 +117,25 @@ export function VintedOrdersPage() {
   }, [lifecycle, appliedQuery, reloadToken]);
 
   const reload = () => setReloadToken((token) => token + 1);
+
+  // The selling-account lock is a local read (0 Dotb calls). The page keeps the state so the
+  // status strip's pill and the Listings tab's setup banner never disagree.
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    vintedApi
+      .sellingAccount(controller.signal)
+      .then((next) => {
+        if (active) setSellingAccount(next);
+      })
+      .catch(() => {
+        // The lock panel on the Listings tab (and Settings) reports its own failure.
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [reloadToken]);
 
   const syncNow = async () => {
     setSyncing(true);
@@ -176,8 +203,8 @@ export function VintedOrdersPage() {
     <>
       <PageHeader
         title="Vinted"
-        subtitle="Vinted orders mirrored from Dotb through a read-only API link: what is in transit, what is delivered and waiting to clear, and what has cleared. Reading this page spends nothing — only Sync Vinted talks to Dotb."
-        badge="Orders & payouts"
+        subtitle="Vinted orders mirrored from Dotb through a read-only API link: what is in transit, what is delivered and waiting to clear, and what has cleared. The Listings tab writes local drafts and prepares Dotb pending items — never a schedule and never a publish. Reading this page spends nothing — only Sync Vinted talks to Dotb."
+        badge="Orders, drafts & payouts"
         actions={
           <div className="flex items-center gap-2">
             <button
@@ -201,7 +228,12 @@ export function VintedOrdersPage() {
         }
       />
 
-      <VintedSyncBar status={status} syncing={syncing} onSync={() => void syncNow()} />
+      <VintedSyncBar
+        status={status}
+        sellingAccount={sellingAccount}
+        syncing={syncing}
+        onSync={() => void syncNow()}
+      />
 
       <VintedKpiBar balance={balance} />
 
@@ -230,6 +262,22 @@ export function VintedOrdersPage() {
 
       {tab === "payouts" ? <PayoutsTab onChanged={reload} /> : null}
       {tab === "vat" ? <VatSummaryTab /> : null}
+
+      {tab === "listings" ? (
+        status !== null ? (
+          <ListingsTab
+            status={status}
+            sellingAccount={sellingAccount}
+            onSellingAccountChanged={setSellingAccount}
+          />
+        ) : (
+          <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
+            {error
+              ? `The Vinted status could not be read, so the drafts cannot be gated: ${error}`
+              : "Loading the Vinted status…"}
+          </div>
+        )
+      ) : null}
 
       {tab === "orders" ? (
         <>

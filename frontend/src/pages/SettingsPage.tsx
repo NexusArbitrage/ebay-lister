@@ -54,6 +54,7 @@ import {
   POSTAGE_PRESET_OPTIONS,
   formatMoney,
 } from "../components/review/reviewOptions";
+import { SellingAccountLock } from "../components/vinted/SellingAccountLock";
 
 type LoadState =
   | { status: "loading" }
@@ -2167,6 +2168,13 @@ export function SettingsPage() {
             ) : (
               <p className="text-xs text-slate-500">Loading the Vinted invoicing settings…</p>
             )}
+          </Card>
+
+          <Card
+            title="Vinted selling account (lock)"
+            description="Which mirrored Dotb account a Vinted draft is created on. A sync never opts an account in — only the lock below does, and it writes SQLite only (0 Dotb calls). With nothing locked, “Prepare Dotb draft” answers 409 VINTED_SELLING_ACCOUNT_MISSING. Country, currency, photo limit and the publishing window live in the same vinted.listing document; Stage 2B publishing stays gated by VINTED_DIRECT_PUBLISH_ENABLED."
+          >
+            <SellingAccountLock bare />
           </Card>
 
           <Card

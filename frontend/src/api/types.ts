@@ -2862,3 +2862,307 @@ export interface VintedVatSummary {
   uninvoiced_cleared: number;
   currencies_available: string[];
 }
+
+
+/* ------------------------------------------------------------------------- *
+ * Vinted Stage 2A/2B — the listing bridge: local drafts on Dotb pending items
+ *
+ * Every `listings…` route, `listingSettings`, `sellingAccount`, `listingPayload` and every
+ * `taxonomy…` read is a **0 Dotb call** local read/write (the taxonomy reads are cached one
+ * hour). The routes that spend Dotb calls are `pushListing` ("Prepare Dotb draft":
+ * `POST /items` + one `POST /items/{id}/photos` per photo) and `deleteListing` (0 or 1 call).
+ * Nothing here publishes: Stage 2B's schedule routes are gated by
+ * `VINTED_DIRECT_PUBLISH_ENABLED` and are not wired into the UI.
+ * ------------------------------------------------------------------------- */
+
+/** How far one `vinted_listings` row has got towards being live on Vinted. */
+export type VintedListingStatus =
+  | "LOCAL"
+  | "PENDING"
+  | "VINTED_DRAFT"
+  | "SCHEDULED"
+  | "LIVE"
+  | "ENDED"
+  | "FAILED";
+
+/** Where the row came from: created here (`LOCAL`) or read back from Dotb (`MIRROR`). */
+export type VintedListingSource = "LOCAL" | "MIRROR";
+
+/** One local photo and how much of it Dotb has (the photo set there is append-only). */
+export interface VintedListingPhoto {
+  photo_id: number;
+  filename: string;
+  sort_index: number;
+  uploaded: boolean;
+  missing_on_disk: boolean;
+}
+
+/** One catalog attribute's picked option ids — `{"code": "skirt_length", "ids": [392]}`. */
+export interface VintedItemAttribute {
+  code: string;
+  ids: number[];
+}
+
+/** The measured parcel Vinted's shipping limits are checked against. */
+export interface VintedParcelInput {
+  dimensions: Record<string, number>;
+  weight: number;
+}
+
+/** One `vinted_listings` row — the local record of a draft on its way to Vinted. */
+export interface VintedListing {
+  id: number;
+  product_id: number | null;
+  sku_code: string | null;
+  dotb_account_id: string | null;
+  dotb_item_id: string | null;
+  vinted_id: number | null;
+  source: VintedListingSource;
+  status: VintedListingStatus;
+  dotb_item_status: string | null;
+  vinted_status: string | null;
+  title: string | null;
+  description: string | null;
+  price_cents: number | null;
+  currency: string | null;
+  catalog_id: number | null;
+  brand_id: number | null;
+  brand_text: string | null;
+  status_id: number | null;
+  size_id: number | null;
+  package_size_id: number | null;
+  color_ids: number[];
+  item_attributes: VintedItemAttribute[];
+  model: Record<string, unknown> | null;
+  parcel: VintedParcelInput | null;
+  location: string | null;
+  purchase_price_cents: number | null;
+  photos_synced: number;
+  photos_fingerprint: string | null;
+  dotb_photos: Record<string, unknown>[];
+  schedule_id: string | null;
+  schedule_status: string | null;
+  publish_wanted: boolean | null;
+  publish_at: string | null;
+  schedule_finished_at: string | null;
+  schedule_error_code: string | null;
+  schedule_error_detail: string | null;
+  last_error: string | null;
+  attempts: number;
+  created_at: string;
+  updated_at: string;
+  last_synced_at: string;
+  published_at: string | null;
+  /** Filled by the route (never stored): still a Dotb pending item, so still editable. */
+  editable: boolean;
+  /** The ordered photos with their upload state (0 file reads, 0 Dotb calls). */
+  photos: VintedListingPhoto[];
+}
+
+/**
+ * Body for `POST /vinted/listings` — a **local** draft, 0 Dotb calls.
+ *
+ * The UI always sends `product_id`: the title, description, price, sku, brand, currency and
+ * location are prefilled from that product server-side, and the photos are its active ones.
+ */
+export interface VintedListingCreatePayload {
+  product_id: number;
+  sku_code?: string | null;
+  title?: string | null;
+  description?: string | null;
+  price_cents?: number | null;
+  price?: string | null;
+  currency?: string | null;
+  catalog_id?: number | null;
+  brand_id?: number | null;
+  brand_text?: string | null;
+  status_id?: number | null;
+  size_id?: number | null;
+  package_size_id?: number | null;
+  color_ids?: number[];
+  item_attributes?: VintedItemAttribute[];
+  model?: Record<string, unknown> | null;
+  parcel?: VintedParcelInput | null;
+  location?: string | null;
+  purchase_price_cents?: number | null;
+}
+
+/** Body for `PATCH /vinted/listings/{id}` — only the keys sent are changed. */
+export interface VintedListingUpdatePayload {
+  sku_code?: string | null;
+  title?: string | null;
+  description?: string | null;
+  price_cents?: number | null;
+  price?: string | null;
+  currency?: string | null;
+  catalog_id?: number | null;
+  brand_id?: number | null;
+  brand_text?: string | null;
+  status_id?: number | null;
+  size_id?: number | null;
+  package_size_id?: number | null;
+  color_ids?: number[] | null;
+  item_attributes?: VintedItemAttribute[] | null;
+  model?: Record<string, unknown> | null;
+  parcel?: VintedParcelInput | null;
+  location?: string | null;
+  purchase_price_cents?: number | null;
+}
+
+export interface VintedListingListResponse {
+  items: VintedListing[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+/** `GET /vinted/listings/{id}/payload` — the exact body a push would send (0 calls). */
+export interface VintedListingPreviewResponse {
+  listing_id: number;
+  payload: Record<string, unknown>;
+}
+
+/** The result of "Prepare Dotb draft" — a pending item, never a publish. */
+export interface VintedListingPushResponse {
+  listing: VintedListing;
+  dotb_item_id: string | null;
+  created: boolean;
+  photos_uploaded: number;
+  photos_total: number;
+  dotb_calls: number;
+}
+
+/** `DELETE /vinted/listings/{id}` — the row is gone and the pending item with it. */
+export interface VintedListingDeleteResponse {
+  listing_id: number;
+  dotb_item_id: string | null;
+  deleted_on_dotb: boolean;
+  dotb_calls: number;
+}
+
+
+/** An account plus whether it is opted in as a selling account. */
+export interface VintedSellingAccount {
+  dotb_account_id: string;
+  login: string | null;
+  country: string | null;
+  is_selling: boolean;
+  is_default_selling: boolean;
+}
+
+/** `GET /vinted/selling-account` — every account with the lock's current state. */
+export interface VintedSellingAccountListResponse {
+  items: VintedSellingAccount[];
+  configured: boolean;
+  selling_account_id: string | null;
+  country: string;
+  currency: string;
+}
+
+/** `PUT /vinted/selling-account` — opt an account in (or out) as the selling account. */
+export interface VintedSellingAccountUpdatePayload {
+  dotb_account_id: string;
+  is_selling?: boolean;
+  is_default?: boolean;
+}
+
+/** `GET /vinted/listing-settings` — the stored `vinted.listing` document. */
+export interface VintedListingSettingsResponse {
+  document: Record<string, unknown>;
+  max_photos: number;
+  title_max_chars: number;
+  description_max_chars: number;
+  country: string;
+  currency: string;
+}
+
+/** `PUT /vinted/listing-settings` — any subset of the `vinted.listing` keys. */
+export interface VintedListingSettingsUpdatePayload {
+  selling_account_id?: string | null;
+  country?: string | null;
+  currency?: string | null;
+  default_catalog_id?: number | null;
+  default_status_id?: number | null;
+  default_package_size_id?: number | null;
+  max_photos?: number | null;
+  title_max_chars?: number | null;
+  description_max_chars?: number | null;
+  publish_spacing_min_minutes?: number | null;
+  publish_spacing_max_minutes?: number | null;
+  publish_window_start_hour?: number | null;
+  publish_window_end_hour?: number | null;
+  publish_timezone?: string | null;
+  max_publishes_per_day?: number | null;
+  min_lead_minutes?: number | null;
+}
+
+/** One Vinted catalog node (`GET /catalogs`) — the tree arrives nested in `children`. */
+export interface VintedCatalog {
+  id: number;
+  title: string | null;
+  parent_id: number | null;
+  is_root: boolean | null;
+  children: VintedCatalog[];
+}
+
+export interface VintedCatalogListResponse {
+  country: string | null;
+  cached: boolean;
+  items: VintedCatalog[];
+}
+
+/** One pickable option of a catalog list (condition, size, package size, attribute value). */
+export interface VintedCatalogOption {
+  id: number;
+  title: string | null;
+}
+
+export interface VintedPackageSizeOption extends VintedCatalogOption {
+  standard?: boolean;
+}
+
+/** One catalog attribute and its pickable options (`{"code": "skirt_length", …}`). */
+export interface VintedCatalogAttribute {
+  code: string;
+  title: string | null;
+  options: VintedCatalogOption[];
+}
+
+/** `GET /vinted/taxonomy/catalogs/{id}/options` — conditions, sizes, attributes, limits. */
+export interface VintedCatalogOptionsResponse {
+  catalog_id: number;
+  country: string | null;
+  conditions: VintedCatalogOption[];
+  sizes: VintedCatalogOption[];
+  package_sizes: VintedPackageSizeOption[];
+  item_attributes: VintedCatalogAttribute[];
+  parcel_measurements: Record<string, unknown> | null;
+  /** The documented default picks for this catalog (`package_size_id` …). */
+  defaults: Record<string, unknown>;
+}
+
+export interface VintedBrand {
+  id: number;
+  title: string | null;
+}
+
+/** `GET /vinted/taxonomy/brands?q=` — the brand search results (cached one hour). */
+export interface VintedBrandListResponse {
+  q: string;
+  cached: boolean;
+  items: VintedBrand[];
+}
+
+export interface VintedColor {
+  id: number;
+  title: string | null;
+  hex: string | null;
+  code: string | null;
+}
+
+/** `GET /vinted/taxonomy/colors` — every Vinted color for the country (cached one hour). */
+export interface VintedColorListResponse {
+  country: string | null;
+  cached: boolean;
+  items: VintedColor[];
+}
