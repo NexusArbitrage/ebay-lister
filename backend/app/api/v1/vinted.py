@@ -29,8 +29,36 @@ including every Phase 1B invoicing write — makes **0 Dotb calls** and never to
   ``GET /vinted/vat-summary`` (tax-point VAT by rate) and ``GET /vinted/balance`` (the
   per-currency in-transit / delivered-hold / unbatched-cleared buckets).
 
-There is deliberately **no** write route back to Vinted: every write method on the provider
-raises :class:`~app.services.vinted.errors.VintedWriteDisabledError`.
+There is deliberately **no** publish route in Stage 2A — and in Stage 2B the publish is a
+**schedule**, never an immediate one. The Stage 2A listing bridge writes one thing to Dotb: a
+**pending item** (``POST /items``, ``PATCH /items/{id}``, then one ``POST /items/{id}/photos``
+per photo) behind the ``VINTED_WRITE_ENABLED`` gate and the ``items_write`` scope:
+
+* ``GET /vinted/listings``, ``GET /vinted/listings/{id}``, ``GET /vinted/listings/{id}/payload``,
+  ``GET /vinted/listing-settings``, ``GET /vinted/selling-account`` — **0 Dotb calls**;
+* ``POST /vinted/listings``, ``PATCH /vinted/listings/{id}`` — local drafts only, **0 Dotb calls**;
+* ``POST /vinted/listings/{id}/push`` ("Prepare Dotb draft") — ``POST /items`` (or ``PATCH``)
+  plus the photos Dotb does not have yet; the row lands on ``PENDING`` with ``vinted_id`` still
+  ``null``;
+* ``POST /vinted/listings/{id}/photos`` — append the missing photos only (Dotb has no delete
+  route for photos);
+* ``DELETE /vinted/listings/{id}`` — delete the Dotb pending item first, then the row;
+* ``GET /vinted/taxonomy/{catalogs,catalogs/{id}/options,brands,colors}`` — the one-hour
+  in-process cache, so a form costs at most one call per taxonomy route per hour.
+
+**Stage 2B — the paced publish schedule (the only routes that act on Vinted):**
+
+* ``POST /vinted/listings/{id}/schedule`` — ``POST /items/{id}/schedule`` for one item, at a
+  moment the pacer chose (or the ``publish_at`` the owner sent); ``publish: false`` creates the
+  Vinted draft instead;
+* ``DELETE /vinted/listings/{id}/schedule`` — ``DELETE /items/{id}/schedule``: off the queue,
+  the row stays at ``VINTED_DRAFT``;
+* ``POST /vinted/listings/schedule`` — one moment per listing from the pacer, then **one**
+  ``POST /items/schedule`` for the whole batch.
+
+All three need ``VINTED_WRITE_ENABLED`` **and** ``VINTED_DIRECT_PUBLISH_ENABLED`` — a shut gate
+refuses before a socket opens — and each reports ``dotb_calls``. No route publishes instantly
+without a schedule.
 """
 
 from __future__ import annotations
@@ -49,6 +77,7 @@ from app.db.enums import (
     SyncTrigger,
     VintedEventStatus,
     VintedInvoiceDocType,
+    VintedListingStatus,
     VintedOrderLifecycle,
     VintedVatTreatment,
 )
@@ -63,6 +92,15 @@ from app.schemas.vinted import (
     VintedBankCsvPreviewRequest,
     VintedBankCsvPreviewResponse,
     VintedBankCsvPreviewRowRead,
+    VintedBrandListResponse,
+    VintedBrandRead,
+    VintedBulkScheduleRequest,
+    VintedBulkScheduleResponse,
+    VintedCatalogListResponse,
+    VintedCatalogOptionsResponse,
+    VintedCatalogRead,
+    VintedColorListResponse,
+    VintedColorRead,
     VintedEventListResponse,
     VintedEventRead,
     VintedGenerateSkipRead,
@@ -70,6 +108,18 @@ from app.schemas.vinted import (
     VintedInvoiceGenerateResponse,
     VintedInvoiceListResponse,
     VintedInvoiceRead,
+    VintedListingCreateRequest,
+    VintedListingDeleteResponse,
+    VintedListingListResponse,
+    VintedListingPhotoRead,
+    VintedListingPreviewResponse,
+    VintedListingPushResponse,
+    VintedListingRead,
+    VintedListingScheduleRequest,
+    VintedListingScheduleResponse,
+    VintedListingSettingsRead,
+    VintedListingSettingsUpdate,
+    VintedListingUpdateRequest,
     VintedMatchOrderRead,
     VintedOrderDetailResponse,
     VintedOrderItemRead,
@@ -85,6 +135,9 @@ from app.schemas.vinted import (
     VintedPayoutOrderRead,
     VintedPayoutProposalRead,
     VintedPayoutRead,
+    VintedSellingAccountListResponse,
+    VintedSellingAccountRead,
+    VintedSellingAccountUpdate,
     VintedSyncRequest,
     VintedSyncResponse,
     VintedSyncRunRead,
@@ -94,9 +147,14 @@ from app.schemas.vinted import (
     VintedWebhookAck,
 )
 from app.services import vinted_service
-from app.services.vinted import invoicing, payouts, vat_summary
+from app.services.vinted import invoicing, listings, payouts, scheduling, taxonomy, vat_summary
 from app.services.vinted.errors import VintedWebhookNotConfiguredError
 from app.services.vinted.invoice_pdf import invoice_filename, render_invoice_pdf
+from app.services.vinted.listing_mapper import (
+    currency_for_country,
+    default_package_size_id,
+    normalise_country,
+)
 from app.services.vinted.mapper import clean_text, extract_order_id_from_event, parse_datetime
 from app.services.vinted.signing import (
     WEBHOOK_ID_HEADER,
@@ -820,6 +878,510 @@ def export_vinted_payout_csv(payout_id: int, db: DbSession) -> Response:
         headers={
             "Content-Disposition": f'attachment; filename="vinted-payout-{payout_id}.csv"'
         },
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Stage 2A — the listing bridge: local drafts and Dotb pending items
+# --------------------------------------------------------------------------- #
+def _listing_read(db: DbSession, listing: Any) -> VintedListingRead:
+    """One row as the API shows it, with the photo state the editor needs."""
+    document = listings.listing_settings(db)
+    read = VintedListingRead.model_validate(listing)
+    photos = [
+        VintedListingPhotoRead(**row) for row in listings.photo_sources(db, listing, document)
+    ]
+    return read.model_copy(update={"editable": listings.editable(listing), "photos": photos})
+
+
+@router.get(
+    "/vinted/listings",
+    response_model=VintedListingListResponse,
+    summary="Vinted listing drafts and their Dotb status (0 Dotb calls)",
+)
+def list_vinted_listings(
+    db: DbSession,
+    status: str | None = Query(default=None, description="LOCAL, PENDING, VINTED_DRAFT …"),
+    product_id: int | None = Query(default=None),
+    q: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> VintedListingListResponse:
+    """Every row is local: this route never asks Dotb anything."""
+    wanted: VintedListingStatus | None = None
+    if status:
+        try:
+            wanted = VintedListingStatus(status.strip().upper())
+        except ValueError as exc:
+            raise ValidationAppError(f"Unknown Vinted listing status {status!r}.") from exc
+    page = listings.list_listings(
+        db, status=wanted, product_id=product_id, q=q, limit=limit, offset=offset
+    )
+    return VintedListingListResponse(
+        items=[_listing_read(db, row) for row in page.items],
+        total=page.total,
+        limit=page.limit,
+        offset=page.offset,
+    )
+
+
+@router.post(
+    "/vinted/listings",
+    response_model=VintedListingRead,
+    status_code=201,
+    summary="Create a local Vinted draft for a product (0 Dotb calls)",
+    responses={
+        409: {"description": "The product already has a Vinted listing row"},
+        422: {"description": "A field is invalid (title, price, parcel …)"},
+    },
+)
+def create_vinted_listing(
+    payload: VintedListingCreateRequest, db: DbSession, settings: SettingsDep
+) -> VintedListingRead:
+    """A **LOCAL** row — nothing leaves the machine until "Prepare Dotb draft"."""
+    listing = listings.create_listing(
+        db, payload.model_dump(exclude_unset=True), settings=settings
+    )
+    db.commit()
+    db.refresh(listing)
+    return _listing_read(db, listing)
+
+
+@router.get(
+    "/vinted/listings/{listing_id}",
+    response_model=VintedListingRead,
+    summary="One Vinted listing row with its photo state (0 Dotb calls)",
+    responses={404: {"description": "Unknown listing id"}},
+)
+def vinted_listing_detail(listing_id: int, db: DbSession) -> VintedListingRead:
+    return _listing_read(db, listings.get_listing(db, listing_id))
+
+
+@router.patch(
+    "/vinted/listings/{listing_id}",
+    response_model=VintedListingRead,
+    summary="Edit the local draft (0 Dotb calls — the push sends it to Dotb)",
+    responses={
+        404: {"description": "Unknown listing id"},
+        409: {"description": "Already on Vinted, or queued in a publish schedule"},
+        422: {"description": "A field is invalid (title, price, parcel …)"},
+    },
+)
+def update_vinted_listing(
+    listing_id: int,
+    payload: VintedListingUpdateRequest,
+    db: DbSession,
+    settings: SettingsDep,
+) -> VintedListingRead:
+    listing = listings.get_listing(db, listing_id)
+    listings.update_listing(
+        db, listing, payload.model_dump(exclude_unset=True), settings=settings
+    )
+    db.commit()
+    db.refresh(listing)
+    return _listing_read(db, listing)
+
+
+@router.delete(
+    "/vinted/listings/{listing_id}",
+    response_model=VintedListingDeleteResponse,
+    summary="Delete the draft — and the Dotb pending item with it (1 Dotb call at most)",
+    responses={
+        404: {"description": "Unknown listing id"},
+        409: {"description": "Already on Vinted, or queued in a publish schedule"},
+        502: {"description": "Dotb refused the delete"},
+    },
+)
+def delete_vinted_listing(
+    listing_id: int,
+    db: DbSession,
+    settings: SettingsDep,
+    client: VintedClientDep,
+) -> VintedListingDeleteResponse:
+    listing = listings.get_listing(db, listing_id)
+    outcome = listings.delete_listing(db, listing, client=client, settings=settings)
+    return VintedListingDeleteResponse(**outcome)
+
+
+@router.get(
+    "/vinted/listings/{listing_id}/payload",
+    response_model=VintedListingPreviewResponse,
+    summary="Preview the exact POST /items body (0 Dotb calls)",
+    responses={
+        404: {"description": "Unknown listing id"},
+        409: {"description": "No selling account is configured"},
+        422: {"description": "The draft is still missing a required field"},
+    },
+)
+def preview_vinted_listing_payload(
+    listing_id: int, db: DbSession, settings: SettingsDep
+) -> VintedListingPreviewResponse:
+    listing = listings.get_listing(db, listing_id)
+    return VintedListingPreviewResponse(
+        listing_id=listing.id,
+        payload=listings.preview_payload(db, listing, settings=settings),
+    )
+
+
+@router.post(
+    "/vinted/listings/{listing_id}/push",
+    response_model=VintedListingPushResponse,
+    summary="Prepare the Dotb draft: POST /items then the photos (never publishes)",
+    responses={
+        404: {"description": "Unknown listing id"},
+        409: {"description": "No selling account, the write gate is shut, or it is on Vinted"},
+        422: {"description": "A required field is missing or invalid"},
+        502: {"description": "Dotb returned an error"},
+    },
+)
+def push_vinted_listing(
+    listing_id: int,
+    db: DbSession,
+    settings: SettingsDep,
+    client: VintedClientDep,
+) -> VintedListingPushResponse:
+    """"Prepare Dotb draft" — one PENDING item plus its photos, still a draft on Vinted.
+
+    There is deliberately no publish button in Stage 2A: no ``POST /items/{id}/schedule`` is
+    ever sent, so the item comes back with ``vinted_id: null``.
+    """
+    listing = listings.get_listing(db, listing_id)
+    outcome = listings.push_draft(db, listing, client=client, settings=settings)
+    return VintedListingPushResponse(
+        listing=_listing_read(db, outcome.listing),
+        dotb_item_id=outcome.dotb_item_id,
+        created=outcome.created,
+        photos_uploaded=outcome.photos_uploaded,
+        photos_total=outcome.photos_total,
+        dotb_calls=outcome.dotb_calls,
+    )
+
+
+@router.post(
+    "/vinted/listings/{listing_id}/photos",
+    response_model=VintedListingPushResponse,
+    summary="Upload the photos Dotb does not have yet (append-only, 1 call each)",
+    responses={
+        404: {"description": "Unknown listing id, or a photo file is missing from disk"},
+        409: {"description": "No Dotb item yet — prepare the draft first"},
+        422: {"description": "A photo is too large or not a JPEG/PNG/WebP"},
+        502: {"description": "Dotb refused the upload"},
+    },
+)
+def upload_vinted_listing_photos(
+    listing_id: int,
+    db: DbSession,
+    settings: SettingsDep,
+    client: VintedClientDep,
+) -> VintedListingPushResponse:
+    """Top the photo set up — Dotb has no delete route for photos, so this only appends."""
+    listing = listings.get_listing(db, listing_id)
+    uploaded, total = listings.upload_missing_photos(
+        db, listing, client=client, settings=settings
+    )
+    db.commit()
+    db.refresh(listing)
+    return VintedListingPushResponse(
+        listing=_listing_read(db, listing),
+        dotb_item_id=listing.dotb_item_id,
+        created=False,
+        photos_uploaded=uploaded,
+        photos_total=total,
+        dotb_calls=uploaded,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Stage 2B — the paced publish schedule (the first writes that act on Vinted)
+# --------------------------------------------------------------------------- #
+def _schedule_read(
+    db: DbSession, outcome: scheduling.ScheduleOutcome
+) -> VintedListingScheduleResponse:
+    """One schedule outcome as the API shows it: the refreshed row plus the moment."""
+    return VintedListingScheduleResponse(
+        listing=_listing_read(db, outcome.listing),
+        schedule_id=outcome.schedule_id,
+        publish=outcome.publish,
+        publish_at=outcome.publish_at,
+        dotb_calls=outcome.dotb_calls,
+        warnings=list(outcome.warnings),
+    )
+
+
+@router.post(
+    "/vinted/listings/{listing_id}/schedule",
+    response_model=VintedListingScheduleResponse,
+    summary="Queue the publish (or only the Vinted draft): POST /items/{id}/schedule",
+    responses={
+        404: {"description": "Unknown listing id"},
+        409: {"description": "Already live or queued, or the publish gate is shut"},
+        422: {"description": "No Dotb item yet, or the moment is in the past"},
+        502: {"description": "Dotb refused the schedule"},
+    },
+)
+def schedule_vinted_listing(
+    listing_id: int,
+    payload: VintedListingScheduleRequest,
+    db: DbSession,
+    settings: SettingsDep,
+    client: VintedClientDep,
+) -> VintedListingScheduleResponse:
+    """One item, one moment — planned by the pacer unless ``publish_at`` is given.
+
+    ``publish: false`` creates the Vinted **draft** instead of queueing the publish. Either
+    way this needs ``VINTED_WRITE_ENABLED`` **and** ``VINTED_DIRECT_PUBLISH_ENABLED``.
+    """
+    listing = listings.get_listing(db, listing_id)
+    outcome = scheduling.schedule_publish(
+        db,
+        listing,
+        client=client,
+        settings=settings,
+        publish=payload.publish,
+        publish_at=payload.publish_at,
+    )
+    return _schedule_read(db, outcome)
+
+
+@router.delete(
+    "/vinted/listings/{listing_id}/schedule",
+    response_model=VintedListingScheduleResponse,
+    summary="Take a queued listing back off the queue: DELETE /items/{id}/schedule",
+    responses={
+        404: {"description": "Unknown listing id"},
+        409: {"description": "Nothing is queued, or the publish gate is shut"},
+        502: {"description": "Dotb refused the cancel"},
+    },
+)
+def cancel_vinted_listing_schedule(
+    listing_id: int,
+    db: DbSession,
+    settings: SettingsDep,
+    client: VintedClientDep,
+) -> VintedListingScheduleResponse:
+    """The row lands at ``VINTED_DRAFT``: the item still exists on Vinted, so it is not
+    editable again — only a fresh schedule is possible."""
+    listing = listings.get_listing(db, listing_id)
+    outcome = scheduling.cancel_scheduled_publish(
+        db, listing, client=client, settings=settings
+    )
+    return _schedule_read(db, outcome)
+
+
+@router.post(
+    "/vinted/listings/schedule",
+    response_model=VintedBulkScheduleResponse,
+    summary="Queue a paced batch: POST /items/schedule (one Dotb call for N listings)",
+    responses={
+        404: {"description": "Unknown listing id"},
+        409: {"description": "A listing is live or already queued, or the gate is shut"},
+        422: {"description": "A listing has no Dotb item yet, or the batch is invalid"},
+        502: {"description": "Dotb refused the batch (nothing was queued)"},
+    },
+)
+def schedule_vinted_listings_bulk(
+    payload: VintedBulkScheduleRequest,
+    db: DbSession,
+    settings: SettingsDep,
+    client: VintedClientDep,
+) -> VintedBulkScheduleResponse:
+    """One moment per listing from the pacer, then **one** ``POST /items/schedule``.
+
+    Every row is checked first, so one refused listing means no listing is queued.
+    """
+    rows = [listings.get_listing(db, listing_id) for listing_id in payload.listing_ids]
+    outcome = scheduling.schedule_bulk_publish(
+        db, rows, client=client, settings=settings, publish=payload.publish
+    )
+    return VintedBulkScheduleResponse(
+        items=[_schedule_read(db, item) for item in outcome.items],
+        scheduled=outcome.scheduled,
+        publish=outcome.publish,
+        dotb_calls=outcome.dotb_calls,
+    )
+
+
+@router.get(
+    "/vinted/listing-settings",
+    response_model=VintedListingSettingsRead,
+    summary="The Vinted listing settings document (0 Dotb calls)",
+)
+def get_vinted_listing_settings(db: DbSession) -> VintedListingSettingsRead:
+    document = listings.listing_settings(db)
+    country = normalise_country(document.get("country")) or "GB"
+    return VintedListingSettingsRead(
+        document=document,
+        max_photos=int(document.get("max_photos") or 20),
+        title_max_chars=int(document.get("title_max_chars") or 100),
+        description_max_chars=int(document.get("description_max_chars") or 2000),
+        country=country,
+        currency=document.get("currency") or currency_for_country(country),
+    )
+
+
+@router.put(
+    "/vinted/listing-settings",
+    response_model=VintedListingSettingsRead,
+    summary="Update the Vinted listing settings (local only, 0 Dotb calls)",
+    responses={422: {"description": "A value is out of range or the timezone is unknown"}},
+)
+def update_vinted_listing_settings(
+    payload: VintedListingSettingsUpdate, db: DbSession
+) -> VintedListingSettingsRead:
+    changes = payload.model_dump(exclude_unset=True)
+    listings.save_listing_settings(db, changes)
+    db.commit()
+    return get_vinted_listing_settings(db)
+
+
+@router.get(
+    "/vinted/selling-account",
+    response_model=VintedSellingAccountListResponse,
+    summary="The selling-account lock: which account drafts are created on (0 Dotb calls)",
+)
+def get_vinted_selling_account(db: DbSession) -> VintedSellingAccountListResponse:
+    document = listings.listing_settings(db)
+    accounts = listings.selling_accounts(db)
+    configured = bool(document.get("selling_account_id")) or any(
+        account.is_default_selling for account in accounts
+    )
+    country = normalise_country(document.get("country")) or "GB"
+    return VintedSellingAccountListResponse(
+        items=[VintedSellingAccountRead.model_validate(account) for account in accounts],
+        configured=configured,
+        selling_account_id=document.get("selling_account_id"),
+        country=country,
+        currency=document.get("currency") or currency_for_country(country),
+    )
+
+
+@router.put(
+    "/vinted/selling-account",
+    response_model=VintedSellingAccountListResponse,
+    summary="Opt an account in (or out) as the selling account (0 Dotb calls)",
+    responses={404: {"description": "Unknown Vinted account"}},
+)
+def update_vinted_selling_account(
+    payload: VintedSellingAccountUpdate, db: DbSession
+) -> VintedSellingAccountListResponse:
+    """The only route that flips ``is_selling`` / ``is_default_selling`` — a sync never does."""
+    listings.set_selling_account(
+        db,
+        payload.dotb_account_id,
+        is_selling=payload.is_selling,
+        is_default=payload.is_default,
+    )
+    db.commit()
+    return get_vinted_selling_account(db)
+
+
+# --------------------------------------------------------------------------- #
+# Stage 2A — the taxonomy reads (cached one hour, so a form costs 1 call a day)
+# --------------------------------------------------------------------------- #
+def _taxonomy_country(db: DbSession, country: str | None) -> str:
+    """The country a taxonomy read uses: the query's, normalised, else the listing document."""
+    explicit = normalise_country(country)
+    if explicit:
+        return explicit
+    document = listings.listing_settings(db)
+    return normalise_country(document.get("country")) or "GB"
+
+
+def _cached(hits_before: int) -> bool:
+    """``True`` when the cache answered — the hit counter moved since ``hits_before``."""
+    return taxonomy.TAXONOMY.hits > hits_before
+
+
+@router.get(
+    "/vinted/taxonomy/catalogs",
+    response_model=VintedCatalogListResponse,
+    summary="The Vinted catalog tree for a country (cached one hour)",
+    responses={409: {"description": "The Dotb token lacks the catalogs scope"}},
+)
+def vinted_taxonomy_catalogs(
+    db: DbSession,
+    client: VintedClientDep,
+    country: str | None = Query(default=None, description="ISO code; UK becomes GB"),
+    depth: int = Query(default=taxonomy.DEFAULT_CATALOG_DEPTH, ge=1, le=6),
+) -> VintedCatalogListResponse:
+    resolved = _taxonomy_country(db, country)
+    before = taxonomy.TAXONOMY.hits
+    rows = taxonomy.TAXONOMY.catalogs(client, country=resolved, depth=depth)
+    return VintedCatalogListResponse(
+        country=resolved,
+        cached=_cached(before),
+        items=[VintedCatalogRead.model_validate(row) for row in rows],
+    )
+
+
+@router.get(
+    "/vinted/taxonomy/catalogs/{catalog_id}/options",
+    response_model=VintedCatalogOptionsResponse,
+    summary="Conditions, sizes, attributes and parcel limits for a catalog (cached one hour)",
+    responses={409: {"description": "The Dotb token lacks the catalogs scope"}},
+)
+def vinted_taxonomy_catalog_options(
+    catalog_id: int,
+    db: DbSession,
+    client: VintedClientDep,
+    country: str | None = Query(default=None, description="ISO code; UK becomes GB"),
+) -> VintedCatalogOptionsResponse:
+    resolved = _taxonomy_country(db, country)
+    options = taxonomy.TAXONOMY.catalog_options(client, catalog_id, country=resolved)
+    defaults: dict[str, Any] = {}
+    default_package = default_package_size_id(options)
+    if default_package is not None:
+        defaults["package_size_id"] = default_package
+    return VintedCatalogOptionsResponse(
+        catalog_id=int(catalog_id),
+        country=resolved,
+        conditions=list(options.get("conditions") or []),
+        sizes=list(options.get("sizes") or []),
+        package_sizes=list(options.get("package_sizes") or []),
+        item_attributes=list(options.get("item_attributes") or []),
+        parcel_measurements=options.get("parcel_measurements"),
+        defaults=defaults,
+    )
+
+
+@router.get(
+    "/vinted/taxonomy/brands",
+    response_model=VintedBrandListResponse,
+    summary="Search Vinted brands (cached one hour; a blank query costs nothing)",
+    responses={409: {"description": "The Dotb token lacks the catalogs scope"}},
+)
+def vinted_taxonomy_brands(
+    client: VintedClientDep,
+    q: str = Query(default="", description="Brand name fragment"),
+    limit: int = Query(default=25, ge=1, le=50),
+) -> VintedBrandListResponse:
+    before = taxonomy.TAXONOMY.hits
+    rows = taxonomy.TAXONOMY.brands(client, q, limit=limit)
+    return VintedBrandListResponse(
+        q=" ".join((q or "").split()),
+        cached=_cached(before),
+        items=[VintedBrandRead.model_validate(row) for row in rows],
+    )
+
+
+@router.get(
+    "/vinted/taxonomy/colors",
+    response_model=VintedColorListResponse,
+    summary="Every Vinted color for a country (cached one hour)",
+    responses={409: {"description": "The Dotb token lacks the catalogs scope"}},
+)
+def vinted_taxonomy_colors(
+    db: DbSession,
+    client: VintedClientDep,
+    country: str | None = Query(default=None, description="ISO code; UK becomes GB"),
+) -> VintedColorListResponse:
+    resolved = _taxonomy_country(db, country)
+    before = taxonomy.TAXONOMY.hits
+    rows = taxonomy.TAXONOMY.colors(client, country=resolved)
+    return VintedColorListResponse(
+        country=resolved,
+        cached=_cached(before),
+        items=[VintedColorRead.model_validate(row) for row in rows],
     )
 
 

@@ -322,7 +322,7 @@ class Settings(BaseSettings):
     #: Seconds per HTTP phase for Xero calls.
     xero_request_timeout_seconds: int = 30
 
-    # --- Vinted via Dotb Public REST API v1 (P2-12) — READ-ONLY in Phase 1A --- #
+    # --- Vinted via Dotb Public REST API v1 (P2-12) — the mirror plus local drafts --- #
     #: Dotb API token (dashboard → Settings → API tokens). Blank = dormant: the Vinted
     #: section reports itself unconfigured and no Dotb call is ever made.
     dotb_api_token: str = ""
@@ -330,15 +330,24 @@ class Settings(BaseSettings):
     #: Standard Webhooks signing secret (``whsec_…``) for ``POST /vinted/webhooks/dotb``.
     #: Blank keeps the receiver dormant (every delivery is refused before it is read).
     dotb_webhook_secret: str = ""
-    #: Scopes granted to the token, informational (shown on the Vinted page). Phase 1A
-    #: only reads, so the default is the three read scopes it needs.
-    dotb_api_scopes: str = "accounts_read orders_read items_read"
-    #: Master gates for anything that would write to Vinted through Dotb. Both stay ``false``
-    #: in Phase 1A: every write method raises before the transport is touched.
+    #: Scopes granted to the token, informational (shown on the Vinted page). Stage 2A adds
+    #: ``items_write`` — the one write scope the pending-item drafts (``POST``/``PATCH``/
+    #: ``DELETE /items`` and ``POST /items/{id}/photos``) need. The token should carry all
+    #: four; the read scopes alone still cover the mirror.
+    dotb_api_scopes: str = "accounts_read orders_read items_read items_write"
+    #: Master gates for anything that writes through Dotb. Both stay ``false`` by default:
+    #: ``VINTED_WRITE_ENABLED`` opens the **Dotb pending-item** writes (create/update/delete
+    #: an item, upload a photo, and the taxonomy reads that feed the editor) — none of it
+    #: touches Vinted, so it needs no connected extension. ``VINTED_DIRECT_PUBLISH_ENABLED``
+    #: opens everything that acts on Vinted itself (scheduling, including a Vinted draft with
+    #: ``publish: false``) and is still refused for the writes Stage 2B has not shipped.
     vinted_write_enabled: bool = False
     vinted_direct_publish_enabled: bool = False
     #: Seconds per HTTP phase for Dotb calls.
     vinted_request_timeout_seconds: int = 30
+    #: Seconds for one multipart photo upload (``POST /items/{id}/photos``): an ~8 MB body
+    #: over a home uplink needs more than the JSON timeout.
+    vinted_upload_timeout_seconds: int = 120
     #: How far back a sync walks ``/orders`` (the window's start is this plus the overlap).
     vinted_sync_lookback_days: int = 60
     #: Extra days re-read before ``window_start`` so a late status change near the boundary

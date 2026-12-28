@@ -5,18 +5,28 @@
 request/error/retry code without a socket:
 
 * ``GET /accounts``, ``GET /orders`` (keyset paginated), ``GET /orders/{id}`` and
-  ``GET /events`` — the four read routes Phase 1A uses;
+  ``GET /events`` — the four mirror reads the sync makes;
+* ``GET /catalogs``, ``GET /catalogs/{id}/options``, ``GET /brands`` and ``GET /colors`` — the
+  taxonomy reads Stage 2A caches for an hour;
+* ``POST /items``, ``PATCH /items/{id}``, ``DELETE /items/{id}`` and
+  ``POST /items/{id}/photos`` — the **pending-item** writes Stage 2A makes (the item comes
+  back with ``vinted_id: null``: nothing is ever scheduled or published here);
+* ``POST /items/{id}/schedule``, ``DELETE /items/{id}/schedule`` and ``POST /items/schedule`` —
+  the Stage 2B publish schedule (one job per item, kept in :attr:`FakeDotb.schedules`);
 * every other method/path answers ``404`` (a write must never even reach the transport —
   that is proven with a transport that fails on use).
 
-Every request is recorded (method, path, query, headers), and failures can be injected per
-``(method, path-prefix)``.
+Every request is recorded (method, path, query, headers, body), and failures can be injected
+per ``(method, path-prefix)``.
 """
 
 from __future__ import annotations
 
 import base64
+import json
+import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -44,6 +54,42 @@ ORDER_ITEM_ID = "33333333-3333-3333-3333-333333333333"
 ORDER_ITEM_ID_2 = "33333333-3333-3333-3333-444444444444"
 EVENT_ID = "44444444-4444-4444-4444-555555555555"
 EVENT_ID_2 = "44444444-4444-4444-4444-666666666666"
+
+#: The first Dotb pending item id the fake hands out (``FakeDotb.new_item_id``). The real ids
+#: are uuids, so the fake's look like them too — nothing parses them, they are only compared.
+ITEM_ID = "55555555-5555-5555-5555-000000000001"
+ITEM_ID_2 = "55555555-5555-5555-5555-000000000002"
+
+CATALOG_ID = 1234
+CATALOG_OPTIONS_ID = 5678
+BRAND_ID = 4321
+COLOR_ID = 11
+
+#: The ``POST``/``PATCH /items`` body fields the fake echoes back onto the stored item. They
+#: are exactly the ones Dotb documents (never the account id, which is ``account_id`` there).
+_ITEM_ECHO_FIELDS = (
+    "brand",
+    "brand_id",
+    "catalog_id",
+    "color_ids",
+    "currency",
+    "description",
+    "disposal_conditions",
+    "is_unisex",
+    "isbn",
+    "item_attributes",
+    "location",
+    "model",
+    "package_size_id",
+    "parcel",
+    "price",
+    "purchase_price",
+    "size_id",
+    "sku",
+    "status_id",
+    "title",
+    "video_game_rating_id",
+)
 
 
 def make_vinted_settings(**overrides: Any) -> Settings:
@@ -201,6 +247,114 @@ def event_payload(
         "data": data if data is not None else ({"order_id": order_id} if order_id else {}),
     }
 
+def item_payload(**overrides: Any) -> dict[str, Any]:
+    """One Dotb item — **pending** by default (``vinted_id: None``), as Stage 2A leaves it."""
+    payload: dict[str, Any] = {
+        "id": ITEM_ID,
+        "account_id": ACCOUNT_ID,
+        "source": "dotb",
+        "status": "pending",
+        "vinted_id": None,
+        "vinted_status": None,
+        "title": "Vintage denim jacket",
+        "description": "A fake pending item for the Stage 2A bridge tests.",
+        "price": "35.00",
+        "currency": "GBP",
+        "catalog_id": CATALOG_ID,
+        "brand_id": BRAND_ID,
+        "brand": "Levi's",
+        "color_ids": [COLOR_ID],
+        "status_id": 6,
+        "size_id": 3,
+        "package_size_id": 1,
+        "sku": "SKU-0001",
+        "location": "A1",
+        "purchase_price": "12.00",
+        "photos": [],
+        "created_at": "2026-12-28T10:00:00Z",
+        "updated_at": "2026-12-28T10:00:00Z",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _schedule_body_error(body: dict[str, Any]) -> str | None:
+    """Dotb's documented rule for ``scheduled_at``: ISO 8601 **with an offset** (else a 422)."""
+    raw = body.get("scheduled_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return "scheduled_at is required"
+    try:
+        moment = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return f"scheduled_at {raw!r} is not an ISO 8601 moment"
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        return "scheduled_at needs a timezone offset"
+    return None
+
+
+def schedule_payload(
+    *,
+    item_id: str = ITEM_ID,
+    scheduled_at: str = "2026-12-28T09:30:00+00:00",
+    publish: bool = True,
+) -> dict[str, Any]:
+    """One ``POST /items/{id}/schedule`` body, as ``listing_mapper`` builds it."""
+    return {"item_id": item_id, "scheduled_at": scheduled_at, "publish": publish}
+
+
+def catalog_payload(**overrides: Any) -> dict[str, Any]:
+    """One node of ``GET /catalogs`` (a root, with one child)."""
+    payload: dict[str, Any] = {
+        "id": CATALOG_ID,
+        "title": "Women",
+        "parent_id": None,
+        "is_root": True,
+        "children": [{"id": CATALOG_OPTIONS_ID, "title": "Tops", "parent_id": CATALOG_ID}],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def catalog_options_payload(**overrides: Any) -> dict[str, Any]:
+    """``GET /catalogs/{id}/options`` — conditions, sizes, package sizes and attributes."""
+    payload: dict[str, Any] = {
+        "conditions": [{"id": 6, "title": "Very good"}],
+        "sizes": [{"id": 3, "title": "M"}],
+        "package_sizes": [
+            {"id": 2, "title": "Medium", "standard": False},
+            {"id": 1, "title": "Small", "standard": True},
+        ],
+        "item_attributes": [
+            {
+                "code": "skirt_length",
+                "title": "Skirt length",
+                "options": [{"id": 392, "title": "Midi"}],
+            }
+        ],
+        "parcel_measurements": {"limits": {"max_side_cm": 100, "max_sides_sum_cm": 250}},
+    }
+    payload.update(overrides)
+    return payload
+
+
+def brand_payload(**overrides: Any) -> dict[str, Any]:
+    """One row of ``GET /brands?q=``."""
+    payload: dict[str, Any] = {"id": BRAND_ID, "title": "Levi's"}
+    payload.update(overrides)
+    return payload
+
+
+def color_payload(**overrides: Any) -> dict[str, Any]:
+    """One row of ``GET /colors``."""
+    payload: dict[str, Any] = {
+        "id": COLOR_ID,
+        "title": "Black",
+        "hex": "#000000",
+        "code": "black",
+    }
+    payload.update(overrides)
+    return payload
+
 
 def webhook_headers(
     body: bytes,
@@ -228,6 +382,7 @@ class RecordedRequest:
     path: str
     query: dict[str, list[str]]
     headers: dict[str, str]
+    body: bytes = b""
 
     def header(self, name: str) -> str | None:
         return self.headers.get(name.lower())
@@ -236,10 +391,24 @@ class RecordedRequest:
         values = self.query.get(name)
         return values[0] if values else None
 
+    def json_body(self) -> dict[str, Any]:
+        """The request body as a JSON object (``{}`` when it is not JSON)."""
+        if not self.body:
+            return {}
+        try:
+            parsed = json.loads(self.body)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def body_text(self) -> str:
+        """The raw body decoded as text (multipart uploads are asserted on this)."""
+        return self.body.decode("utf-8", errors="replace")
+
 
 @dataclass
 class FakeDotb:
-    """An in-memory Dotb Public API v1: accounts, orders, order details and events."""
+    """An in-memory Dotb Public API v1: accounts, orders, items and their taxonomy."""
 
     accounts: list[dict[str, Any]] = field(default_factory=lambda: [account_payload()])
     #: ``GET /orders`` rows (the lean list payloads, items included via ``include``).
@@ -247,11 +416,30 @@ class FakeDotb:
     #: ``GET /orders/{id}`` payloads (with ``flow_events``); falls back to ``orders``.
     order_details: dict[str, dict[str, Any]] = field(default_factory=dict)
     events: list[dict[str, Any]] = field(default_factory=list)
+    #: The Dotb **pending items** (``POST /items`` …), keyed by their id.
+    items: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: The Stage 2B publish schedules, keyed by item id (``POST /items/{id}/schedule`` …).
+    schedules: dict[str, dict[str, Any]] = field(default_factory=dict)
+    #: How many schedules the fake has handed out (the counter behind :meth:`new_schedule_id`).
+    schedules_created: int = 0
+    #: ``GET /catalogs`` rows, ``GET /catalogs/{id}/options`` payloads by catalog id.
+    catalogs: list[dict[str, Any]] = field(default_factory=lambda: [catalog_payload()])
+    catalog_options: dict[int, dict[str, Any]] = field(
+        default_factory=lambda: {CATALOG_ID: catalog_options_payload()}
+    )
+    brands: list[dict[str, Any]] = field(default_factory=lambda: [brand_payload()])
+    colors: list[dict[str, Any]] = field(default_factory=lambda: [color_payload()])
+    #: How many leading ``POST /items/{id}/photos`` calls answer 409 (the photo-slot race).
+    photo_conflicts: int = 0
     #: ``(method, path-prefix) -> (http_status, body)`` — inject a failure for one endpoint.
     failures: dict[tuple[str, str], tuple[int, dict[str, Any]]] = field(default_factory=dict)
     #: Largest page the fake will return regardless of the requested ``limit``.
     max_page_size: int = 2
     requests: list[RecordedRequest] = field(default_factory=list)
+    #: How many items the fake has created (the counter behind :meth:`new_item_id`).
+    items_created: int = 0
+    #: Answer a schedule **without** a ``schedule_id`` (the "Dotb stayed quiet" warning path).
+    omit_schedule_id: bool = False
 
     # --- helpers ---------------------------------------------------------- #
     def paths(self, method: str | None = None) -> list[str]:
@@ -262,6 +450,16 @@ class FakeDotb:
 
     def find(self, method: str, path: str) -> list[RecordedRequest]:
         return [r for r in self.requests if r.method == method and r.path == path]
+
+    def new_item_id(self) -> str:
+        """The next Dotb item id (deterministic, uuid-shaped)."""
+        self.items_created += 1
+        return f"55555555-5555-5555-5555-{self.items_created:012d}"
+
+    def new_schedule_id(self) -> str:
+        """The next schedule id (the fake's look like Dotb's: ``sched-0001``)."""
+        self.schedules_created += 1
+        return f"sched-{self.schedules_created:04d}"
 
     def fail(
         self, method: str, path_prefix: str, *, status: int = 500, message: str = "boom"
@@ -282,6 +480,7 @@ class FakeDotb:
             path=parsed.path,
             query=parse_qs(parsed.query),
             headers={key.lower(): value for key, value in request.headers.items()},
+            body=request.content,
         )
         self.requests.append(recorded)
         if parsed.hostname != DOTB_HOST or not parsed.path.startswith(API_PREFIX):
@@ -293,8 +492,12 @@ class FakeDotb:
         if failure is not None:
             return failure
         path = parsed.path[len(API_PREFIX):]
-        if request.method != "GET":
-            return httpx.Response(404, json={"error": {"message": f"No fake {request.method}"}})
+        if request.method == "GET":
+            return self._read(path, recorded)
+        return self._write(request.method, path, recorded)
+
+    # --- reads ------------------------------------------------------------ #
+    def _read(self, path: str, recorded: RecordedRequest) -> httpx.Response:
         if path == "/accounts":
             return httpx.Response(200, json={"data": self.accounts})
         if path == "/orders":
@@ -303,7 +506,154 @@ class FakeDotb:
             return self._order_detail(path[len("/orders/"):])
         if path == "/events":
             return self._events_page(recorded)
+        if path == "/items":
+            return httpx.Response(200, json={"data": list(self.items.values())})
+        if path.startswith("/items/"):
+            item = self.items.get(path[len("/items/"):])
+            if item is None:
+                return httpx.Response(404, json={"error": {"message": "Item not found"}})
+            return httpx.Response(200, json=item)
+        if path == "/catalogs":
+            return httpx.Response(200, json={"data": self.catalogs})
+        if path.startswith("/catalogs/") and path.endswith("/options"):
+            catalog_id = int(path[len("/catalogs/"):-len("/options")])
+            options = self.catalog_options.get(catalog_id)
+            if options is None:
+                return httpx.Response(404, json={"error": {"message": "Catalog not found"}})
+            return httpx.Response(200, json=options)
+        if path == "/brands":
+            query = (recorded.query_one("q") or "").lower()
+            limit = int(recorded.query_one("limit") or 25)
+            rows = [row for row in self.brands if query in str(row.get("title", "")).lower()]
+            return httpx.Response(200, json={"data": rows[:limit]})
+        if path == "/colors":
+            return httpx.Response(200, json={"data": self.colors})
         return httpx.Response(404, json={"error": {"message": f"No fake GET {path}"}})
+
+    # --- writes: Dotb pending items (Stage 2A) and the publish schedule (Stage 2B) --- #
+    def _write(self, method: str, path: str, recorded: RecordedRequest) -> httpx.Response:
+        if method == "POST" and path == "/items":
+            body = recorded.json_body()
+            item_id = self.new_item_id()
+            item = item_payload(id=item_id)
+            item["account_id"] = body.get("vinted_account_id") or ACCOUNT_ID
+            self._echo(item, body)
+            self.items[item_id] = item
+            return httpx.Response(201, json=item)
+        if method == "POST" and path == "/items/schedule":
+            return self._schedule_bulk(recorded)
+        if not path.startswith("/items/"):
+            return httpx.Response(404, json={"error": {"message": f"No fake {method} {path}"}})
+        tail = path[len("/items/"):]
+        if method == "POST" and tail.endswith("/photos"):
+            return self._upload_photo(tail[:-len("/photos")], recorded)
+        if tail.endswith("/schedule"):
+            return self._schedule_one(method, tail[:-len("/schedule")], recorded)
+        item = self.items.get(tail)
+        if item is None:
+            return httpx.Response(404, json={"error": {"message": "Item not found"}})
+        if method == "PATCH":
+            self._echo(item, recorded.json_body())
+            item["updated_at"] = "2026-12-28T11:00:00Z"
+            return httpx.Response(200, json=item)
+        if method == "DELETE":
+            self.items.pop(tail, None)
+            return httpx.Response(200, json={"id": tail, "deleted": True})
+        return httpx.Response(404, json={"error": {"message": f"No fake {method} {path}"}})
+
+    def _upload_photo(self, item_id: str, recorded: RecordedRequest) -> httpx.Response:
+        item = self.items.get(item_id)
+        if item is None:
+            return httpx.Response(404, json={"error": {"message": "Item not found"}})
+        if self.photo_conflicts > 0:
+            self.photo_conflicts -= 1
+            return httpx.Response(409, json={"error": {"message": "Photo slot conflict"}})
+        match = re.search(r'filename="([^"]*)"', recorded.body_text())
+        photos = item.setdefault("photos", [])
+        photos.append(
+            {
+                "id": f"photo-{len(photos) + 1}",
+                "filename": match.group(1) if match else None,
+                "position": len(photos) + 1,
+                "url": f"https://cdn.example.test/items/{item_id}/photo-{len(photos) + 1}.jpg",
+            }
+        )
+        return httpx.Response(201, json=item)
+
+    # --- the Stage 2B publish schedule ------------------------------------ #
+    def _schedule_one(
+        self, method: str, item_id: str, recorded: RecordedRequest
+    ) -> httpx.Response:
+        """``POST /items/{id}/schedule`` (queue) and ``DELETE /items/{id}/schedule`` (cancel)."""
+        if item_id not in self.items:
+            return httpx.Response(404, json={"error": {"message": "Item not found"}})
+        if method == "DELETE":
+            job = self.schedules.pop(item_id, None)
+            if job is None:
+                return httpx.Response(
+                    404, json={"error": {"message": "No schedule for this item"}}
+                )
+            answer = {"id": job["id"], "item_id": item_id, "cancelled": True}
+            return httpx.Response(200, json=answer)
+        if method != "POST":
+            return httpx.Response(
+                404, json={"error": {"message": f"No fake {method} /items/{item_id}/schedule"}}
+            )
+        body = recorded.json_body()
+        invalid = _schedule_body_error(body)
+        if invalid:
+            return httpx.Response(422, json={"error": {"message": invalid}})
+        job = self._store_schedule(item_id, body)
+        return httpx.Response(201, json=self._schedule_answer(job))
+
+    def _schedule_bulk(self, recorded: RecordedRequest) -> httpx.Response:
+        """``POST /items/schedule`` — one job per entry, one answer row per entry."""
+        rows = recorded.json_body().get("items")
+        if not isinstance(rows, list) or not rows:
+            return httpx.Response(422, json={"error": {"message": "items must not be empty"}})
+        answers: list[dict[str, Any]] = []
+        for entry in rows:
+            body = entry if isinstance(entry, dict) else {}
+            item_id = str(body.get("item_id") or "")
+            invalid = _schedule_body_error(body)
+            if invalid or item_id not in self.items:
+                answers.append(
+                    {"item_id": item_id, "error": {"message": invalid or "Item not found"}}
+                )
+                continue
+            answers.append(self._schedule_answer(self._store_schedule(item_id, body)))
+        return httpx.Response(201, json={"data": answers})
+
+    def _store_schedule(self, item_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        publish = bool(body.get("publish", True))
+        job: dict[str, Any] = {
+            "id": self.new_schedule_id(),
+            "item_id": item_id,
+            "scheduled_at": body.get("scheduled_at"),
+            "publish": publish,
+            "status": "scheduled" if publish else "draft",
+        }
+        self.schedules[item_id] = job
+        return job
+
+    def _schedule_answer(self, job: dict[str, Any]) -> dict[str, Any]:
+        """Dotb's answer for one schedule — no id when ``omit_schedule_id`` is set."""
+        answer: dict[str, Any] = {
+            "item_id": job["item_id"],
+            "scheduled_at": job["scheduled_at"],
+            "publish": job["publish"],
+            "status": job["status"],
+        }
+        if not self.omit_schedule_id:
+            answer["schedule_id"] = job["id"]
+        return answer
+
+    @staticmethod
+    def _echo(item: dict[str, Any], body: dict[str, Any]) -> None:
+        """Copy the ``POST/PATCH /items`` fields onto the stored item (only the documented ones)."""
+        for key in _ITEM_ECHO_FIELDS:
+            if key in body:
+                item[key] = body[key]
 
 
     def _orders_page(self, recorded: RecordedRequest) -> httpx.Response:
@@ -410,9 +760,15 @@ def seed_product(
 __all__ = [
     "ACCOUNT_ID",
     "API_PREFIX",
+    "BRAND_ID",
+    "CATALOG_ID",
+    "CATALOG_OPTIONS_ID",
+    "COLOR_ID",
     "DOTB_HOST",
     "EVENT_ID",
     "EVENT_ID_2",
+    "ITEM_ID",
+    "ITEM_ID_2",
     "ORDER_ID",
     "ORDER_ID_2",
     "ORDER_ITEM_ID",
@@ -423,7 +779,12 @@ __all__ = [
     "FakeDotb",
     "RecordedRequest",
     "account_payload",
+    "brand_payload",
+    "catalog_options_payload",
+    "catalog_payload",
+    "color_payload",
     "event_payload",
+    "item_payload",
     "make_exploding_client",
     "make_vinted_client",
     "make_vinted_settings",

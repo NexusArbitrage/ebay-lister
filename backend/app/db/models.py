@@ -35,6 +35,7 @@ from app.models.vinted import (
     VintedAccount,
     VintedEvent,
     VintedInvoice,
+    VintedListing,
     VintedOrder,
     VintedOrderItem,
     VintedPayout,
@@ -84,6 +85,7 @@ MODEL_TABLES: tuple[str, ...] = (
     VintedInvoice.__tablename__,
     VintedPayout.__tablename__,
     VintedPayoutAdjustment.__tablename__,
+    VintedListing.__tablename__,
 )
 
 __all__ = [
@@ -121,6 +123,7 @@ __all__ = [
     "VintedAccount",
     "VintedEvent",
     "VintedInvoice",
+    "VintedListing",
     "VintedOrder",
     "VintedOrderItem",
     "VintedPayout",

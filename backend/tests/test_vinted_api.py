@@ -1,4 +1,4 @@
-"""HTTP contract for ``/api/v1/vinted`` (Phase 1A: read-only mirror + dormant webhook sink)."""
+"""HTTP contract for ``/api/v1/vinted`` (the read-only mirror + the dormant webhook sink)."""
 
 from __future__ import annotations
 
@@ -140,7 +140,7 @@ def test_a_sync_fills_the_mirror_and_every_read_after_is_free(client, dotb: Fake
     assert synced["errors"] == []
     assert synced["window_start"] and synced["window_end"]
     calls_after_sync = len(dotb.requests)
-    # Phase 1A never writes: every request the sync made was a GET.
+    # The sync never writes: every request it made was a GET.
     assert {request.method for request in dotb.requests} == {"GET"}
 
     accounts = client.get(f"{VINTED}/accounts")

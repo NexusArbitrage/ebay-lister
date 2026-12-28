@@ -470,7 +470,7 @@ class _VintedSyncer:
         for event in pending:
             event_type = event.event_type or ""
             if not is_order_event(event_type):
-                self._ignore_event(event, f"event type {event_type!r} is not handled in Phase 1A")
+                self._ignore_event(event, f"event type {event_type!r} is not an order event")
                 self.db.commit()
                 continue
             payload = event.payload if isinstance(event.payload, Mapping) else None

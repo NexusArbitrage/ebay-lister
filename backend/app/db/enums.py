@@ -319,3 +319,37 @@ class VintedEventStatus(enum.StrEnum):
     PROCESSED = "PROCESSED"
     IGNORED = "IGNORED"
     FAILED = "FAILED"
+
+
+class VintedListingSource(enum.StrEnum):
+    """Where a ``vinted_listings`` row came from (migration 0026).
+
+    ``LOCAL`` — created here from a local product (a Dotb pending item we own).
+    ``MIRROR`` — read back from Vinted/Dotb (the Stage 2B wardrobe mirror).
+    """
+
+    LOCAL = "LOCAL"
+    MIRROR = "MIRROR"
+
+
+class VintedListingStatus(enum.StrEnum):
+    """How far one ``vinted_listings`` row has got towards being live on Vinted.
+
+    ``LOCAL`` — the row exists locally only; nothing has been sent to Dotb yet.
+    ``PENDING`` — a Dotb pending item exists (``dotb_item_id`` set) but it is not on Vinted
+    and has no Vinted draft: editable through ``PATCH /items/{id}``.
+    ``VINTED_DRAFT`` — a Vinted-side draft exists (``POST /items/{id}/schedule`` with
+    ``publish: false``); one-way: the item is ``imported`` and the API can no longer edit it.
+    ``SCHEDULED`` — a publish is queued for ``publish_at`` (``publish: true``).
+    ``LIVE`` — the listing is on Vinted (``vinted_id`` set).
+    ``ENDED`` — the listing was taken down / sold and is no longer live.
+    ``FAILED`` — the last push or publish failed (see ``last_error`` / ``schedule_error_*``).
+    """
+
+    LOCAL = "LOCAL"
+    PENDING = "PENDING"
+    VINTED_DRAFT = "VINTED_DRAFT"
+    SCHEDULED = "SCHEDULED"
+    LIVE = "LIVE"
+    ENDED = "ENDED"
+    FAILED = "FAILED"

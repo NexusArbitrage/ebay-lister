@@ -315,6 +315,44 @@ The live-smoke gate is closed; what remains:
       connected organisation, verified mapping, reconciled payout, local + remote duplicate
       checks) plus a Vinted-specific mapping decision (marketplace fee / postage / VAT lines).
 
+### Listing Creation & Publishing — Stage 2A/2B (publishing invariants)
+
+> **Two tracks, two words.** The **Phase 1A–2B** items above are the *read / money* track:
+> mirror → VAT invoices → **Phase 2A** payout ledger → **Phase 2B** dispatch queue. The *listing
+> write* track built on top of them is **Stage 2A** (local draft bridge on Dotb pending items:
+> `listings.py`, `listing_mapper.py`, `taxonomy.py`, multipart photo upload) and **Stage 2B**
+> (gated paced scheduling: `pacing.py`, `scheduling.py`). "Phase" is the read/money side,
+> "Stage" is the listing/publishing side — the numbers coincide, the tracks do not.
+
+These three rules are not suggestions: a change that breaks one of them is a defect, not a
+trade-off.
+
+1. **Draft-first — creating a listing never puts it live.** `POST /items` plus
+   `POST /items/{id}/photos` (gated by `VINTED_WRITE_ENABLED`) creates a **Dotb-side pending
+   item** (`vinted_id: null`) with zero Vinted footprint and needs no browser extension.
+   Putting a **Vinted-side draft** on Vinted uses `POST /items/{id}/schedule` with
+   `publish: false` (gated by `VINTED_DIRECT_PUBLISH_ENABLED`); once `vinted_id` is set that
+   draft is **one-way through the API** (no photo delete, no un-draft) and is published by hand
+   from Vinted's Drafts folder. Live publishing (`publish: true`) is always an **explicit
+   operator action** — never a side effect of saving, pushing or batching.
+2. **Strict Vinted-first order for dual publishing.** A future single-click "Publish to Vinted
+   & eBay" orchestrator (`app/services/listing_orchestrator.py` — `publish_everywhere`) MUST
+   finish and **confirm** the Vinted step (`vinted_listings.vinted_id IS NOT NULL`) before the
+   eBay publish starts, and abort with **`409 VINTED_NOT_CONFIRMED`** and **zero eBay calls**
+   when the Vinted step fails, so identical photos are never live on eBay ahead of Vinted.
+   `409 VINTED_NOT_CONFIRMED` is scoped **strictly** to `publish_everywhere`: standalone
+   eBay-only publishing is never blocked by it, and no Stage 2A/2B route raises it.
+3. **Anti-ban pacing is the backend's job; the extension is never assumed online.** Dotb's
+   `POST /items/schedule` applies **no server-side spacing**, so the backend owns the
+   randomised `scheduled_at` jitter (8–25 minute gaps inside a UK daytime window, a per-day cap,
+   ISO 8601 **with a UTC offset**) and never emits a rapid burst. On scheduling calls, rely on
+   Dotb's own **`409 extension_offline`** answer instead of pre-blocking on the cached
+   `vinted_accounts.bridge_connected` boolean — that column stayed `0` through the verified
+   2026-12-27 live sync, so it is not a reliable liveness signal. Dotb's refusal surfaces as
+   `502 VINTED_API_ERROR` carrying Dotb's own message, which is written to the listing's
+   `last_error` (committed before the re-raise — the request session rolls back on the
+   exception path) so the operator sees exactly why the item did not queue.
+
 ## Dispatch Overhaul — Three Phases
 
 The warehouse surface is being rebuilt in three shippable phases. Phase 1 is done; Phase 2 is

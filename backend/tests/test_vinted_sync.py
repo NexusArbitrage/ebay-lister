@@ -361,7 +361,7 @@ def test_events_are_polled_processed_and_deduplicated(db_session) -> None:
     assert order_event.attempts == 1
     assert order_event.processed_at == NOW
     assert publish_event.status is VintedEventStatus.IGNORED
-    assert "Phase 1A" in (publish_event.error or "")
+    assert "not an order event" in (publish_event.error or "")
 
     # The event's order refresh created the order row.
     order = db_session.scalar(select(VintedOrder).where(VintedOrder.dotb_order_id == ORDER_ID_2))

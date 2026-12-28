@@ -74,7 +74,11 @@ XeroClientDep = Annotated[XeroClient, Depends(xero_client_dependency)]
 
 
 def vinted_client_dependency(settings: SettingsDep) -> DotbVintedClient:
-    """The shared Dotb (Vinted) client — read-only in Phase 1A.
+    """The shared Dotb (Vinted) client — the mirror reads plus the Stage 2A pending items.
+
+    The client itself is where the gates live: ``VINTED_WRITE_ENABLED`` opens the Dotb
+    pending-item writes, and the Vinted-side ones (``schedule_publish`` …) refuse until
+    Stage 2B implements them.
 
     Tests override this dependency with a client built on ``httpx.MockTransport`` (or a fake
     provider) so the whole suite runs offline while still exercising the real request code.

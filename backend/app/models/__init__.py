@@ -33,8 +33,11 @@ from app.models.vinted import (
     VintedAccount,
     VintedEvent,
     VintedInvoice,
+    VintedListing,
     VintedOrder,
     VintedOrderItem,
+    VintedPayout,
+    VintedPayoutAdjustment,
     VintedSyncRun,
 )
 from app.models.xero import XeroConnection, XeroDocument
@@ -70,8 +73,11 @@ __all__ = [
     "VintedAccount",
     "VintedEvent",
     "VintedInvoice",
+    "VintedListing",
     "VintedOrder",
     "VintedOrderItem",
+    "VintedPayout",
+    "VintedPayoutAdjustment",
     "VintedSyncRun",
     "XeroConnection",
     "XeroDocument",

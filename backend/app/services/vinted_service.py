@@ -11,7 +11,7 @@ tests and the conftest reset share one contract.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from typing import Any
 
@@ -20,11 +20,17 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.exceptions import NotFoundError
-from app.db.enums import VintedEventStatus, VintedInvoiceDocType, VintedOrderLifecycle
+from app.db.enums import (
+    VintedEventStatus,
+    VintedInvoiceDocType,
+    VintedListingStatus,
+    VintedOrderLifecycle,
+)
 from app.models.vinted import (
     VintedAccount,
     VintedEvent,
     VintedInvoice,
+    VintedListing,
     VintedOrder,
     VintedOrderItem,
     VintedSyncRun,
@@ -42,6 +48,12 @@ VINTED_INVOICING_KEY = "accounting.vinted_invoicing"
 VINTED_INVOICING_DESCRIPTION = (
     "Vinted invoicing settings: switch, invoice/credit-note prefixes and counters, VAT rate "
     "and when a document is issued."
+)
+#: ``app_settings`` key holding the Stage 2A listing defaults and pacing (migration 0026).
+VINTED_LISTING_KEY = "vinted.listing"
+VINTED_LISTING_DESCRIPTION = (
+    "Vinted listing defaults: the selling account, catalog/condition defaults, photo and "
+    "text limits, and the anti-ban publish spacing window."
 )
 
 #: The longest ``q`` search string the service will look at (a LIKE guard, not a limit).
@@ -97,6 +109,35 @@ def default_vinted_invoicing() -> dict[str, Any]:
     }
 
 
+def default_vinted_listing() -> dict[str, Any]:
+    """A fresh copy of the seeded ``vinted.listing`` document (migration 0026).
+
+    ``selling_account_id`` is a Dotb account uuid (blank = "use the account flagged
+    ``is_default_selling``"); ``default_package_size_id`` is ``None`` on purpose — that means
+    "the catalog's ``standard: true`` package size". The spacing keys are read by
+    :class:`~app.services.vinted.pacing.PacingPolicy`; the ``*_max_chars`` and ``max_photos``
+    keys are enforced by :mod:`app.services.vinted.listing_mapper` and the photo uploader.
+    """
+    return {
+        "selling_account_id": None,
+        "country": "GB",
+        "currency": "GBP",
+        "default_catalog_id": None,
+        "default_status_id": None,
+        "default_package_size_id": None,
+        "max_photos": 20,
+        "title_max_chars": 100,
+        "description_max_chars": 2000,
+        "publish_spacing_min_minutes": 8,
+        "publish_spacing_max_minutes": 25,
+        "publish_window_start_hour": 8,
+        "publish_window_end_hour": 20,
+        "publish_timezone": "Europe/London",
+        "max_publishes_per_day": 20,
+        "min_lead_minutes": 5,
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class OrderPageView:
     """One page of mirrored orders plus the total matching the filters."""
@@ -145,6 +186,11 @@ class VintedOverview:
     invoices: int = 0
     credit_notes: int = 0
     invoicing_enabled: bool = False
+    #: Stage 2A (migration 0026): how many listing rows exist, by our own status ladder.
+    listings: int = 0
+    listings_by_status: dict[str, int] = field(default_factory=dict)
+    #: ``True`` when at least one Vinted account is marked as a selling account.
+    selling_account_configured: bool = False
 
 
 def list_accounts(db: Session) -> list[VintedAccount]:
@@ -319,6 +365,23 @@ def overview(db: Session, settings: Settings) -> VintedOverview:
     invoicing_enabled = bool(
         stored_invoicing.get("enabled") if isinstance(stored_invoicing, dict) else False
     )
+    listing_counts = {
+        str(state): int(count)
+        for state, count in db.execute(
+            select(VintedListing.status, func.count()).group_by(VintedListing.status)
+        )
+    }
+    listings_by_status = {state.value: 0 for state in VintedListingStatus}
+    listings_by_status.update({str(key): count for key, count in listing_counts.items()})
+    listings = int(db.scalar(select(func.count()).select_from(VintedListing)) or 0)
+    selling_account_configured = bool(
+        db.scalar(
+            select(func.count())
+            .select_from(VintedAccount)
+            .where(VintedAccount.is_selling.is_(True))
+        )
+        or 0
+    )
     return VintedOverview(
         configured=settings.dotb_configured,
         webhook_configured=settings.dotb_webhook_configured,
@@ -335,6 +398,9 @@ def overview(db: Session, settings: Settings) -> VintedOverview:
         invoices=invoices,
         credit_notes=credit_notes,
         invoicing_enabled=invoicing_enabled,
+        listings=listings,
+        listings_by_status=listings_by_status,
+        selling_account_configured=selling_account_configured,
     )
 
 
@@ -345,12 +411,15 @@ __all__ = [
     "SELLER_IDENTITY_KEY",
     "VINTED_INVOICING_DESCRIPTION",
     "VINTED_INVOICING_KEY",
+    "VINTED_LISTING_DESCRIPTION",
+    "VINTED_LISTING_KEY",
     "EventPageView",
     "OrderDetailView",
     "OrderPageView",
     "VintedOverview",
     "default_seller_identity",
     "default_vinted_invoicing",
+    "default_vinted_listing",
     "get_order_detail",
     "latest_run",
     "list_accounts",

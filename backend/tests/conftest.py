@@ -209,6 +209,8 @@ _MUTABLE_TABLES = (
     "backup_runs",
     "xero_documents",
     "xero_connections",
+    # The Stage 2A listing bridge points at both ``products`` and ``vinted_accounts``.
+    "vinted_listings",
     "vinted_invoices",
     "vinted_order_items",
     "vinted_events",
@@ -375,6 +377,15 @@ def restore_ai_settings(migrated_db_path: Path) -> Iterator[None]:
             vinted_service.default_vinted_invoicing(),
             description=vinted_service.VINTED_INVOICING_DESCRIPTION,
         )
+        # The Stage 2A listing defaults / pacing document (migration 0026) is one global row
+        # too: a test that opts a selling account in or edits the publish window must not
+        # change which account (or window) the next test starts from.
+        settings_service.set_value(
+            db,
+            vinted_service.VINTED_LISTING_KEY,
+            vinted_service.default_vinted_listing(),
+            description=vinted_service.VINTED_LISTING_DESCRIPTION,
+        )
         prompt_service.seed_default_template(db)
 
 
@@ -392,6 +403,22 @@ def reset_ebay_condition_cache(migrated_db_path: Path) -> Iterator[None]:
     from app.services.ebay import metadata
 
     metadata.reset_condition_cache()
+
+
+@pytest.fixture(autouse=True)
+def reset_vinted_taxonomy_cache(migrated_db_path: Path) -> Iterator[None]:
+    """Drop the one-hour Vinted taxonomy cache after every test.
+
+    ``app.services.vinted.taxonomy`` keeps catalogs, options, brands and colors in memory for
+    an hour (that is what makes a listing form cost one call a day), so a test that warms
+    country ``GB`` must not change what the next test's ``GET /vinted/taxonomy/catalogs``
+    reports as ``cached``.
+    """
+    yield
+
+    from app.services.vinted import taxonomy
+
+    taxonomy.reset_taxonomy_cache()
 
 
 def _clear_photo_tree() -> None:

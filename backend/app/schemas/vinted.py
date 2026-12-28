@@ -675,6 +675,387 @@ class VintedVatSummaryResponse(BaseModel):
     currencies_available: list[str] = Field(default_factory=list)
 
 
+# --------------------------------------------------------------------------- #
+# Stage 2A — the listing bridge (Dotb pending items) and the taxonomy cache
+# --------------------------------------------------------------------------- #
+class VintedListingPhotoRead(BaseModel):
+    """One local photo and how much of it Dotb has (the photo set there is append-only)."""
+
+    photo_id: int
+    filename: str
+    sort_index: int
+    uploaded: bool = False
+    missing_on_disk: bool = False
+
+
+class VintedListingRead(BaseModel):
+    """One ``vinted_listings`` row — the local record of a draft on its way to Vinted."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    product_id: int | None = None
+    sku_code: str | None = None
+    dotb_account_id: str | None = None
+    dotb_item_id: str | None = None
+    vinted_id: int | None = None
+    source: str
+    status: str
+    dotb_item_status: str | None = None
+    vinted_status: str | None = None
+    title: str | None = None
+    description: str | None = None
+    price_cents: int | None = None
+    currency: str | None = None
+    catalog_id: int | None = None
+    brand_id: int | None = None
+    brand_text: str | None = None
+    status_id: int | None = None
+    size_id: int | None = None
+    package_size_id: int | None = None
+    color_ids: list[int] = Field(default_factory=list)
+    item_attributes: list[dict[str, object]] = Field(default_factory=list)
+    model: dict[str, object] | None = None
+    parcel: dict[str, object] | None = None
+    location: str | None = None
+    purchase_price_cents: int | None = None
+    photos_synced: int = 0
+    photos_fingerprint: str | None = None
+    dotb_photos: list[dict[str, object]] = Field(default_factory=list)
+    schedule_id: str | None = None
+    schedule_status: str | None = None
+    publish_wanted: bool | None = None
+    publish_at: UtcDatetime | None = None
+    schedule_finished_at: UtcDatetime | None = None
+    schedule_error_code: str | None = None
+    schedule_error_detail: str | None = None
+    last_error: str | None = None
+    attempts: int = 0
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+    last_synced_at: UtcDatetime
+    published_at: UtcDatetime | None = None
+    #: Filled by the route (never stored): still a Dotb pending item, so still editable.
+    editable: bool = True
+    photos: list[VintedListingPhotoRead] = Field(default_factory=list)
+
+    @field_validator("color_ids", "item_attributes", "dotb_photos", mode="before")
+    @classmethod
+    def _none_to_empty(cls, value: object) -> object:
+        return [] if value is None else value
+
+    @field_validator("source", "status", mode="before")
+    @classmethod
+    def _enum_to_value(cls, value: object) -> object:
+        return getattr(value, "value", value)
+
+
+class VintedItemAttributeInput(BaseModel):
+    """``{"code": "skirt_length", "ids": [392]}`` — one catalog attribute's picked options."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=64)
+    ids: list[int] = Field(default_factory=list, max_length=20)
+
+
+class VintedParcelInput(BaseModel):
+    """The measured parcel Vinted's shipping limits are checked against."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dimensions: dict[str, float]
+    weight: float
+
+
+class VintedListingCreateRequest(BaseModel):
+    """Body for ``POST /vinted/listings`` — a **local** draft, 0 Dotb calls."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    product_id: int | None = None
+    sku_code: str | None = Field(default=None, max_length=64)
+    title: str | None = Field(default=None, max_length=255)
+    description: str | None = None
+    price_cents: int | None = None
+    price: str | None = Field(default=None, max_length=32)
+    currency: str | None = Field(default=None, max_length=8)
+    catalog_id: int | None = None
+    brand_id: int | None = None
+    brand_text: str | None = Field(default=None, max_length=120)
+    status_id: int | None = None
+    size_id: int | None = None
+    package_size_id: int | None = None
+    color_ids: list[int] = Field(default_factory=list, max_length=2)
+    item_attributes: list[VintedItemAttributeInput] = Field(default_factory=list, max_length=50)
+    model: dict[str, object] | None = None
+    parcel: VintedParcelInput | None = None
+    location: str | None = Field(default=None, max_length=64)
+    purchase_price_cents: int | None = None
+
+
+class VintedListingUpdateRequest(BaseModel):
+    """Body for ``PATCH /vinted/listings/{id}`` — only the keys sent are changed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sku_code: str | None = Field(default=None, max_length=64)
+    title: str | None = Field(default=None, max_length=255)
+    description: str | None = None
+    price_cents: int | None = None
+    price: str | None = Field(default=None, max_length=32)
+    currency: str | None = Field(default=None, max_length=8)
+    catalog_id: int | None = None
+    brand_id: int | None = None
+    brand_text: str | None = Field(default=None, max_length=120)
+    status_id: int | None = None
+    size_id: int | None = None
+    package_size_id: int | None = None
+    color_ids: list[int] | None = Field(default=None, max_length=2)
+    item_attributes: list[VintedItemAttributeInput] | None = None
+    model: dict[str, object] | None = None
+    parcel: VintedParcelInput | None = None
+    location: str | None = Field(default=None, max_length=64)
+    purchase_price_cents: int | None = None
+
+
+class VintedListingListResponse(BaseModel):
+    """``GET /vinted/listings`` — one page of rows plus the total."""
+
+    items: list[VintedListingRead] = Field(default_factory=list)
+    total: int = 0
+    limit: int = 50
+    offset: int = 0
+
+
+class VintedListingPreviewResponse(BaseModel):
+    """``GET /vinted/listings/{id}/payload`` — the exact body a push would send (0 calls)."""
+
+    listing_id: int
+    payload: dict[str, object] = Field(default_factory=dict)
+
+
+class VintedListingPushResponse(BaseModel):
+    """The result of "Prepare Dotb draft" — a pending item, never a publish."""
+
+    listing: VintedListingRead
+    dotb_item_id: str | None = None
+    created: bool = False
+    photos_uploaded: int = 0
+    photos_total: int = 0
+    dotb_calls: int = 0
+
+
+class VintedListingDeleteResponse(BaseModel):
+    """``DELETE /vinted/listings/{id}`` — the row is gone and the pending item with it."""
+
+    listing_id: int
+    dotb_item_id: str | None = None
+    deleted_on_dotb: bool = False
+    dotb_calls: int = 0
+
+
+# --------------------------------------------------------------------------- #
+# Stage 2B — the paced publish schedule (POST /items/{id}/schedule and friends)
+# --------------------------------------------------------------------------- #
+class VintedListingScheduleRequest(BaseModel):
+    """``POST /vinted/listings/{id}/schedule`` — queue the publish (or only the draft).
+
+    ``publish_at`` is optional: leave it out and the pacer picks the moment (inside the local
+    publishing window, at least ``min_lead_minutes`` away, never on a full day). Send it and the
+    moment is used as given, in UTC or with any offset. ``publish: false`` creates the Vinted
+    **draft** instead of publishing (still one-way: no edits after that).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    publish_at: UtcDatetime | None = None
+    publish: bool = True
+
+
+class VintedListingScheduleResponse(BaseModel):
+    """What one schedule (or one cancel) did — the row plus the moment Dotb was given."""
+
+    listing: VintedListingRead
+    schedule_id: str | None = None
+    publish: bool = True
+    #: The moment the item will publish (null after a cancel), in the policy timezone.
+    publish_at: UtcDatetime | None = None
+    dotb_calls: int = 0
+    warnings: list[str] = Field(default_factory=list)
+
+
+class VintedBulkScheduleRequest(BaseModel):
+    """``POST /vinted/listings/schedule`` — one paced batch, **one** Dotb call."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    listing_ids: list[int] = Field(min_length=1, max_length=50)
+    publish: bool = True
+
+    @field_validator("listing_ids")
+    @classmethod
+    def _no_duplicates(cls, value: list[int]) -> list[int]:
+        if len(set(value)) != len(value):
+            raise ValueError("listing_ids must not repeat a listing.")
+        return value
+
+
+class VintedBulkScheduleResponse(BaseModel):
+    """One outcome per listing, in the order they were sent, plus the slot each one got."""
+
+    items: list[VintedListingScheduleResponse] = Field(default_factory=list)
+    scheduled: int = 0
+    publish: bool = True
+    dotb_calls: int = 0
+
+
+class VintedSellingAccountRead(BaseModel):
+    """An account plus whether it is opted in as a selling account."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    dotb_account_id: str
+    login: str | None = None
+    country: str | None = None
+    is_selling: bool = False
+    is_default_selling: bool = False
+
+
+class VintedSellingAccountListResponse(BaseModel):
+    """``GET /vinted/selling-account`` — every account with the lock's current state."""
+
+    items: list[VintedSellingAccountRead] = Field(default_factory=list)
+    configured: bool = False
+    selling_account_id: str | None = None
+    country: str = "GB"
+    currency: str = "GBP"
+
+
+class VintedSellingAccountUpdate(BaseModel):
+    """``PUT /vinted/selling-account`` — opt an account in (or out) as the selling account."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dotb_account_id: str = Field(min_length=1, max_length=64)
+    is_selling: bool = True
+    is_default: bool = True
+
+
+class VintedListingSettingsRead(BaseModel):
+    """``GET /vinted/listing-settings`` — the stored ``vinted.listing`` document."""
+
+    document: dict[str, object] = Field(default_factory=dict)
+    max_photos: int = 20
+    title_max_chars: int = 100
+    description_max_chars: int = 2000
+    country: str = "GB"
+    currency: str = "GBP"
+
+
+class VintedListingSettingsUpdate(BaseModel):
+    """``PUT /vinted/listing-settings`` — any subset of the ``vinted.listing`` keys."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    selling_account_id: str | None = Field(default=None, max_length=64)
+    country: str | None = Field(default=None, max_length=8)
+    currency: str | None = Field(default=None, max_length=8)
+    default_catalog_id: int | None = None
+    default_status_id: int | None = None
+    default_package_size_id: int | None = None
+    max_photos: int | None = Field(default=None, ge=1, le=20)
+    title_max_chars: int | None = Field(default=None, ge=5, le=100)
+    description_max_chars: int | None = Field(default=None, ge=5, le=2000)
+    publish_spacing_min_minutes: int | None = Field(default=None, ge=1)
+    publish_spacing_max_minutes: int | None = Field(default=None, ge=1)
+    publish_window_start_hour: int | None = Field(default=None, ge=0, le=23)
+    publish_window_end_hour: int | None = Field(default=None, ge=1, le=24)
+    publish_timezone: str | None = Field(default=None, max_length=64)
+    max_publishes_per_day: int | None = Field(default=None, ge=1, le=200)
+    min_lead_minutes: int | None = Field(default=None, ge=0)
+
+
+class VintedCatalogRead(BaseModel):
+    """One Vinted catalog node (``GET /catalogs``)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: int
+    title: str | None = None
+    parent_id: int | None = None
+    is_root: bool | None = None
+    children: list[dict[str, object]] = Field(default_factory=list)
+
+    @field_validator("children", mode="before")
+    @classmethod
+    def _none_to_empty(cls, value: object) -> object:
+        return [] if value is None else value
+
+
+class VintedCatalogListResponse(BaseModel):
+    """``GET /vinted/taxonomy/catalogs`` — the tree for the selling account's country."""
+
+    country: str | None = None
+    cached: bool = False
+    items: list[VintedCatalogRead] = Field(default_factory=list)
+
+
+class VintedCatalogOptionsResponse(BaseModel):
+    """``GET /vinted/taxonomy/catalogs/{id}/options`` — conditions, sizes, attributes, limits."""
+
+    catalog_id: int
+    country: str | None = None
+    conditions: list[dict[str, object]] = Field(default_factory=list)
+    sizes: list[dict[str, object]] = Field(default_factory=list)
+    package_sizes: list[dict[str, object]] = Field(default_factory=list)
+    item_attributes: list[dict[str, object]] = Field(default_factory=list)
+    parcel_measurements: dict[str, object] | None = None
+    #: The documented default picks for this catalog (the ``standard`` package size …).
+    defaults: dict[str, object] = Field(default_factory=dict)
+
+    @field_validator("conditions", "sizes", "package_sizes", "item_attributes", mode="before")
+    @classmethod
+    def _none_to_empty(cls, value: object) -> object:
+        return [] if value is None else value
+
+
+class VintedBrandRead(BaseModel):
+    """One brand row (``GET /brands?q=``)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: int
+    title: str | None = None
+
+
+class VintedColorRead(BaseModel):
+    """One color row (``GET /colors``)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    id: int
+    title: str | None = None
+    hex: str | None = None
+    code: str | None = None
+
+
+class VintedBrandListResponse(BaseModel):
+    """``GET /vinted/taxonomy/brands?q=`` — the brand search results (cached one hour)."""
+
+    q: str = ""
+    cached: bool = False
+    items: list[VintedBrandRead] = Field(default_factory=list)
+
+
+class VintedColorListResponse(BaseModel):
+    """``GET /vinted/taxonomy/colors`` — every Vinted color for the country."""
+
+    country: str | None = None
+    cached: bool = False
+    items: list[VintedColorRead] = Field(default_factory=list)
+
+
 __all__ = [
     "SyncRunStatus",
     "SyncTrigger",
@@ -689,6 +1070,13 @@ __all__ = [
     "VintedBankCsvPreviewRequest",
     "VintedBankCsvPreviewResponse",
     "VintedBankCsvPreviewRowRead",
+    "VintedBrandListResponse",
+    "VintedBrandRead",
+    "VintedCatalogListResponse",
+    "VintedCatalogOptionsResponse",
+    "VintedCatalogRead",
+    "VintedColorListResponse",
+    "VintedColorRead",
     "VintedEventListResponse",
     "VintedEventRead",
     "VintedGenerateSkipRead",
@@ -697,6 +1085,17 @@ __all__ = [
     "VintedInvoiceLineRead",
     "VintedInvoiceListResponse",
     "VintedInvoiceRead",
+    "VintedItemAttributeInput",
+    "VintedListingCreateRequest",
+    "VintedListingDeleteResponse",
+    "VintedListingListResponse",
+    "VintedListingPhotoRead",
+    "VintedListingPreviewResponse",
+    "VintedListingPushResponse",
+    "VintedListingRead",
+    "VintedListingSettingsRead",
+    "VintedListingSettingsUpdate",
+    "VintedListingUpdateRequest",
     "VintedMatchOrderRead",
     "VintedOrderDetailResponse",
     "VintedOrderItemRead",
@@ -711,8 +1110,12 @@ __all__ = [
     "VintedPayoutMatchPreviewResponse",
     "VintedPayoutOrderRead",
     "VintedPayoutProposalRead",
+    "VintedParcelInput",
     "VintedPayoutRead",
     "VintedPayoutStrategy",
+    "VintedSellingAccountListResponse",
+    "VintedSellingAccountRead",
+    "VintedSellingAccountUpdate",
     "VintedSyncRequest",
     "VintedSyncResponse",
     "VintedSyncRunRead",

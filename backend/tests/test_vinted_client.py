@@ -17,27 +17,59 @@ from app.services.vinted.errors import (
 )
 
 from vinted_factory import (
+    ACCOUNT_ID,
     API_PREFIX,
+    ITEM_ID,
+    ITEM_ID_2,
     FakeDotb,
     account_payload,
     event_payload,
+    item_payload,
     make_exploding_client,
     make_vinted_client,
     make_vinted_settings,
     order_payload,
+    schedule_payload,
 )
 
-WRITE_CALLS: list[tuple[str, tuple[Any, ...]]] = [
-    ("create_item", ({"title": "x"},)),
-    ("update_item", ("item-1", {"title": "x"})),
-    ("delete_item", ("item-1",)),
-    ("schedule_publish", ("item-1", {"publish": True})),
-    ("cancel_scheduled_publish", ("item-1",)),
-    ("schedule_bulk_publish", ({"items": []},)),
-    ("pack_order", ("order-1",)),
-    ("unpack_order", ("order-1",)),
-    ("order_shipping_label", ("order-1",)),
-    ("set_order_note", ("order-1", "a note")),
+#: Both gates open: the only settings a Stage 2B schedule write is allowed under.
+BOTH_GATES_OPEN: dict[str, Any] = {
+    "vinted_write_enabled": True,
+    "vinted_direct_publish_enabled": True,
+}
+
+#: The Dotb **pending-item** writes Stage 2A implements: refused by ``VINTED_WRITE_ENABLED``
+#: alone, and only ever refused by it (no Vinted footprint, so no publish gate).
+PENDING_ITEM_WRITES: list[tuple[str, dict[str, Any]]] = [
+    ("create_item", {"payload": {"title": "x"}}),
+    ("update_item", {"item_id": "item-1", "payload": {"title": "x"}}),
+    ("delete_item", {"item_id": "item-1"}),
+    (
+        "upload_item_photo",
+        {
+            "item_id": "item-1",
+            "filename": "front.jpg",
+            "content": b"jpeg-bytes",
+            "content_type": "image/jpeg",
+        },
+    ),
+]
+
+#: The Stage 2B **schedule** writes: they act on Vinted itself, so ``VINTED_WRITE_ENABLED``
+#: alone is not enough — they need ``VINTED_DIRECT_PUBLISH_ENABLED`` too.
+SCHEDULE_WRITES: list[tuple[str, dict[str, Any]]] = [
+    ("schedule_publish", {"item_id": "item-1", "payload": schedule_payload()}),
+    ("cancel_scheduled_publish", {"item_id": "item-1"}),
+    ("schedule_bulk_publish", {"payload": {"items": [schedule_payload()]}}),
+]
+
+#: The order actions: still unimplemented, so refused even with both gates open (``phase``
+#: says which stage will ship them).
+UNIMPLEMENTED_WRITES: list[tuple[str, dict[str, Any]]] = [
+    ("pack_order", {"order_id": "order-1"}),
+    ("unpack_order", {"order_id": "order-1"}),
+    ("order_shipping_label", {"order_id": "order-1"}),
+    ("set_order_note", {"order_id": "order-1", "note": "a note"}),
 ]
 
 
@@ -210,6 +242,67 @@ def test_retries_are_exhausted_on_persistent_5xx() -> None:
     assert fake.calls("GET") == 2
 
 
+def test_the_pending_item_writes_send_one_call_each_and_never_schedule() -> None:
+    fake = FakeDotb()
+    client = make_vinted_client(fake, make_vinted_settings(vinted_write_enabled=True))
+
+    created = client.create_item({"title": "Vintage denim jacket", "vinted_account_id": ACCOUNT_ID})
+    item_id = created["id"]
+    assert created["vinted_id"] is None
+
+    patched = client.update_item(item_id, {"title": "Renamed jacket"})
+    assert patched["title"] == "Renamed jacket"
+
+    uploaded = client.upload_item_photo(
+        item_id, filename="front.jpg", content=b"jpeg-bytes", content_type="image/jpeg"
+    )
+    assert [photo["filename"] for photo in uploaded["photos"]] == ["front.jpg"]
+
+    client.delete_item(item_id)
+
+    assert [(row.method, row.path) for row in fake.requests] == [
+        ("POST", f"{API_PREFIX}/items"),
+        ("PATCH", f"{API_PREFIX}/items/{item_id}"),
+        ("POST", f"{API_PREFIX}/items/{item_id}/photos"),
+        ("DELETE", f"{API_PREFIX}/items/{item_id}"),
+    ]
+    assert client.calls == 4
+    assert fake.items == {}
+
+
+def test_a_photo_slot_conflict_is_retried_and_the_second_upload_lands() -> None:
+    fake = FakeDotb(items={ITEM_ID: item_payload()})
+    fake.photo_conflicts = 1
+    client = make_vinted_client(
+        fake, make_vinted_settings(vinted_write_enabled=True), max_retries=1
+    )
+
+    item = client.upload_item_photo(
+        ITEM_ID, filename="front.jpg", content=b"jpeg-bytes", content_type="image/jpeg"
+    )
+
+    assert [photo["filename"] for photo in item["photos"]] == ["front.jpg"]
+    assert len(fake.find("POST", f"{API_PREFIX}/items/{ITEM_ID}/photos")) == 2
+    assert client.calls == 2
+
+
+def test_a_persistent_photo_slot_conflict_is_surfaced_as_an_api_error() -> None:
+    fake = FakeDotb(items={ITEM_ID: item_payload()})
+    fake.photo_conflicts = 5
+    client = make_vinted_client(
+        fake, make_vinted_settings(vinted_write_enabled=True), max_retries=1
+    )
+
+    with pytest.raises(VintedApiError) as excinfo:
+        client.upload_item_photo(
+            ITEM_ID, filename="front.jpg", content=b"jpeg-bytes", content_type="image/jpeg"
+        )
+
+    assert excinfo.value.http_status == 409
+    assert client.calls == 2
+    assert fake.items[ITEM_ID]["photos"] == []
+
+
 def test_a_connection_failure_is_an_api_error() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused", request=request)
@@ -228,23 +321,79 @@ def test_a_connection_failure_is_an_api_error() -> None:
     assert client.calls == 2
 
 
-@pytest.mark.parametrize(("method", "args"), WRITE_CALLS)
-def test_every_write_is_refused_before_the_transport_is_touched(
-    method: str, args: tuple[Any, ...]
+@pytest.mark.parametrize(("method", "kwargs"), PENDING_ITEM_WRITES)
+def test_pending_item_writes_are_refused_by_the_write_gate(
+    method: str, kwargs: dict[str, Any]
+) -> None:
+    client = make_exploding_client(make_vinted_settings())
+    with pytest.raises(VintedWriteDisabledError) as excinfo:
+        getattr(client, method)(**kwargs)
+
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.code == "VINTED_WRITE_DISABLED"
+    assert excinfo.value.details["method"] == method
+    assert excinfo.value.details["gate"] == "write"
+    assert excinfo.value.details["write_enabled"] is False
+    assert "phase" not in excinfo.value.details
+    assert client.calls == 0
+
+
+@pytest.mark.parametrize(("method", "kwargs"), SCHEDULE_WRITES)
+def test_schedule_writes_need_both_gates(method: str, kwargs: dict[str, Any]) -> None:
+    """The write gate alone is not enough: the publish gate is the one that refuses."""
+    client = make_exploding_client(make_vinted_settings(vinted_write_enabled=True))
+    with pytest.raises(VintedWriteDisabledError) as excinfo:
+        getattr(client, method)(**kwargs)
+
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.code == "VINTED_WRITE_DISABLED"
+    assert excinfo.value.details["method"] == method
+    assert excinfo.value.details["gate"] == "publish"
+    assert excinfo.value.details["direct_publish_enabled"] is False
+    assert "phase" not in excinfo.value.details
+    assert client.calls == 0
+
+
+def test_the_schedule_writes_send_one_call_each_and_never_order() -> None:
+    fake = FakeDotb(items={ITEM_ID: item_payload(), ITEM_ID_2: item_payload(id=ITEM_ID_2)})
+    client = make_vinted_client(fake, make_vinted_settings(**BOTH_GATES_OPEN))
+
+    job = client.schedule_publish(ITEM_ID, schedule_payload())
+    assert job["schedule_id"] == "sched-0001"
+    assert fake.schedules[ITEM_ID]["scheduled_at"] == "2026-12-28T09:30:00+00:00"
+
+    assert client.cancel_scheduled_publish(ITEM_ID)["cancelled"] is True
+    assert fake.schedules == {}
+
+    batch = client.schedule_bulk_publish({"items": [schedule_payload()]})
+    assert [row["schedule_id"] for row in batch["data"]] == ["sched-0002"]
+
+    assert [(row.method, row.path) for row in fake.requests] == [
+        ("POST", f"{API_PREFIX}/items/{ITEM_ID}/schedule"),
+        ("DELETE", f"{API_PREFIX}/items/{ITEM_ID}/schedule"),
+        ("POST", f"{API_PREFIX}/items/schedule"),
+    ]
+    assert client.calls == 3
+
+
+@pytest.mark.parametrize(("method", "kwargs"), UNIMPLEMENTED_WRITES)
+def test_order_actions_stay_unimplemented_after_stage_2b(
+    method: str, kwargs: dict[str, Any]
 ) -> None:
     for settings in (
         make_vinted_settings(),
-        # Even with both gates open, Phase 1A has no write implementation: still refused.
-        make_vinted_settings(vinted_write_enabled=True, vinted_direct_publish_enabled=True),
+        # Even with both gates open there is no implementation for these: still refused.
+        make_vinted_settings(**BOTH_GATES_OPEN),
     ):
         client = make_exploding_client(settings)
         with pytest.raises(VintedWriteDisabledError) as excinfo:
-            getattr(client, method)(*args)
+            getattr(client, method)(**kwargs)
 
         assert excinfo.value.status_code == 409
         assert excinfo.value.code == "VINTED_WRITE_DISABLED"
         assert excinfo.value.details["method"] == method
-        assert excinfo.value.details["phase"] == "1A"
+        assert excinfo.value.details["gate"] == "unimplemented"
+        assert excinfo.value.details["phase"] == "orders"
         assert client.calls == 0
 
 

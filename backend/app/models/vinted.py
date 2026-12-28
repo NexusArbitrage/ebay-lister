@@ -35,12 +35,20 @@ write back to Vinted. Six tables:
   point, so the invoice is dated by the withdrawal and not by the issue moment.
 * :class:`VintedPayoutAdjustment` — the signed non-order lines of a withdrawal (``PROMO_FEE``,
   ``BUMP``, ``WARDROBE_SPOTLIGHT``, ``BALANCE_SPEND``, ``OTHER``), cascaded with the payout.
+* :class:`VintedListing` — the Stage 2A listing bridge (migration ``0026``): one row per item
+  we prepare for Vinted from a local product. ``dotb_item_id`` / ``vinted_id`` are the durable
+  evidence a listing exists on Dotb / on Vinted (see ``ROADMAP.md`` P2-12: a Vinted publish
+  needs both). ``status`` is **our** ladder (``LOCAL`` → ``PENDING`` → ``VINTED_DRAFT`` /
+  ``SCHEDULED`` → ``LIVE``), and the schedule bookkeeping (``schedule_*``, ``publish_at``) is
+  filled in by Stage 2B. Migration ``0026`` also adds ``vinted_accounts.is_selling`` /
+  ``is_default_selling`` (the selling-account lock) and the two Stage 2B listing counters on
+  ``vinted_sync_runs``.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy as sa
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -51,10 +59,15 @@ from app.db.enums import (
     SyncTrigger,
     VintedEventStatus,
     VintedInvoiceDocType,
+    VintedListingSource,
+    VintedListingStatus,
     VintedOrderLifecycle,
     VintedVatTreatment,
     enum_type,
 )
+
+if TYPE_CHECKING:
+    from app.models.product import Product
 
 
 class VintedAccount(Base):
@@ -79,6 +92,15 @@ class VintedAccount(Base):
     bridge_last_seen_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
     #: ``DOTB_API_SCOPES`` at the time of the sync (informational — what the token can read).
     token_scopes: Mapped[str | None] = mapped_column(sa.Text)
+    #: The selling-account lock (migration 0026): ``is_selling`` marks an account listings may
+    #: be created on, ``is_default_selling`` picks the one pre-selected in the UI. Both default
+    #: ``False``: an account is opted in by the owner, never by a sync.
+    is_selling: Mapped[bool] = mapped_column(
+        sa.Boolean, nullable=False, default=False, server_default=sa.text("0")
+    )
+    is_default_selling: Mapped[bool] = mapped_column(
+        sa.Boolean, nullable=False, default=False, server_default=sa.text("0")
+    )
     first_seen_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
     last_synced_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
     raw: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
@@ -347,6 +369,14 @@ class VintedSyncRun(Base):
     credit_notes_issued: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
+    #: Wardrobe rows read and listings upserted by this run (migration 0026; Stage 2B fills
+    #: them — a Phase 1A sync leaves both at 0 because it mirrors orders, not listings).
+    listings_fetched: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    listings_upserted: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
     dotb_calls: Mapped[int] = mapped_column(
         sa.Integer, nullable=False, default=0, server_default=sa.text("0")
     )
@@ -530,10 +560,153 @@ class VintedPayoutAdjustment(Base):
     )
 
 
+class VintedListing(Base):
+    """One item on its way to Vinted — the Stage 2A listing bridge (migration ``0026``).
+
+    The three identities are deliberately separate columns, because each one is a *different*
+    promise:
+
+    * ``dotb_item_id`` (unique) — Dotb accepted the pending item (``POST /items``). Until it is
+      set, nothing exists outside this database;
+    * ``vinted_id`` (unique, nullable) — Vinted has the listing (Dotb sets it once the item is
+      imported). ``NULL`` means "not on Vinted", which is exactly what the roadmap's
+      draft-first rule keys on;
+    * ``sku_code`` / ``product_id`` — the local product the row was built from (``SET NULL``:
+      deleting the product must not delete the audit trail of what was published).
+
+    ``status`` is our own ladder, never a copy of Dotb's ``status`` (that is kept verbatim in
+    ``dotb_item_status``). ``item_payload`` is the exact JSON body last sent to Dotb — the
+    audit of what we asked for, while ``raw`` keeps the last item Dotb answered with.
+    """
+
+    __tablename__ = "vinted_listings"
+
+    id: Mapped[int] = mapped_column(sa.Integer, primary_key=True)
+
+    # --- identity --------------------------------------------------------------- #
+    product_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("products.id", ondelete="SET NULL")
+    )
+    sku_code: Mapped[str | None] = mapped_column(sa.String(64))
+    #: The mirrored account the item was created on (``SET NULL`` keeps the row if it goes).
+    account_id: Mapped[int | None] = mapped_column(
+        sa.ForeignKey("vinted_accounts.id", ondelete="SET NULL")
+    )
+    #: Dotb's account uuid — every ``/items`` call is scoped by it, so it is kept verbatim.
+    dotb_account_id: Mapped[str | None] = mapped_column(sa.String(64))
+    #: Dotb's item uuid: ``POST /items`` returns it and every later call takes it.
+    dotb_item_id: Mapped[str | None] = mapped_column(sa.String(64))
+    #: Vinted's numeric listing id — ``NULL`` until the item is on Vinted.
+    vinted_id: Mapped[int | None] = mapped_column(sa.BigInteger)
+
+    # --- lifecycle -------------------------------------------------------------- #
+    source: Mapped[VintedListingSource] = mapped_column(
+        enum_type(VintedListingSource, "ck_vinted_listings_source"),
+        nullable=False,
+        default=VintedListingSource.LOCAL,
+        server_default=VintedListingSource.LOCAL.value,
+    )
+    status: Mapped[VintedListingStatus] = mapped_column(
+        enum_type(VintedListingStatus, "ck_vinted_listings_status"),
+        nullable=False,
+        default=VintedListingStatus.LOCAL,
+        server_default=VintedListingStatus.LOCAL.value,
+    )
+    #: Dotb's own ``status`` (``pending`` / ``imported``) and Vinted's wardrobe status
+    #: (``active`` / ``draft`` / ``sold`` …), verbatim — ours is ``status`` above.
+    dotb_item_status: Mapped[str | None] = mapped_column(sa.String(32))
+    vinted_status: Mapped[str | None] = mapped_column(sa.String(32))
+    #: Set when a sync noticed the Dotb item is gone (deleted there, not here).
+    missing_on_dotb_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    first_seen_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    last_synced_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    published_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    sold_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    ended_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+
+    # --- payload inputs (what the item is) --------------------------------------- #
+    title: Mapped[str | None] = mapped_column(sa.String(255))
+    description: Mapped[str | None] = mapped_column(sa.Text)
+    #: Integer cents in ``currency`` — the wire format is a decimal string (``"29.90"``).
+    price_cents: Mapped[int | None] = mapped_column(sa.Integer)
+    currency: Mapped[str | None] = mapped_column(sa.String(8))
+    catalog_id: Mapped[int | None] = mapped_column(sa.BigInteger)
+    brand_id: Mapped[int | None] = mapped_column(sa.BigInteger)
+    brand_text: Mapped[str | None] = mapped_column(sa.String(120))
+    #: Vinted condition id (``GET /catalogs/{id}/options`` → ``conditions``).
+    status_id: Mapped[int | None] = mapped_column(sa.BigInteger)
+    size_id: Mapped[int | None] = mapped_column(sa.BigInteger)
+    package_size_id: Mapped[int | None] = mapped_column(sa.BigInteger)
+    color_ids: Mapped[list[int] | None] = mapped_column(sa.JSON)
+    #: ``[{"code": "skirt_length", "ids": [392]}]`` — replaced whole on PATCH.
+    item_attributes: Mapped[list[dict[str, Any]] | None] = mapped_column(sa.JSON)
+    model: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
+    parcel: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
+    #: Dotb-only inventory fields (never sent to Vinted).
+    location: Mapped[str | None] = mapped_column(sa.String(64))
+    purchase_price_cents: Mapped[int | None] = mapped_column(sa.Integer)
+
+    # --- photo bookkeeping ------------------------------------------------------- #
+    #: How many photos Dotb accepted for this item (the photo set is **append-only** there).
+    photos_synced: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    #: SHA-1 of the ordered ``photo.id:revision`` list that was uploaded — a local reorder or
+    #: re-crop changes the fingerprint, and that is what a re-push compares.
+    photos_fingerprint: Mapped[str | None] = mapped_column(sa.String(64))
+    #: Dotb's ``photos`` array verbatim (``image_no`` + ``url``, which may be null).
+    dotb_photos: Mapped[list[dict[str, Any]] | None] = mapped_column(sa.JSON)
+
+    # --- scheduling (Stage 2B fills these) --------------------------------------- #
+    schedule_id: Mapped[str | None] = mapped_column(sa.String(64))
+    schedule_status: Mapped[str | None] = mapped_column(sa.String(32))
+    #: Whether the queued publish goes live (``true``) or leaves a Vinted draft (``false``).
+    publish_wanted: Mapped[bool | None] = mapped_column(sa.Boolean)
+    publish_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    schedule_finished_at: Mapped[datetime | None] = mapped_column(sa.DateTime)
+    schedule_error_code: Mapped[str | None] = mapped_column(sa.String(64))
+    schedule_error_detail: Mapped[str | None] = mapped_column(sa.Text)
+
+    # --- audit -------------------------------------------------------------------- #
+    #: The JSON body last sent to Dotb (the item fields only — never a token).
+    item_payload: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
+    raw: Mapped[dict[str, Any] | None] = mapped_column(sa.JSON)
+    last_error: Mapped[str | None] = mapped_column(sa.Text)
+    attempts: Mapped[int] = mapped_column(
+        sa.Integer, nullable=False, default=0, server_default=sa.text("0")
+    )
+    created_at: Mapped[datetime] = mapped_column(sa.DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        sa.DateTime, nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+    product: Mapped[Product | None] = relationship()
+    account: Mapped[VintedAccount | None] = relationship()
+
+    __table_args__ = (
+        sa.UniqueConstraint("dotb_item_id", name="uq_vinted_listings_dotb_item_id"),
+        sa.UniqueConstraint("vinted_id", name="uq_vinted_listings_vinted_id"),
+        sa.CheckConstraint(
+            "price_cents IS NULL OR price_cents >= 0",
+            name="ck_vinted_listings_price_cents_non_negative",
+        ),
+        sa.CheckConstraint(
+            "purchase_price_cents IS NULL OR purchase_price_cents >= 0",
+            name="ck_vinted_listings_purchase_price_cents_non_negative",
+        ),
+        sa.Index("ix_vinted_listings_product", "product_id"),
+        sa.Index("ix_vinted_listings_sku_code", "sku_code"),
+        sa.Index("ix_vinted_listings_account", "account_id"),
+        sa.Index("ix_vinted_listings_status", "status"),
+        sa.Index("ix_vinted_listings_publish_at", "publish_at"),
+    )
+
+
 __all__ = [
     "VintedAccount",
     "VintedEvent",
     "VintedInvoice",
+    "VintedListing",
     "VintedOrder",
     "VintedOrderItem",
     "VintedPayout",

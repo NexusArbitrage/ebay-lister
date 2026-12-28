@@ -1,4 +1,4 @@
-"""Schema-level guarantees: 39 tables, WAL, foreign keys and the seeded defaults."""
+"""Schema-level guarantees: 40 tables, WAL, foreign keys and the seeded defaults."""
 
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ EXPECTED_TABLES = {
     "vinted_accounts",
     "vinted_events",
     "vinted_invoices",
+    "vinted_listings",
     "vinted_order_items",
     "vinted_orders",
     "vinted_payout_adjustments",
@@ -53,6 +54,7 @@ EXPECTED_SETTING_KEYS = {
     "sku.defaults",
     "listing.defaults",
     "listing.seo_rules",
+    "vinted.listing",
     "vision.defaults",
     "ebay.marketplace",
     "ebay.default_policies",
@@ -69,8 +71,8 @@ EXPECTED_SETTING_KEYS = {
 }
 
 
-def test_model_registry_declares_thirty_nine_tables() -> None:
-    assert len(MODEL_TABLES) == 39
+def test_model_registry_declares_forty_tables() -> None:
+    assert len(MODEL_TABLES) == 40
     assert set(MODEL_TABLES) == EXPECTED_TABLES
 
 
@@ -1002,6 +1004,28 @@ def test_seeded_vinted_invoicing_is_readable(engine) -> None:
     assert row.value["invoice_prefix"] == "VIN"
     assert row.value["next_invoice_number"] == 1
     assert row.value["issue_on"] == "CLEARED_AVAILABLE"
+
+
+def test_seeded_vinted_listing_is_readable(engine) -> None:
+    """The 0026 seed must be exactly the document ``vinted_service`` falls back to (0 calls)."""
+    from app.db.base import get_session_factory
+    from app.models.settings import AppSetting
+    from app.services import vinted_service
+    from sqlalchemy import select
+
+    with get_session_factory()() as session:
+        row = session.execute(
+            select(AppSetting).where(AppSetting.key == "vinted.listing")
+        ).scalar_one()
+
+    assert isinstance(row.value, dict)
+    assert row.value == vinted_service.default_vinted_listing()
+    assert row.value["selling_account_id"] is None
+    assert row.value["country"] == "GB"
+    assert row.value["currency"] == "GBP"
+    assert row.value["max_photos"] == 20
+    assert row.value["publish_spacing_min_minutes"] == 8
+    assert row.value["publish_timezone"] == "Europe/London"
 
 
 def test_vinted_orders_lifecycle_check_rejects_unknown_states(engine) -> None:
@@ -2005,3 +2029,92 @@ def test_ebay_category_conditions_0021_guards_uniqueness_and_positive_ids(engine
             text("DELETE FROM ebay_category_conditions WHERE category_id = '184979'")
         )
 
+
+def test_vinted_listings_migration_round_trips(tmp_path) -> None:
+    """``0026`` must upgrade, downgrade cleanly and upgrade again on a fresh database."""
+    import json
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    backend_root = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "vinted_listings.db"
+    config = Config(str(backend_root / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_root / "alembic"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    def describe() -> tuple[set[str], dict[str, set[str]], dict[str, object]]:
+        local = create_engine(f"sqlite:///{db_path}")
+        try:
+            with local.connect() as connection:
+                tables = {
+                    row[0]
+                    for row in connection.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                columns: dict[str, set[str]] = {}
+                for table in ("vinted_listings", "vinted_accounts", "vinted_sync_runs"):
+                    if table in tables:
+                        columns[table] = {
+                            row[1]
+                            for row in connection.exec_driver_sql(f"PRAGMA table_info({table})")
+                        }
+                setting = connection.execute(
+                    text("SELECT value FROM app_settings WHERE key = 'vinted.listing'")
+                ).scalar()
+        finally:
+            local.dispose()
+        return tables, columns, json.loads(setting) if setting else {}
+
+    command.upgrade(config, "head")
+    tables, columns, document = describe()
+    assert "vinted_listings" in tables
+    assert {
+        "dotb_item_id",
+        "vinted_id",
+        "status",
+        "photos_synced",
+        "item_payload",
+        "publish_at",
+    } <= columns["vinted_listings"]
+    assert {"is_selling", "is_default_selling"} <= columns["vinted_accounts"]
+    assert {"listings_fetched", "listings_upserted"} <= columns["vinted_sync_runs"]
+    assert document["publish_spacing_min_minutes"] == 8
+
+    # The status CHECK constraint and the ``dotb_item_id`` UNIQUE both bite.
+    insert = text(
+        "INSERT INTO vinted_listings "
+        "(dotb_item_id, source, status, photos_synced, attempts, first_seen_at, "
+        "last_synced_at, created_at, updated_at) VALUES "
+        "(:dotb_item_id, 'LOCAL', :status, 0, 0, '2026-12-28 10:00:00', "
+        "'2026-12-28 10:00:00', '2026-12-28 10:00:00', '2026-12-28 10:00:00')"
+    )
+    local = create_engine(f"sqlite:///{db_path}")
+    try:
+        with local.begin() as connection:
+            connection.execute(insert, {"dotb_item_id": "item-1", "status": "PENDING"})
+        with pytest.raises(IntegrityError):
+            with local.begin() as connection:
+                connection.execute(insert, {"dotb_item_id": "item-1", "status": "PENDING"})
+        with pytest.raises(IntegrityError):
+            with local.begin() as connection:
+                connection.execute(insert, {"dotb_item_id": "item-2", "status": "NOPE"})
+    finally:
+        local.dispose()
+
+    command.downgrade(config, "0025")
+    tables, columns, document = describe()
+    assert "vinted_listings" not in tables
+    assert "is_selling" not in columns["vinted_accounts"]
+    assert "listings_fetched" not in columns["vinted_sync_runs"]
+    assert document == {}
+    assert "vinted_accounts" in tables
+
+    command.upgrade(config, "head")
+    tables, columns, document = describe()
+    assert "vinted_listings" in tables
+    assert {"is_selling", "is_default_selling"} <= columns["vinted_accounts"]
+    assert document["publish_spacing_min_minutes"] == 8

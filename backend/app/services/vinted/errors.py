@@ -15,6 +15,16 @@ distinction matters to the UI:
 * :class:`VintedScopeMissingError` — the token lacks a scope the request needs (409).
 * :class:`VintedApiError` — Dotb answered with an error body (502); carries Dotb's own
   ``error.message`` so the UI can show exactly what Dotb said.
+* :class:`VintedSubscriptionRequiredError` — Dotb answered 402: the plan does not cover the
+  Public API (409 here, so the UI shows it as an actionable refusal, not a gateway fault).
+* :class:`VintedItemInvalidError` / :class:`VintedPhotoUploadError` — **our** validation
+  refused a draft before any Dotb call: a title/description/price Dotb would reject (422), or
+  a local photo over 8 MB / not JPEG-PNG-WebP (422).
+* :class:`VintedItemNotEditableError` — the listing is past the Dotb-pending stage (it already
+  has a Vinted draft or is live) and Dotb has no photo-delete route, so an edit is refused
+  (409) instead of half-applied.
+* :class:`VintedListingExistsError` — a ``vinted_listings`` row already exists for the product
+  (409).
 """
 
 from __future__ import annotations
@@ -71,14 +81,133 @@ class VintedScopeMissingError(VintedError):
     )
 
 
+class VintedSubscriptionRequiredError(VintedError):
+    """Dotb refused the key because the plan does not cover the Public API (HTTP 402)."""
+
+    code = "DOTB_PAYMENT_REQUIRED"
+    status_code = 409
+    message = (
+        "The Dotb account has no Boutique AI or Warehouse subscription: the Public API "
+        "(including item drafts) is not available on this plan."
+    )
+
+
+class VintedItemInvalidError(VintedError):
+    """A listing failed our own validation before any Dotb call was made (422)."""
+
+    code = "VINTED_ITEM_INVALID"
+    status_code = 422
+    message = "The Vinted item is not valid yet."
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        field: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.field = field
+        payload_details = dict(details or {})
+        if field:
+            payload_details.setdefault("field", field)
+        super().__init__(message, details=payload_details)
+
+
+class VintedPhotoUploadError(VintedError):
+    """One local photo cannot be sent to Dotb (too large, wrong type, missing file) (422)."""
+
+    code = "VINTED_PHOTO_REJECTED"
+    status_code = 422
+    message = "This photo cannot be uploaded to Dotb."
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        photo_id: int | None = None,
+        reason: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.photo_id = photo_id
+        self.reason = reason
+        payload_details = dict(details or {})
+        if photo_id is not None:
+            payload_details.setdefault("photo_id", photo_id)
+        if reason:
+            payload_details.setdefault("reason", reason)
+        super().__init__(message, details=payload_details)
+
+
+class VintedItemNotEditableError(VintedError):
+    """The listing is past the editable Dotb-pending stage, so a draft edit is refused (409).
+
+    Dotb itself answers 404 for an imported item (``vinted_id`` set) and has no photo-delete
+    route, so the API refuses up front rather than half-applying a change.
+    """
+
+    code = "VINTED_ITEM_NOT_EDITABLE"
+    status_code = 409
+    message = (
+        "This Vinted item is no longer editable: it already has a Vinted draft or is live. "
+        "Delete it and create a new draft to change its photos."
+    )
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        reason: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        self.reason = reason
+        payload_details = dict(details or {})
+        if reason:
+            payload_details.setdefault("reason", reason)
+        super().__init__(message, details=payload_details)
+
+
+class VintedListingExistsError(VintedError):
+    """A listing row already exists for this product (409) — update it, do not create another."""
+
+    code = "VINTED_LISTING_EXISTS"
+    status_code = 409
+    message = (
+        "This product already has a Vinted listing row. Open it to edit, or delete it first."
+    )
+
+    def __init__(self, listing_id: int, *, dotb_item_id: str | None = None) -> None:
+        self.listing_id = listing_id
+        details: dict[str, Any] = {"listing_id": listing_id}
+        if dotb_item_id:
+            details["dotb_item_id"] = dotb_item_id
+        super().__init__(details=details)
+
+
+class VintedSellingAccountMissingError(VintedError):
+    """No Vinted account is marked as a selling account, so no draft can be created (409).
+
+    The selling-account lock: ``vinted_accounts.is_selling`` / ``is_default_selling`` (migration
+    ``0026``) plus ``app_settings['vinted.listing'].selling_account_id``. A sync never opts an
+    account in, so a fresh install answers this until the owner picks one.
+    """
+
+    code = "VINTED_SELLING_ACCOUNT_MISSING"
+    status_code = 409
+    message = (
+        "No Vinted selling account is set. Mark one on the Vinted listings tab (or run a sync "
+        "first): every draft is created on an account you opted in."
+    )
+
+
 class VintedWriteDisabledError(VintedError):
-    """A write was attempted while the integration is read-only (Phase 1A)."""
+    """A write was attempted while its gate is closed, or a write that is still a stub."""
 
     code = "VINTED_WRITE_DISABLED"
     status_code = 409
     message = (
-        "Vinted writes are disabled: this integration is read-only "
-        "(VINTED_WRITE_ENABLED=false) and no write is implemented yet."
+        "Vinted writes are disabled: set VINTED_WRITE_ENABLED=true to prepare Dotb drafts "
+        "(and VINTED_DIRECT_PUBLISH_ENABLED=true for anything that acts on Vinted), or this "
+        "write is not implemented yet."
     )
 
     def __init__(
@@ -265,13 +394,19 @@ __all__ = [
     "VintedCreditNoteNotAllowedError",
     "VintedError",
     "VintedInvoicingDisabledError",
+    "VintedItemInvalidError",
+    "VintedItemNotEditableError",
+    "VintedListingExistsError",
     "VintedNotConfiguredError",
     "VintedOrderInvoicedError",
     "VintedOrderNotIssuableError",
     "VintedPayoutDuplicateError",
     "VintedPayoutOrderConflictError",
     "VintedPayoutUnreconciledError",
+    "VintedPhotoUploadError",
     "VintedScopeMissingError",
+    "VintedSellingAccountMissingError",
+    "VintedSubscriptionRequiredError",
     "VintedVatReviewHoldError",
     "VintedVatSummaryCurrencyError",
     "VintedWebhookNotConfiguredError",
