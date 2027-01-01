@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Nightly local backup for ebay-lister: a WAL-safe database snapshot plus an incremental mirror
+  of data/processed/ into a folder a sync client (Google Drive, iCloud, an external drive)
+  carries off this Mac. Runs backend/scripts/backup_all.py, which is documented in its own
+  docstring; this file only decides when it runs.
+
+  This is a TEMPLATE, tracked in git, and installed by nothing in this repo. To use it:
+
+    1. Make sure the backend virtualenv exists (backend/.venv) and the photo mirror folder
+       already has at least one run in it (run `make backup BACKUP_DEST=...` by hand first).
+
+    2. Copy it into ~/Library/LaunchAgents/, filling in the two placeholders:
+
+         sed -e "s|__REPO_ROOT__|$HOME/Projects/ebay-lister|" \
+             -e "s|__BACKUP_DEST__|$HOME/Library/CloudStorage/GoogleDrive-YOU@example.com/My Drive/ebay-lister-backups|" \
+             scripts/launchd/com.ebay-lister.backup.plist.example \
+             > ~/Library/LaunchAgents/com.ebay-lister.backup.plist
+
+       Do not start with a folder whose sync client is not running: the files would be written
+       locally and never leave the Mac (the script warns about exactly that).
+
+    3. Load it and trigger one run (the job also fires every day at 03:30):
+
+         mkdir -p backend/data/logs
+         launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ebay-lister.backup.plist
+         launchctl kickstart -p gui/$(id -u)/com.ebay-lister.backup
+         tail -f backend/data/logs/backup.log
+
+    4. Unload it again:
+
+         launchctl bootout gui/$(id -u)/com.ebay-lister.backup
+
+  `WorkingDirectory` is the backend/ folder on purpose: DATABASE_URL (sqlite:///./data/db/app.db)
+  and DATA_DIR (./data) are relative, so they resolve here exactly as they do under uvicorn.
+  If you would rather keep the destination in one place, drop the two "--dest" arguments and add
+  <key>EB_LISTER_BACKUP_DEST</key><string>...</string> to EnvironmentVariables instead.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ebay-lister.backup</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__REPO_ROOT__/backend/.venv/bin/python</string>
+        <string>__REPO_ROOT__/backend/scripts/backup_all.py</string>
+        <string>--dest</string>
+        <string>__BACKUP_DEST__</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__REPO_ROOT__/backend</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <!-- 03:30 local time: the ingest watcher is idle, the Mac is usually awake and online. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>3</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
+
+    <!-- Not on load: the nightly interval is the trigger, so a login does not start a second copy. -->
+    <key>RunAtLoad</key>
+    <false/>
+
+    <!-- Same file for both streams: backup_all.py writes one ordered report of the whole run. -->
+    <key>StandardOutPath</key>
+    <string>__REPO_ROOT__/backend/data/logs/backup.log</string>
+    <key>StandardErrorPath</key>
+    <string>__REPO_ROOT__/backend/data/logs/backup.log</string>
+
+    <!-- A background, low-priority job: copying 100+ MB must not slow the machine down. -->
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>Nice</key>
+    <integer>10</integer>
+</dict>
+</plist>

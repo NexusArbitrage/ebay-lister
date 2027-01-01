@@ -1510,6 +1510,97 @@ configured. Restart the API after a restore.
 | Bucket credentials without write access | `502 BACKUP_UPLOAD_FAILED`; card shows the failed attempt and the error; the next tick retries |
 | `restore_db_from_r2.py --download latest --out …` | verifies SHA-256, prints the table count, writes a readable SQLite file; `--out` that exists without `--force` is refused |
 
+## Local nightly backup → Google Drive
+
+The R2 backup above covers the **database only**: photos under `data/processed/` reach the public
+image host only when a listing is *published*, so drafts, `_unassigned/` shots and every
+re-processed file exist on this Mac and nowhere else. `backend/scripts/backup_all.py` closes that
+gap — one run writes a WAL-safe dated snapshot of `app.db` **and** incrementally mirrors
+`data/processed/` into a folder a sync client (Google Drive, iCloud, an external drive) carries
+off the machine. It is stdlib-only, makes no network calls, reads no secret, and is the same
+subsystem `make backup` and the launchd template below run.
+
+**Configuration** — CLI-only (the API never reads these):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `EB_LISTER_BACKUP_DEST` | *(blank)* | the backup folder — required (or `--dest`); the script never guesses a path |
+| `EB_LISTER_BACKUP_DAILY` | `14` | dated DB archives kept |
+| `EB_LISTER_BACKUP_WEEKLY` | `8` | one extra keeper per ISO week for the last N weeks |
+
+On macOS point it **inside** the provider domain, e.g.
+`~/Library/CloudStorage/GoogleDrive-<you>/My Drive/ebay-lister-backups`: the domain root itself is
+read-only (the script says so if you aim at it). If no sync-client process is running the run
+prints a `WARNING:` — with `--strict` that is a failure, so a scheduled job cannot quietly pile up
+local-only "backups".
+
+**Layout**
+
+```
+<dest>/db/ebay-lister-2027-01-01.sqlite3.gz          # one per day, WAL-safe snapshot
+<dest>/db/ebay-lister-2027-01-01.sqlite3.gz.sha256   # sha256sum -c compatible digest
+<dest>/processed/<same tree as data/processed/>
+```
+
+**What one run does**
+
+1. **DB step** — `sqlite3.Connection.backup()` (the helper the R2 backup already uses) into a temp
+   snapshot, `PRAGMA integrity_check`, deterministic gzip, SHA-256 — then the file is **re-read
+   from the destination** and its digest compared, so a truncated sync fails here rather than on
+   restore day. Writes land on a `.part` name and are renamed into place. Re-running the same day
+   skips the archive while its sidecar still matches (`--force` rebuilds it).
+2. **Retention** — keep the newest `--daily` archives plus the newest archive of each of the last
+   `--weekly` ISO weeks. The archive just written is never deleted, and only files named
+   `ebay-lister-<date>.sqlite3.gz` are candidates, so a hand-copied archive in the same folder
+   stays.
+3. **Photo step** — an incremental mirror of `data/processed/`: a file is copied when its size
+   changed or its mtime moved by **more than 2 seconds** (CloudStorage truncates sub-second
+   timestamps; an exact comparison would re-copy every photo every night). Copy-only: an orphan in
+   the mirror stays until `--delete-remote`. `--verify-photos` re-hashes same-size files instead of
+   re-copying them and stamps the source mtime onto the mirror.
+
+**Running it**
+
+```bash
+make backup BACKUP_DEST="/path/to/My Drive/ebay-lister-backups"   # or export EB_LISTER_BACKUP_DEST
+make backup-verify                                                # sidecar + gzip + integrity_check
+cd backend && .venv/bin/python scripts/backup_all.py --dest "…" --dry-run
+```
+
+Idempotent: a second run in the same day prints `database: skipped …` and
+`photos: copied 0 file(s)`. Exit codes: `0` ok, `1` a step failed, `2` misconfigured (no
+destination, or a `--strict` warning).
+
+**Nightly schedule** — `scripts/launchd/com.ebay-lister.backup.plist.example` is the template:
+03:30 local time, `WorkingDirectory` = `backend/` (because `DATABASE_URL` and `DATA_DIR` are
+relative), output appended to `backend/data/logs/backup.log`. It is **not** installed by anything
+in the repo and carries no personal paths — substitute `__REPO_ROOT__` and `__BACKUP_DEST__`, copy
+it to `~/Library/LaunchAgents/`, then
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ebay-lister.backup.plist`; the file's
+header has the exact `sed`/`kickstart`/`bootout` commands. Start the sync client first.
+
+**Restoring the database from it** — stop the backend first (SQLite must not have `app.db` open
+while it is replaced):
+
+```bash
+make restore-db                 # prints the reminder; refuses to overwrite app.db
+make restore-db FORCE=1         # --force, only with the API stopped
+cd backend && .venv/bin/python scripts/backup_all.py --dest "…" --restore-db --out /tmp/app.db
+```
+
+The newest archive is gunzipped to a temp file beside `--out`, `PRAGMA integrity_check` runs, the
+sidecar digest is compared when present, then the verified file is moved into place and stale
+`-wal`/`-shm`/`-journal` sidecars are removed. A bad archive leaves the existing database exactly
+as it was. `make restore-db` deliberately does **not** pass `--force`.
+
+| Check | Expected |
+|---|---|
+| `make backup BACKUP_DEST=/tmp/eb-lister-backup-check`, twice | run 1: `database: wrote ebay-lister-<today>.sqlite3.gz … re-read verified` and `photos: copied N file(s)`; run 2: `database: skipped … already present and verified` and `photos: copied 0 file(s) (0 B), unchanged N` |
+| `ls <dest>/db` | `ebay-lister-<date>.sqlite3.gz` + `.sha256`, no `.part` files |
+| `make backup-verify` | `… integrity_check passed` |
+| `make backup` with no destination anywhere | exit 2, `No backup destination: pass --dest PATH or set EB_LISTER_BACKUP_DEST` |
+| `--strict` into `~/Library/CloudStorage/…` with Google Drive quit | `WARNING:` then exit 2 |
+
 ## Database
 ## COGS, margin and eBay UK comps (ROADMAP P5)
 
