@@ -5,7 +5,7 @@
  * pages never build URLs by hand. PDF routes return absolute URLs for direct links.
  */
 
-import { API_BASE_URL, request } from "./client";
+import { API_BASE_URL, request, requestBinary } from "./client";
 import type {
   AdBatchAction,
   AdBatchResponse,
@@ -67,6 +67,7 @@ import type {
   SkuBatchPage,
   SkuBatchVoidResult,
   SkuDetail,
+  SkuLabelPrintPayload,
   SkuPage,
   SkuStatus,
   InventoryAdResponse,
@@ -239,8 +240,24 @@ export const skuApi = {
   labelSheetUrl: (batch: Pick<SkuBatch, "id">): string =>
     `${API_BASE_URL}/skus/batches/${batch.id}/label-sheet.pdf`,
 
-  singleLabelUrl: (code: string, qrSizeMm = 20): string =>
-    `${API_BASE_URL}/skus/${encodeURIComponent(code)}/label.pdf?qr_size_mm=${qrSizeMm}`,
+  /**
+   * Direct link used by every "label" anchor. `copies` repeats the same sized page, so a
+   * plain `<a target="_blank">` prints N labels with no blob plumbing at all.
+   */
+  singleLabelUrl: (code: string, qrSizeMm = 20, copies = 1): string =>
+    `${API_BASE_URL}/skus/${encodeURIComponent(code)}/label.pdf${queryString({
+      qr_size_mm: qrSizeMm,
+      copies: copies > 1 ? copies : undefined,
+    })}`,
+
+  /**
+   * On-demand label PDF for an explicit list of codes (`POST /skus/labels.pdf`).
+   *
+   * Returns the bytes rather than a URL: the request carries a body (per-code copies, layout),
+   * which a link cannot. Nothing is minted or cached server-side — it is a reprint.
+   */
+  printLabels: (payload: SkuLabelPrintPayload): Promise<Blob> =>
+    requestBinary("/skus/labels.pdf", { method: "POST", body: payload }),
 };
 
 /** Prefix stripped from server-relative URLs before `API_BASE_URL` is prepended. */

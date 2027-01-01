@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.config import Settings, get_settings
 from app.core.paths import get_data_paths
@@ -51,6 +51,63 @@ class SkuBatchCreate(BaseModel):
     )
     include_text: bool = True
     label: str | None = Field(None, max_length=120)
+
+
+class SkuLabelItem(BaseModel):
+    """One code to print on demand, and how many copies of it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sku_code: str = Field(min_length=1, max_length=sku_service.MAX_CODE_LENGTH)
+    copies: int = Field(1, ge=1, le=sku_service.MAX_LABEL_COPIES)
+
+    @field_validator("sku_code")
+    @classmethod
+    def _normalise_code(cls, value: str) -> str:
+        cleaned = value.strip().upper()
+        if not cleaned:
+            raise ValueError("Send a SKU code to print.")
+        return cleaned
+
+
+class SkuLabelPrintRequest(BaseModel):
+    """Payload for ``POST /api/v1/skus/labels.pdf`` — existing codes, on demand.
+
+    Codes are never minted here: each entry must already exist, and copies use ``copies``
+    (a repeated code is a ``422`` so a sheet cannot silently double).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[SkuLabelItem] = Field(
+        min_length=1, max_length=sku_service.MAX_LABEL_ITEMS, description="Codes in sheet order"
+    )
+    layout: str | None = Field(None, max_length=32)
+    qr_size_mm: int | None = Field(
+        None, ge=sku_service.MIN_QR_SIZE_MM, le=sku_service.MAX_QR_SIZE_MM
+    )
+    include_text: bool = True
+
+    @model_validator(mode="after")
+    def _check_items(self) -> SkuLabelPrintRequest:
+        seen: set[str] = set()
+        duplicates: set[str] = set()
+        for item in self.items:
+            if item.sku_code in seen:
+                duplicates.add(item.sku_code)
+            seen.add(item.sku_code)
+        if duplicates:
+            raise ValueError(
+                "Each SKU code may appear once — use `copies` instead of repeating it. "
+                f"Repeated: {', '.join(sorted(duplicates))}"
+            )
+        total = sum(item.copies for item in self.items)
+        if total > sku_service.MAX_LABELS_PER_REQUEST:
+            raise ValueError(
+                f"One PDF may carry at most {sku_service.MAX_LABELS_PER_REQUEST} labels "
+                f"(asked for {total})."
+            )
+        return self
 
 
 class SkuRead(BaseModel):

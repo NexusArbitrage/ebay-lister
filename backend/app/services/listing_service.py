@@ -86,6 +86,11 @@ EDITABLE_NOTES_STATUSES: Final = (
     ProductStatus.PUBLISH_FAILED,
 )
 
+#: Statuses in which the listing quantity may still be edited from the Review Queue. From
+#: ``PUBLISHING`` on, eBay/Inventory own the synced stock figure, so a local-only PATCH would
+#: silently drift from what shoppers can buy — those change stock through the Inventory tab.
+QUANTITY_EDITABLE_STATUSES: Final = EDITABLE_NOTES_STATUSES
+
 #: Statuses a product may be hard-deleted from. Only ``DRAFT``: every other status is either a
 #: promise to eBay/Vinted (``APPROVED`` onwards) or a record of something that already
 #: happened (``PUBLISHED``/``SOLD``/``ENDED``/``ARCHIVED``), and neither may vanish.
@@ -452,6 +457,21 @@ def update_product(db: Session, product_id: int, patch: ProductUpdate) -> Produc
                 details={"product_id": product.id, "status": product.status.value},
             )
         changes.pop("notes")
+    if "quantity" in changes and product.status not in QUANTITY_EDITABLE_STATUSES:
+        # Same carve-out as notes: the editor posts the whole form, so an unchanged quantity
+        # rides along with another edit; a real change on a live listing is refused here,
+        # because eBay/Inventory hold the synced number (see the Inventory tab for live stock).
+        if changes["quantity"] != product.quantity:
+            raise ConflictError(
+                "Quantity is locked once the product is live — change it in Inventory.",
+                code="PRODUCT_QUANTITY_LOCKED",
+                details={
+                    "product_id": product.id,
+                    "status": product.status.value,
+                    "quantity": product.quantity,
+                },
+            )
+        changes.pop("quantity")
     if "item_specifics" in changes:
         changes["item_specifics"] = clean_item_specifics(changes["item_specifics"])
     if "category_id" in changes:
@@ -1116,6 +1136,7 @@ __all__ = [
     "LOCKED_CATEGORY_STATUSES",
     "LOCKED_PHOTO_STATUSES",
     "MAX_PAGE_SIZE",
+    "QUANTITY_EDITABLE_STATUSES",
     "SORT_KEYS",
     "CategoryAssignment",
     "PhotoDeletion",

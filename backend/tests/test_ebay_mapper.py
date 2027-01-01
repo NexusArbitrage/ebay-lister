@@ -73,6 +73,21 @@ def test_inventory_payload_carries_sku_locale_condition_quantity_and_images() ->
     assert payload["product"]["imageUrls"] == ["https://cdn.example.com/a.jpg"]
 
 
+def test_inventory_payload_carries_the_listing_quantity_with_a_floor_of_one() -> None:
+    """The review-queue quantity reaches eBay as-is; a sold-out 0 still maps to 1."""
+    settings = make_settings()
+
+    three = mapper.build_inventory_item_payload(
+        _product(quantity=3), ["https://cdn.example.com/a.jpg"], settings=settings
+    )
+    assert three["availability"]["shipToLocationAvailability"]["quantity"] == 3
+
+    sold_out = mapper.build_inventory_item_payload(
+        _product(quantity=0), ["https://cdn.example.com/a.jpg"], settings=settings
+    )
+    assert sold_out["availability"]["shipToLocationAvailability"]["quantity"] == 1
+
+
 def test_inventory_payload_locale_uses_an_underscore_while_the_header_keeps_its_hyphen() -> None:
     settings = make_settings(ebay_marketplace_id="EBAY_GB")
 

@@ -423,6 +423,52 @@ def test_notes_are_editable_until_published_then_locked(
     assert detail(client, published.product_id)["notes"] == "original notes"
 
 
+def test_quantity_is_editable_until_published_then_locked(
+    client, inbox: Path, db_session: Session
+) -> None:
+    draft = make_product(client, inbox, title="Three-of-a-kind tee")
+    published = make_product(client, inbox, title="Live jacket")
+    failed = make_product(client, inbox, title="Failed publish coat")
+    _set_status(db_session, published.product_id, ProductStatus.PUBLISHED)
+    _set_status(db_session, failed.product_id, ProductStatus.PUBLISH_FAILED)
+
+    # A new draft advertises one, and the editor's PATCH persists a change to it.
+    assert detail(client, draft.product_id)["quantity"] == 1
+    edited = client.patch(f"{PRODUCTS}/{draft.product_id}", json={"quantity": 4})
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["quantity"] == 4
+    assert edited.json()["title"] == "Three-of-a-kind tee"
+
+    # APPROVED and PUBLISH_FAILED are still editable (a failed publish can be fixed).
+    assert client.post(f"{PRODUCTS}/{draft.product_id}/approve").status_code == 200
+    approved = client.patch(f"{PRODUCTS}/{draft.product_id}", json={"quantity": 2})
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["quantity"] == 2
+    assert client.patch(f"{PRODUCTS}/{failed.product_id}", json={"quantity": 3}).status_code == 200
+
+    # 0 is a sold-out/sync outcome written by Inventory, never something the editor sends.
+    zero = client.patch(f"{PRODUCTS}/{draft.product_id}", json={"quantity": 0})
+    assert zero.status_code == 422
+
+    # The editor sends the whole form, so an unchanged quantity may ride along with another
+    # edit to a live listing...
+    same = client.patch(
+        f"{PRODUCTS}/{published.product_id}",
+        json={"quantity": 1, "storage_bin": "BIN-Q1"},
+    )
+    assert same.status_code == 200, same.text
+    assert same.json()["storage_bin"] == "BIN-Q1"
+
+    # ...but a real change after publishing is a 409 and writes nothing.
+    locked = client.patch(f"{PRODUCTS}/{published.product_id}", json={"quantity": 5})
+    assert locked.status_code == 409
+    error = locked.json()["error"]
+    assert error["code"] == "PRODUCT_QUANTITY_LOCKED"
+    assert error["details"]["status"] == "PUBLISHED"
+    assert error["details"]["quantity"] == 1
+    assert detail(client, published.product_id)["quantity"] == 1
+
+
 def test_patch_persists_edits_across_a_reload(client, inbox: Path) -> None:
     seeded = make_product(client, inbox)
     before = detail(client, seeded.product_id)

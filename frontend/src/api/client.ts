@@ -79,7 +79,8 @@ interface RequestOptions {
   signal?: AbortSignal;
 }
 
-export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+/** One timed `fetch` with the transport failures already turned into `ApiError`. */
+async function send(path: string, options: RequestOptions, accept: string): Promise<Response> {
   const { method = "GET", body, timeoutMs = DEFAULT_TIMEOUT_MS, signal } = options;
 
   const controller = new AbortController();
@@ -88,12 +89,11 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     signal.addEventListener("abort", () => controller.abort(), { once: true });
   }
 
-  let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
+    return await fetch(`${API_BASE_URL}${path}`, {
       method,
       headers: {
-        Accept: "application/json",
+        Accept: accept,
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -111,21 +111,60 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   } finally {
     window.clearTimeout(timer);
   }
+}
 
+/** A refusal is still the JSON error envelope, whether the route answers JSON or bytes. */
+function responseError(response: Response, raw: string): ApiError {
+  const envelope = readErrorEnvelope(parseJson(raw));
+  return new ApiError(
+    envelope?.message ?? `Request failed with status ${response.status}`,
+    response.status,
+    envelope?.code ?? `HTTP_${response.status}`,
+    envelope?.details ?? {},
+  );
+}
+
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const response = await send(path, options, "application/json");
   const raw = await response.text();
-  const payload = parseJson(raw);
-
   if (!response.ok) {
-    const envelope = readErrorEnvelope(payload);
-    throw new ApiError(
-      envelope?.message ?? `Request failed with status ${response.status}`,
-      response.status,
-      envelope?.code ?? `HTTP_${response.status}`,
-      envelope?.details ?? {},
-    );
+    throw responseError(response, raw);
   }
+  return parseJson(raw) as T;
+}
 
-  return payload as T;
+/**
+ * `request` for routes that answer with bytes (the label PDFs) instead of JSON.
+ *
+ * The failure path is identical: the backend still sends the error envelope, so a 404/409/422
+ * surfaces as the same `ApiError` with the same `code` and `details`.
+ */
+export async function requestBinary(
+  path: string,
+  options: RequestOptions = {},
+): Promise<Blob> {
+  const response = await send(path, options, "application/pdf");
+  if (!response.ok) {
+    throw responseError(response, await response.text());
+  }
+  return response.blob();
+}
+
+/** An object URL that outlives the tab load before it is reclaimed. */
+export function blobUrl(blob: Blob): string {
+  const url = URL.createObjectURL(blob);
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  return url;
+}
+
+/** Fallback when a popup was blocked: hand the same PDF to the browser's download shelf. */
+export function saveBlob(blob: Blob, filename: string): void {
+  const anchor = document.createElement("a");
+  anchor.href = blobUrl(blob);
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
 }
 
 /** Typed endpoint helpers for the system routes (business modules live in `endpoints.ts`). */

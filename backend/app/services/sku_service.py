@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Sequence
 
 import sqlalchemy as sa
 from sqlalchemy import func, or_, select
@@ -38,6 +39,13 @@ MAX_PREFIX_LENGTH = 16
 MAX_SEPARATOR_LENGTH = 4
 MIN_QR_SIZE_MM = 10
 MAX_QR_SIZE_MM = 60
+MAX_CODE_LENGTH = 64
+
+#: On-demand printing caps (``POST /skus/labels.pdf``): SKUs named in one request, copies of
+#: one SKU, and the total labels a single PDF may carry (the renderer's own ceiling).
+MAX_LABEL_ITEMS = 200
+MAX_LABEL_COPIES = 50
+MAX_LABELS_PER_REQUEST = 500
 
 _PREFIX_PATTERN = re.compile(r"^[A-Z0-9][A-Z0-9_-]*$")
 
@@ -375,6 +383,71 @@ def get_sku(db: Session, code: str) -> Sku:
     if sku is None:
         raise NotFoundError(f"SKU {code!r} does not exist.", code="SKU_NOT_FOUND")
     return sku
+
+
+# ------------------------------------------------------------------ on-demand printing
+
+
+def ensure_printable(sku: Sku) -> Sku:
+    """Refuse a ``VOID`` label: the code is burnt, so its label could never be scanned in."""
+    if sku.status is SkuStatus.VOID:
+        raise ConflictError(
+            f"SKU {sku.code} is VOID — a voided code is burnt and is never reprinted.",
+            code="SKU_VOID",
+            details={"codes": [sku.code], "status": sku.status.value},
+        )
+    return sku
+
+
+def resolve_label_options(
+    layout: str | None, qr_size_mm: int | None, settings: Settings | None = None
+) -> tuple[str, int]:
+    """Layout + QR size for a print, falling back to the configured defaults."""
+    resolved = settings or get_settings()
+    return (
+        _validate_layout(layout if layout is not None else resolved.label_layout),
+        _validate_qr_size(qr_size_mm if qr_size_mm is not None else resolved.label_qr_size_mm),
+    )
+
+
+def resolve_label_codes(db: Session, items: Sequence[tuple[str, int]]) -> list[str]:
+    """Expand ``(code, copies)`` pairs into the exact code list to print, in request order.
+
+    One query for the whole request: every unknown code is reported at once (not just the
+    first) and any ``VOID`` code blocks the whole print. Copies repeat a code so they land in
+    adjacent cells — the sheet reads in the order the operator picked.
+    """
+    wanted = [
+        ((code or "").strip().upper(), copies) for code, copies in items if (code or "").strip()
+    ]
+    if not wanted:
+        raise ValidationAppError(
+            "Send at least one SKU code to print.", details={"items": "must not be empty"}
+        )
+
+    codes = [code for code, _ in wanted]
+    rows = db.execute(select(Sku).where(func.upper(Sku.code).in_(codes))).scalars().all()
+    by_code = {sku.code.upper(): sku for sku in rows}
+
+    missing = sorted({code for code in codes if code not in by_code})
+    if missing:
+        raise NotFoundError(
+            f"Unknown SKU code(s): {', '.join(missing)}.",
+            code="SKU_NOT_FOUND",
+            details={"missing": missing},
+        )
+
+    voided = sorted(
+        {by_code[code].code for code in codes if by_code[code].status is SkuStatus.VOID}
+    )
+    if voided:
+        raise ConflictError(
+            f"SKU {', '.join(voided)} is VOID — a voided code is burnt and is never reprinted.",
+            code="SKU_VOID",
+            details={"codes": voided, "status": SkuStatus.VOID.value},
+        )
+
+    return [by_code[code].code for code, copies in wanted for _ in range(copies)]
 
 
 # ------------------------------------------------------------------------------- helpers

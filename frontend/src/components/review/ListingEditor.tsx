@@ -16,6 +16,8 @@ import type {
   StatusHistoryEntry,
 } from "../../api/types";
 
+import { skuApi } from "../../api/endpoints";
+
 import { CategoryPicker } from "./CategoryPicker";
 import { ItemSpecificsEditor } from "./ItemSpecificsEditor";
 import { MoneyInput } from "./MoneyInput";
@@ -49,6 +51,8 @@ interface ListingEditorProps {
   dirty: boolean;
   /** `false` once the listing is live: the backend refuses a notes edit (409). */
   notesEditable: boolean;
+  /** `false` once the listing is live: eBay/Inventory hold the stock figure (409 after). */
+  quantityEditable: boolean;
   notesSaving: boolean;
   /** `true` right after a notes-only save succeeded (the subtle "Saved" hint). */
   notesSaved: boolean;
@@ -90,6 +94,7 @@ export function ListingEditor({
   generating,
   dirty,
   notesEditable,
+  quantityEditable,
   notesSaving,
   notesSaved,
   onFormChange,
@@ -163,6 +168,15 @@ export function ListingEditor({
                 unsaved edits
               </span>
             ) : null}
+            <a
+              className="rounded-md border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-600 transition-colors hover:border-brand-300 hover:text-brand-700"
+              href={skuApi.singleLabelUrl(product.sku_code, 20, form.quantity)}
+              target="_blank"
+              rel="noreferrer"
+              title="A PDF with one label per page — one page per unit of quantity"
+            >
+              Print {form.quantity} label{form.quantity === 1 ? "" : "s"}
+            </a>
           </div>
           <p className="mt-1 text-xs text-slate-500">
             {product.active_photo_count} listing photo(s) ·{" "}
@@ -363,6 +377,35 @@ export function ListingEditor({
               onChange={(cents) => onFormChange({ priceCents: cents })}
             />
             <FieldError message={fieldErrors.price_cents} />
+          </label>
+
+          <label className="grid gap-1 text-xs font-medium text-slate-600">
+            Quantity
+            <input
+              type="number"
+              min={1}
+              step={1}
+              value={form.quantity}
+              disabled={busy || !quantityEditable}
+              onChange={(event) =>
+                onFormChange({
+                  quantity: Math.max(1, Math.floor(Number(event.target.value) || 1)),
+                })
+              }
+              className={[
+                "rounded-lg border px-3 py-2 text-sm text-slate-900 outline-none focus:ring-2",
+                fieldErrors.quantity
+                  ? "border-rose-300 focus:border-rose-400 focus:ring-rose-100"
+                  : "border-slate-300 focus:border-brand-500 focus:ring-brand-100",
+                quantityEditable ? "" : "border-slate-200 bg-slate-50 text-slate-500",
+              ].join(" ")}
+            />
+            <span className="text-[11px] font-normal text-slate-400">
+              {quantityEditable
+                ? "How many you have to sell — eBay lists this as the available quantity. Minimum 1; sold-out (0) is written by Inventory."
+                : "Locked — live stock changes on the Inventory tab (one eBay call per edit)."}
+            </span>
+            <FieldError message={fieldErrors.quantity} />
           </label>
 
           <label className="grid gap-1 text-xs font-medium text-slate-600">

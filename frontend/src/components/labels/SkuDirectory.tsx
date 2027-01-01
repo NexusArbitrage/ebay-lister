@@ -13,6 +13,8 @@ interface SkuDirectoryProps {
   onQueryChange: (query: string) => void;
   onPageChange: (page: number) => void;
   onVoid: (code: string) => void;
+  /** Put a row into the on-demand print list above (copies are edited there). */
+  onAddToPrint: (code: string) => void;
 }
 
 const STATUS_FILTERS: readonly (SkuStatus | "ALL")[] = [
@@ -45,6 +47,7 @@ export function SkuDirectory({
   onQueryChange,
   onPageChange,
   onVoid,
+  onAddToPrint,
 }: SkuDirectoryProps) {
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const firstRow = total === 0 ? 0 : (page - 1) * pageSize + 1;
@@ -118,6 +121,19 @@ export function SkuDirectory({
                   </td>
                   <td className="px-4 py-2.5">
                     <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        className={BUTTON_CLASS}
+                        disabled={busy || sku.status === "VOID"}
+                        title={
+                          sku.status === "VOID"
+                            ? "A voided code is burnt — its label could never be scanned in."
+                            : "Add this code to the on-demand print list above"
+                        }
+                        onClick={() => onAddToPrint(sku.code)}
+                      >
+                        Add to print
+                      </button>
                       <a
                         className={BUTTON_CLASS}
                         href={skuApi.singleLabelUrl(sku.code)}

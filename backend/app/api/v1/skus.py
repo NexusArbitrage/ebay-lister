@@ -12,6 +12,7 @@ from fastapi import APIRouter, Query, Response, status
 from fastapi.responses import FileResponse
 
 from app.api.deps import DbSession, SettingsDep
+from app.db.base import utcnow
 from app.db.enums import SkuStatus
 from app.schemas.sku import (
     LayoutsResponse,
@@ -21,6 +22,7 @@ from app.schemas.sku import (
     SkuBatchRead,
     SkuBatchVoidResponse,
     SkuDetail,
+    SkuLabelPrintRequest,
     SkuPage,
     SkuProductSummary,
     SkuRead,
@@ -135,6 +137,38 @@ def regenerate_label_sheet(batch_id: int, db: DbSession) -> SkuBatchDetail:
 
 
 @router.post(
+    "/labels.pdf",
+    response_class=Response,
+    responses=PDF_RESPONSES,
+    summary="Print labels for specific SKU codes on demand",
+)
+def print_labels(payload: SkuLabelPrintRequest, db: DbSession, settings: SettingsDep) -> Response:
+    """Render ``copies`` of each requested code as a fresh PDF — nothing is minted or cached.
+
+    A reprint: the codes must already exist (an unknown one is a ``404`` listing every miss,
+    a ``VOID`` one a ``409``), batch rows and their ``pdf_path`` are never touched, and the
+    sheet carries the codes in request order with each code's copies adjacent.
+    """
+    layout, qr_size_mm = sku_service.resolve_label_options(
+        payload.layout, payload.qr_size_mm, settings
+    )
+    codes = sku_service.resolve_label_codes(
+        db, [(item.sku_code, item.copies) for item in payload.items]
+    )
+    pdf_bytes = label_service.render_labels_pdf(
+        codes, layout=layout, qr_size_mm=qr_size_mm, include_text=payload.include_text
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="labels-{utcnow():%Y-%m-%d}.pdf"',
+            "Cache-Control": "no-cache",
+        },
+    )
+
+
+@router.post(
     "/batches/{batch_id}/void-unassigned",
     response_model=SkuBatchVoidResponse,
     summary="Void the remaining unused codes in a batch",
@@ -194,13 +228,23 @@ def get_sku(code: str, db: DbSession) -> SkuDetail:
 def download_single_label(
     code: str,
     db: DbSession,
-    qr_size_mm: int = Query(20, ge=10, le=sku_service.MAX_QR_SIZE_MM),
+    qr_size_mm: int = Query(20, ge=sku_service.MIN_QR_SIZE_MM, le=sku_service.MAX_QR_SIZE_MM),
     include_text: bool = Query(True),
+    copies: int = Query(
+        1,
+        ge=1,
+        le=sku_service.MAX_LABEL_COPIES,
+        description="How many identical labels to print (one page each)",
+    ),
 ) -> Response:
-    """A one-label page, sized to the label (handy for reprints from the shelf)."""
-    sku = sku_service.get_sku(db, code)
+    """One label per page, sized to the label — reprint a code N times from a plain link.
+
+    A ``VOID`` code is refused (``409``): the label would be waste, since the code can never
+    be ingested again.
+    """
+    sku = sku_service.ensure_printable(sku_service.get_sku(db, code))
     pdf_bytes = label_service.generate_single_label_pdf(
-        sku, qr_size_mm=qr_size_mm, include_text=include_text
+        sku, qr_size_mm=qr_size_mm, include_text=include_text, copies=copies
     )
     return Response(
         content=pdf_bytes,

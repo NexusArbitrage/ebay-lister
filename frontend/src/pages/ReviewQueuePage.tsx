@@ -121,6 +121,13 @@ const NOTES_EDITABLE_STATUSES = new Set<ProductStatus>([
   "PUBLISH_FAILED",
 ]);
 
+/**
+ * Mirrors the backend's `QUANTITY_EDITABLE_STATUSES`: the listing quantity is editable until
+ * the item is live. From `PUBLISHING` on, eBay/Inventory hold the synced stock figure, so the
+ * API answers `409 PRODUCT_QUANTITY_LOCKED` for a change and the editor points at Inventory.
+ */
+const QUANTITY_EDITABLE_STATUSES = NOTES_EDITABLE_STATUSES;
+
 /** Field-level messages the approval endpoint returns under `details.fields`. */
 function fieldErrorsFrom(error: unknown): Record<string, string> {
   if (!(error instanceof ApiError)) return {};
@@ -1300,6 +1307,7 @@ export function ReviewQueuePage() {
                 generating={generating}
                 dirty={dirty}
                 notesEditable={NOTES_EDITABLE_STATUSES.has(detail.status)}
+                quantityEditable={QUANTITY_EDITABLE_STATUSES.has(detail.status)}
                 notesSaving={notesSaving}
                 notesSaved={notesSavedFor === detail.id}
                 onFormChange={onFormChange}

@@ -191,6 +191,9 @@ class ProductUpdate(BaseModel):
     #: issue time, and an already-issued document keeps its snapshot.
     vat_treatment: VintedVatTreatment | None = None
     currency: CurrencyStr | None = None
+    #: Stock the listing advertises (eBay ``quantity``). ``ge=1``: ``0`` is a sold-out/sync
+    #: outcome written by Inventory, never something the editor hands in.
+    #: Editable on DRAFT / APPROVED / PUBLISH_FAILED only (409 PRODUCT_QUANTITY_LOCKED after).
     quantity: Annotated[int, Field(ge=1)] | None = None
 
     storage_bin: BinStr | None = None

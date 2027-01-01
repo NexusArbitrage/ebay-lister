@@ -150,6 +150,66 @@ def test_single_label_pdf_is_one_sized_page(db_session) -> None:
     assert sku.code.encode() in pdf
 
 
+def test_on_demand_sheet_keeps_request_order_not_counter_order() -> None:
+    """A reprint follows the operator's list: later code first, no sorting by sequence."""
+    pdf = label_service.render_labels_pdf(
+        ["SKU-0009", "SKU-0002"], layout="avery_5160", qr_size_mm=20
+    )
+
+    assert pdf.startswith(b"%PDF")
+    assert count_pdf_pages(pdf) == 1
+    assert pdf.index(b"SKU-0009") < pdf.index(b"SKU-0002")
+
+
+def test_on_demand_sheet_repeats_a_code_once_per_copy() -> None:
+    pdf = label_service.render_labels_pdf(
+        ["SKU-0007", "SKU-0007", "SKU-0001"], layout="avery_5160", qr_size_mm=20
+    )
+
+    assert pdf.count(b"SKU-0007") == 2
+    assert pdf.count(b"SKU-0001") == 1
+
+
+def test_on_demand_sheet_paginates_by_the_preset() -> None:
+    avery = label_service.render_labels_pdf(["SKU-0001"] * 31, layout="avery_5160")
+    assert count_pdf_pages(avery) == 2
+
+    # A warm roll holds one label per page: three copies are three pages.
+    thermal = label_service.render_labels_pdf(["SKU-0001"] * 3, layout="thermal_50x25")
+    assert count_pdf_pages(thermal) == 3
+
+
+def test_on_demand_sheet_refuses_more_labels_than_the_cap() -> None:
+    with pytest.raises(ValidationAppError) as excinfo:
+        label_service.render_labels_pdf(["SKU-0001"] * (label_service.MAX_LABELS_PER_PDF + 1))
+
+    assert excinfo.value.status_code == 422
+    assert "labels" in excinfo.value.details
+
+
+def test_single_label_copies_repeat_the_sized_page(db_session) -> None:
+    batch = sku_service.create_batch(db_session, count=1, prefix="COPIES")
+    db_session.commit()
+    sku = batch.skus[0]
+
+    pdf = label_service.generate_single_label_pdf(sku, qr_size_mm=20, copies=3)
+
+    assert count_pdf_pages(pdf) == 3
+    # One printed code per page, plus the one PDF title that names it.
+    assert pdf.count(sku.code.encode()) == 4
+
+
+def test_single_label_rejects_a_zero_or_oversized_copy_count(db_session) -> None:
+    batch = sku_service.create_batch(db_session, count=1, prefix="BADCOPY")
+    db_session.commit()
+    sku = batch.skus[0]
+
+    for copies in (0, label_service.MAX_LABELS_PER_PDF + 1):
+        with pytest.raises(ValidationAppError) as excinfo:
+            label_service.generate_single_label_pdf(sku, copies=copies)
+        assert excinfo.value.status_code == 422
+
+
 def test_rendered_cell_sizes_stay_within_nominal() -> None:
     """A4 cells shrink to fit vertically; Avery cells keep their nominal size."""
     avery = label_service.get_preset("avery_5160")

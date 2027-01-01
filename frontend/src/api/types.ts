@@ -197,6 +197,27 @@ export interface SkuBatchCreatePayload {
   label?: string;
 }
 
+/** One code to print on demand, and how many copies of it (1–50). */
+export interface SkuLabelItem {
+  sku_code: string;
+  copies?: number;
+}
+
+/**
+ * Body for `POST /api/v1/skus/labels.pdf`: existing codes only, in sheet order.
+ *
+ * A code may appear once — repeat it with `copies`; the API rejects a duplicate with `422`.
+ * Caps: 200 SKUs, 50 copies each, 500 labels per PDF.
+ */
+export interface SkuLabelPrintPayload {
+  items: SkuLabelItem[];
+  /** Layout preset key; omitted uses the `label_layout` setting. */
+  layout?: string | null;
+  /** QR size in mm (10–60); omitted uses the `label_qr_size_mm` setting. */
+  qr_size_mm?: number | null;
+  include_text?: boolean;
+}
+
 export interface SkuBatchVoidResult {
   batch_id: number;
   count: number;

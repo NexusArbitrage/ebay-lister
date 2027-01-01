@@ -49,6 +49,9 @@ CELL_PADDING_MM = 1.0
 MIN_CELL_PADDING_MM = 0.4
 #: Never render a QR smaller than this (mm) — below it a phone camera struggles.
 MIN_QR_MM = 6.0
+#: Hard ceiling on labels in one PDF, so an on-demand print can never tie up the renderer
+#: (mirrors ``sku_service.MAX_LABELS_PER_REQUEST``, which rejects the request before this).
+MAX_LABELS_PER_PDF = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +259,61 @@ def pdf_filename(batch: SkuBatch) -> str:
     return f"batch-{stamp:%Y-%m-%d}-{batch.id:03d}.pdf"
 
 
+def _render_sheet(
+    codes: Sequence[str],
+    preset: LayoutPreset,
+    *,
+    qr_size_mm: float,
+    include_text: bool,
+    title: str,
+    subject: str,
+) -> bytes:
+    """Draw ``codes`` onto ``preset``'s grid and return the PDF bytes.
+
+    The order is the caller's (a code may repeat, so its copies sit next to each other) —
+    nothing is sorted here. An empty list still renders one page carrying a note, so a
+    download can never hand back a file with no pages at all.
+    """
+    if len(codes) > MAX_LABELS_PER_PDF:
+        raise ValidationAppError(
+            f"One PDF may carry at most {MAX_LABELS_PER_PDF} labels.",
+            details={"labels": f"must be at most {MAX_LABELS_PER_PDF}"},
+        )
+
+    origins = preset.cell_origins()
+    cell_width_mm, cell_height_mm = preset.effective_cell_mm
+
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=preset.page_size_points, pageCompression=0)
+    pdf.setTitle(title)
+    pdf.setAuthor("ebay-lister")
+    pdf.setSubject(subject)
+
+    for index, code in enumerate(codes):
+        slot = index % preset.per_page
+        if slot == 0 and index > 0:
+            pdf.showPage()
+        x_mm, y_mm = origins[slot]
+        _draw_label(
+            pdf,
+            x_mm=x_mm,
+            y_mm=y_mm,
+            cell_width_mm=cell_width_mm,
+            cell_height_mm=cell_height_mm,
+            code=code,
+            qr_size_mm=qr_size_mm,
+            include_text=include_text,
+        )
+
+    if not codes:
+        pdf.setFont(TEXT_FONT, 10)
+        pdf.drawString(10 * mm, 10 * mm, "No SKUs in this batch.")
+
+    pdf.showPage()
+    pdf.save()
+    return buffer.getvalue()
+
+
 def generate_batch_pdf(
     batch: SkuBatch,
     skus: Sequence[Sku],
@@ -278,48 +336,64 @@ def generate_batch_pdf(
 
     preset = get_preset(batch.layout)
     ordered = sorted(skus, key=lambda sku: sku.sequence_number)
-    origins = preset.cell_origins()
-    cell_width_mm, cell_height_mm = preset.effective_cell_mm
-
-    pdf = canvas.Canvas(str(target), pagesize=preset.page_size_points, pageCompression=0)
-    pdf.setTitle(
-        f"{batch.prefix} labels {batch.start_number}"
-        f"-{batch.start_number + batch.count - 1} ({preset.key})"
-    )
-    pdf.setAuthor("ebay-lister")
-    pdf.setSubject(f"QR SKU label sheet - {preset.name}")
-
-    for index, sku in enumerate(ordered):
-        slot = index % preset.per_page
-        if slot == 0 and index > 0:
-            pdf.showPage()
-        x_mm, y_mm = origins[slot]
-        _draw_label(
-            pdf,
-            x_mm=x_mm,
-            y_mm=y_mm,
-            cell_width_mm=cell_width_mm,
-            cell_height_mm=cell_height_mm,
-            code=sku.code,
+    target.write_bytes(
+        _render_sheet(
+            [sku.code for sku in ordered],
+            preset,
             qr_size_mm=batch.qr_size_mm,
             include_text=batch.include_text,
+            title=(
+                f"{batch.prefix} labels {batch.start_number}"
+                f"-{batch.start_number + batch.count - 1} ({preset.key})"
+            ),
+            subject=f"QR SKU label sheet - {preset.name}",
         )
-
-    if not ordered:
-        pdf.setFont(TEXT_FONT, 10)
-        pdf.drawString(10 * mm, 10 * mm, "No SKUs in this batch.")
-
-    pdf.showPage()
-    pdf.save()
+    )
 
     batch.pdf_path = filename
     return target
 
 
-def generate_single_label_pdf(
-    sku: Sku, qr_size_mm: float = 20.0, *, include_text: bool = True
+def render_labels_pdf(
+    codes: Sequence[str],
+    *,
+    layout: str = DEFAULT_LAYOUT,
+    qr_size_mm: float = 25.0,
+    include_text: bool = True,
+    title: str | None = None,
 ) -> bytes:
-    """Render one label on its own tiny page and return the PDF bytes."""
+    """Render an on-demand sheet for an explicit list of codes and return the PDF bytes.
+
+    ``codes`` is what gets printed, verbatim: copies are already expanded by the caller and
+    the order is the order on the sheet. Nothing is cached (no batch row is touched) and no
+    SKU is minted — this is a reprint of codes that already exist.
+    """
+    preset = get_preset(layout)
+    label_count = len(codes)
+    return _render_sheet(
+        codes,
+        preset,
+        qr_size_mm=qr_size_mm,
+        include_text=include_text,
+        title=title or f"{label_count} label{'s' if label_count != 1 else ''} ({preset.key})",
+        subject=f"QR SKU labels - {preset.name}",
+    )
+
+
+def generate_single_label_pdf(
+    sku: Sku, qr_size_mm: float = 20.0, *, include_text: bool = True, copies: int = 1
+) -> bytes:
+    """Render one label on its own tiny page, ``copies`` times, and return the PDF bytes.
+
+    A roll printer feeds one label per page, so ``copies`` repeats the same sized page —
+    three copies really are three labels, not three cells on a sheet.
+    """
+    if copies < 1 or copies > MAX_LABELS_PER_PDF:
+        raise ValidationAppError(
+            f"Copies must be between 1 and {MAX_LABELS_PER_PDF}.",
+            details={"copies": f"must be between 1 and {MAX_LABELS_PER_PDF}"},
+        )
+
     width_mm = max(45.0, float(qr_size_mm) + 14.0)
     height_mm = float(qr_size_mm) + (12.0 if include_text else 8.0)
 
@@ -327,16 +401,17 @@ def generate_single_label_pdf(
     pdf = canvas.Canvas(buffer, pagesize=(width_mm * mm, height_mm * mm), pageCompression=0)
     pdf.setTitle(f"{sku.code} label")
     pdf.setAuthor("ebay-lister")
-    _draw_label(
-        pdf,
-        x_mm=0.0,
-        y_mm=0.0,
-        cell_width_mm=width_mm,
-        cell_height_mm=height_mm,
-        code=sku.code,
-        qr_size_mm=qr_size_mm,
-        include_text=include_text,
-    )
-    pdf.showPage()
+    for _ in range(copies):
+        _draw_label(
+            pdf,
+            x_mm=0.0,
+            y_mm=0.0,
+            cell_width_mm=width_mm,
+            cell_height_mm=height_mm,
+            code=sku.code,
+            qr_size_mm=qr_size_mm,
+            include_text=include_text,
+        )
+        pdf.showPage()
     pdf.save()
     return buffer.getvalue()

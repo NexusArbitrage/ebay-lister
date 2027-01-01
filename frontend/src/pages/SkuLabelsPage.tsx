@@ -12,6 +12,8 @@ import type {
 import { PageHeader } from "../components/PageHeader";
 import { BatchTable } from "../components/labels/BatchTable";
 import { GenerateBatchForm } from "../components/labels/GenerateBatchForm";
+import { PrintLabelsPanel } from "../components/labels/PrintLabelsPanel";
+import type { PrintListItem } from "../components/labels/PrintLabelsPanel";
 import { SkuDirectory } from "../components/labels/SkuDirectory";
 
 const SKU_PAGE_SIZE = 25;
@@ -49,6 +51,8 @@ export function SkuLabelsPage() {
   const [status, setStatus] = useState<SkuStatus | "ALL">("ALL");
   const [query, setQuery] = useState("");
   const [skuPage, setSkuPage] = useState(1);
+  /** The on-demand print list: owned here so the directory can append to it. */
+  const [printItems, setPrintItems] = useState<PrintListItem[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -192,6 +196,16 @@ export function SkuLabelsPage() {
     setSkuPage(1);
   };
 
+  /**
+   * Hand a directory row to the print list. A code already in the list is left alone (copies
+   * are edited there), so a double click cannot silently double the print run.
+   */
+  const addToPrint = (code: string) => {
+    setPrintItems((current) =>
+      current.some((item) => item.code === code) ? current : [...current, { code, copies: 1 }],
+    );
+  };
+
   return (
     <>
       <PageHeader
@@ -234,6 +248,13 @@ export function SkuLabelsPage() {
           />
         </section>
 
+        <PrintLabelsPanel
+          layouts={layouts}
+          defaultLayout={defaultLayout}
+          items={printItems}
+          onItemsChange={setPrintItems}
+        />
+
         <SkuDirectory
           skus={skus}
           total={skuTotal}
@@ -248,6 +269,7 @@ export function SkuLabelsPage() {
           onVoid={(code) => {
             void voidSku(code);
           }}
+          onAddToPrint={addToPrint}
         />
       </div>
     </>

@@ -369,7 +369,10 @@ def update_product(product_id: int, payload: ProductUpdate, db: DbSession) -> Pr
     treatment printed on a future Vinted invoice) changes without the listing changing.
     ``notes`` (the "Notes for AI" field) is editable on ``DRAFT``, ``APPROVED``
     and ``PUBLISH_FAILED`` only; on a published/sold/ended/archived item it is frozen and
-    returns ``409 PRODUCT_NOTES_LOCKED``. Copy fields are checked against the same
+    returns ``409 PRODUCT_NOTES_LOCKED``. ``quantity`` follows the same rule
+    (``409 PRODUCT_QUANTITY_LOCKED`` once live, pointed at the Inventory tab, because eBay
+    and Inventory hold the synced stock figure); an unchanged value rides along with any
+    other edit. Copy fields are checked against the same
     guardrails the generator enforces; a rejected edit changes nothing and returns
     ``422 LISTING_COPY_INVALID`` with ``details.fields`` keyed by input name.
     """

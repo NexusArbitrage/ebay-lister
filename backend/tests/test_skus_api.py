@@ -7,7 +7,7 @@ import re
 from app.db.base import get_session_factory
 from app.db.enums import SkuStatus
 from app.models.product import Product
-from app.models.sku import Sku
+from app.models.sku import Sku, SkuBatch
 from sqlalchemy import select
 
 _PDF_PAGE = re.compile(rb"/Type\s*/Page\b")
@@ -209,6 +209,135 @@ def test_single_label_pdf(client) -> None:
     assert len(_PDF_PAGE.findall(response.content)) == 1
 
 
+def count_rows(model) -> int:
+    """Total rows in a table — the reprint tests assert that number never moves."""
+    with get_session_factory()() as session:
+        return len(session.execute(select(model)).scalars().all())
+
+
+def test_print_labels_renders_copies_of_one_code(client) -> None:
+    batch = create_batch(client, count=2, prefix="PRINT")
+    codes = [sku["code"] for sku in batch["skus"]]
+
+    response = client.post(
+        "/api/v1/skus/labels.pdf",
+        json={"items": [{"sku_code": codes[0], "copies": 3}], "layout": "thermal_50x25"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/pdf"
+    assert "inline" in response.headers["content-disposition"]
+    assert response.content.startswith(b"%PDF")
+    # A roll holds one label per page, so three copies really are three labels.
+    assert len(_PDF_PAGE.findall(response.content)) == 3
+    assert response.content.count(codes[0].encode()) == 3
+    assert codes[1].encode() not in response.content
+
+
+def test_print_labels_is_a_reprint_and_mints_nothing(client) -> None:
+    batch = create_batch(client, count=2, prefix="REPRINT")
+    codes = [sku["code"] for sku in batch["skus"]]
+    skus_before = count_rows(Sku)
+    batches_before = count_rows(SkuBatch)
+
+    response = client.post(
+        "/api/v1/skus/labels.pdf",
+        # Lowercase and unpadded on purpose: the code is normalised like `GET /skus/{code}`.
+        json={"items": [{"sku_code": codes[0].lower()}, {"sku_code": codes[1], "copies": 2}]},
+    )
+
+    assert response.status_code == 200, response.text
+    assert count_rows(Sku) == skus_before
+    assert count_rows(SkuBatch) == batches_before
+    # No batch gained a cached sheet, and the sheet is one Letter page for three labels.
+    detail = client.get(f"/api/v1/skus/batches/{batch['id']}").json()
+    assert detail["pdf_path"] is None
+    assert detail["pdf_available"] is False
+    assert len(_PDF_PAGE.findall(response.content)) == 1
+    assert response.content.index(codes[0].encode()) < response.content.index(codes[1].encode())
+
+
+def test_print_labels_reports_every_unknown_code(client) -> None:
+    batch = create_batch(client, count=1, prefix="KNOWN")
+    code = batch["skus"][0]["code"]
+
+    response = client.post(
+        "/api/v1/skus/labels.pdf",
+        json={
+            "items": [
+                {"sku_code": code},
+                {"sku_code": "NOPE-0001"},
+                {"sku_code": "NOPE-0002"},
+            ]
+        },
+    )
+
+    assert response.status_code == 404
+    error = response.json()["error"]
+    assert error["code"] == "SKU_NOT_FOUND"
+    assert error["details"]["missing"] == ["NOPE-0001", "NOPE-0002"]
+
+
+def test_print_labels_and_single_label_refuse_a_void_code(client) -> None:
+    batch = create_batch(client, count=1, prefix="BURNT")
+    code = batch["skus"][0]["code"]
+    assert client.post(f"/api/v1/skus/{code}/void").status_code == 200
+
+    response = client.post("/api/v1/skus/labels.pdf", json={"items": [{"sku_code": code}]})
+    assert response.status_code == 409
+    error = response.json()["error"]
+    assert error["code"] == "SKU_VOID"
+    assert error["details"]["codes"] == [code]
+
+    single = client.get(f"/api/v1/skus/{code}/label.pdf")
+    assert single.status_code == 409
+    assert single.json()["error"]["code"] == "SKU_VOID"
+
+
+def test_print_labels_rejects_bad_payloads(client) -> None:
+    batch = create_batch(client, count=1, prefix="CAPS")
+    code = batch["skus"][0]["code"]
+
+    for payload in (
+        {"items": []},
+        {"items": [{"sku_code": ""}]},
+        {"items": [{"sku_code": code, "copies": 0}]},
+        {"items": [{"sku_code": code, "copies": 51}]},
+        # A repeated code is a 422 — `copies` is how you ask for more of one label.
+        {"items": [{"sku_code": code}, {"sku_code": code}]},
+        # 11 × 50 = 550 labels, over the 500-label ceiling for one PDF.
+        {"items": [{"sku_code": code, "copies": 50}] * 11},
+        {"items": [{"sku_code": code}], "layout": "avery_9999"},
+        {"items": [{"sku_code": code}], "qr_size_mm": 200},
+        {"items": [{"sku_code": code}], "surprise": True},
+    ):
+        response = client.post("/api/v1/skus/labels.pdf", json=payload)
+        assert response.status_code == 422, payload
+
+
+def test_print_labels_caps_the_number_of_skus(client) -> None:
+    too_many = {"items": [{"sku_code": f"MANY-{number:04d}"} for number in range(201)]}
+
+    response = client.post("/api/v1/skus/labels.pdf", json=too_many)
+
+    assert response.status_code == 422
+
+
+def test_single_label_pdf_honours_copies(client) -> None:
+    batch = create_batch(client, count=1, prefix="MULTI")
+    code = batch["skus"][0]["code"]
+
+    response = client.get(f"/api/v1/skus/{code}/label.pdf?copies=3")
+
+    assert response.status_code == 200
+    assert len(_PDF_PAGE.findall(response.content)) == 3
+    # One printed code per page, plus the one PDF title that names it.
+    assert response.content.count(code.encode()) == 4
+
+    assert client.get(f"/api/v1/skus/{code}/label.pdf?copies=0").status_code == 422
+    assert client.get(f"/api/v1/skus/{code}/label.pdf?copies=51").status_code == 422
+
+
 def test_void_generated_sku_succeeds(client) -> None:
     batch = create_batch(client, count=2, prefix="VD")
     code = batch["skus"][0]["code"]
@@ -300,6 +429,7 @@ def test_openapi_documents_the_label_routes(client) -> None:
         "/api/v1/skus/batches/{batch_id}/label-sheet.pdf",
         "/api/v1/skus/batches/{batch_id}/regenerate",
         "/api/v1/skus/batches/{batch_id}/void-unassigned",
+        "/api/v1/skus/labels.pdf",
         "/api/v1/skus",
         "/api/v1/skus/{code}",
         "/api/v1/skus/{code}/label.pdf",
