@@ -61,12 +61,18 @@ def generate(
     force: bool = False,
     provider: FakeVisionProvider | None = None,
     settings=None,
+    refresh_facts: bool = False,
 ):
     """Run one generation in its own transaction, the way an endpoint would."""
     with session() as db:
         product = ai_service.get_product(db, product_id)
         outcome = ai_service.generate_for_product(
-            db, product, force=force, provider=provider, settings=settings
+            db,
+            product,
+            force=force,
+            provider=provider,
+            settings=settings,
+            refresh_facts=refresh_facts,
         )
         db.commit()
         db.refresh(product)
@@ -697,6 +703,392 @@ def test_the_api_schema_carries_the_verified_facts(client, inbox: Path) -> None:
     assert body.generation.resolved_facts.product_name == (
         "Amazon Fire TV Stick 4K Max (1st generation)"
     )
+
+
+def test_a_partial_label_hit_warns_that_the_facts_came_from_a_shorter_label(
+    client, inbox: Path
+) -> None:
+    """SKU-0045's facts reached a second unit; the reviewer is told where they came from."""
+    full = seed_product(client, inbox)
+    partial = seed_product(client, inbox)
+    provider = fire_stick_provider()
+    generate(full.product_id, provider=provider)
+
+    provider.identify_payload = {**FIRE_STICK_IDENTIFY, "printed_codes": ["LY73PR"]}
+    outcome = generate(partial.product_id, provider=provider)
+
+    assert outcome.succeeded is True
+    assert any("came from a partial label match" in w for w in outcome.warnings)
+    assert any("2AE6S0948" in w for w in outcome.warnings)
+
+
+# --------------------------------------------------------------------------- #
+# Multipacks: the units the photos show beat the single unit an MPN names
+# --------------------------------------------------------------------------- #
+CANON_CODES = ["PG-545XL", "CL-546XL", "PG-545"]
+
+CANON_IDENTIFY: dict[str, Any] = {
+    "printed_codes": CANON_CODES,
+    "items": [
+        {"code": "PG-545XL", "quantity": 2, "colour": "black", "variant": "XL"},
+        {"code": "CL-546XL", "quantity": 1, "colour": "colour", "variant": "XL"},
+    ],
+    "brand": "Canon",
+    "product_type": "ink cartridge multipack",
+    "label_visible": True,
+    "confidence": 0.9,
+}
+
+CANON_PACK_LOOKUP: dict[str, Any] = {
+    "matched": True,
+    "matched_code": "PG-545XL",
+    "product_name": "Canon PG-545XL / CL-546XL ink cartridge multipack",
+    "brand": "Canon",
+    "mpn": "8288B004",
+    "is_multipack": True,
+    "pack_quantity": 3,
+    "items": [
+        {
+            "code": "PG-545XL",
+            "quantity": 2,
+            "product_name": "Canon PG-545XL Black Ink Cartridge",
+            "mpn": "8287B001",
+            "colour": "black",
+            "variant": "XL",
+        },
+        {
+            "code": "CL-546XL",
+            "quantity": 1,
+            "product_name": "Canon CL-546XL Colour Ink Cartridge",
+            "mpn": "8288B001",
+            "colour": "colour",
+            "variant": "XL",
+        },
+    ],
+    "specs": [{"name": "Pack Size", "value": "3"}],
+    "sources": ["https://www.canon.co.uk/ink/pg-545xl-cl-546xl/"],
+    "confidence": 0.82,
+}
+
+
+def canon_provider(**overrides: Any) -> RecordingProvider:
+    """A provider that reads SKU-0086's pack label and verifies the pack it shows."""
+    kwargs: dict[str, Any] = {
+        "identify_payload": CANON_IDENTIFY,
+        "lookup_payload": CANON_PACK_LOOKUP,
+    }
+    kwargs.update(overrides)
+    return RecordingProvider(get_settings(), **kwargs)
+
+
+def canon_single_facts(**overrides: Any) -> ResolvedFacts:
+    """The single-cartridge answer the old code collapsed the pack into."""
+    payload: dict[str, Any] = {
+        "matched": True,
+        "matched_code": "PG-545",
+        "product_name": "Canon PG-545 Black Ink Cartridge",
+        "brand": "Canon",
+        "mpn": "8287B001",
+        "specs": [{"name": "Part Number", "value": "8287B001"}],
+        "sources": ["https://www.canon.co.uk/ink/pg-545/"],
+        "confidence": 1.0,
+    }
+    payload.update(overrides)
+    return ResolvedFacts.model_validate(payload)
+
+
+def canon_pack_facts(**overrides: Any) -> ResolvedFacts:
+    payload: dict[str, Any] = dict(CANON_PACK_LOOKUP)
+    payload.update(overrides)
+    return ResolvedFacts.model_validate(payload)
+
+
+def test_the_pack_signature_separates_pack_sizes_and_retires_old_answers() -> None:
+    three = ModelIdentification.model_validate(CANON_IDENTIFY)
+    two = ModelIdentification.model_validate(
+        {**CANON_IDENTIFY, "items": [{"code": "PG-545XL", "quantity": 2}]}
+    )
+    three_pack = model_lookup.item_signature(three.items)
+    two_pack = model_lookup.item_signature(two.items)
+
+    assert three_pack == "2xPG545XL+1xCL546XL"
+    assert two_pack == "2xPG545XL"
+    assert model_lookup.item_signature([]) == ""
+    # Same cartridge codes, different pack size: never one cache entry.
+    assert model_lookup.compute_lookup_key(
+        "Canon", CANON_CODES, pack=three_pack
+    ) != model_lookup.compute_lookup_key("Canon", CANON_CODES, pack=two_pack)
+    assert model_lookup.compute_lookup_key(
+        "Canon", CANON_CODES, pack=three_pack
+    ) != model_lookup.compute_lookup_key("Canon", CANON_CODES)
+    # The lookup prompt version is part of the key: an answer from a prompt that could not
+    # count units is retired, not replayed forever.
+    assert model_lookup.compute_lookup_key(
+        "Canon", CANON_CODES, prompt_version="v1"
+    ) != model_lookup.compute_lookup_key("Canon", CANON_CODES)
+
+
+def test_a_single_unit_label_creates_no_pack_expectation() -> None:
+    fire_stick = ModelIdentification.model_validate(FIRE_STICK_IDENTIFY)
+    one_item = ModelIdentification.model_validate(
+        {**FIRE_STICK_IDENTIFY, "items": [{"code": "LY73PR", "quantity": 1}]}
+    )
+    pack = ModelIdentification.model_validate(CANON_IDENTIFY)
+
+    assert model_lookup.pack_expectation(fire_stick) is None
+    assert model_lookup.pack_expectation(one_item) is None
+    # Two codes on one label are a model number plus its FCC ID, never a multipack.
+    assert fire_stick.is_multipack is False
+    assert one_item.is_multipack is False
+    assert pack.is_multipack is True
+    assert pack.pack_quantity == 3
+    expectation = model_lookup.pack_expectation(pack)
+    assert expectation is not None
+    assert expectation.codes == ("CL546XL", "PG545XL")
+    assert expectation.quantity == 3
+
+
+def test_repeats_of_one_code_merge_into_one_item_count() -> None:
+    identification = ModelIdentification.model_validate(
+        {
+            "printed_codes": ["PG-545XL"],
+            "items": [
+                {"code": "PG-545XL", "quantity": 1},
+                {"code": "pg545xl", "quantity": 1},
+                {"code": "", "quantity": 5},
+                {"quantity": 2},
+            ],
+        }
+    )
+
+    assert len(identification.items) == 1
+    assert identification.items[0].code == "PG-545XL"
+    assert identification.items[0].quantity == 2
+    assert identification.is_multipack is True
+
+
+def test_the_guardrail_refuses_a_single_unit_answer_for_a_multipack() -> None:
+    identification = ModelIdentification.model_validate(CANON_IDENTIFY)
+
+    reason = model_lookup.validate_facts(
+        canon_single_facts(matched_code="PG-545XL"),
+        candidates=CANON_CODES,
+        brand="Canon",
+        min_confidence=0.6,
+        identification=identification,
+    )
+
+    assert reason is not None
+    assert "the photos show 3 units" in reason
+    assert "single unit" in reason
+
+
+def test_the_guardrail_accepts_a_pack_that_covers_every_code_and_count() -> None:
+    identification = ModelIdentification.model_validate(CANON_IDENTIFY)
+
+    reason = model_lookup.validate_facts(
+        canon_pack_facts(),
+        candidates=CANON_CODES,
+        brand="Canon",
+        min_confidence=0.6,
+        identification=identification,
+    )
+
+    assert reason is None
+
+
+def test_the_guardrail_refuses_a_miscounted_or_incomplete_pack() -> None:
+    identification = ModelIdentification.model_validate(CANON_IDENTIFY)
+    two_only = canon_pack_facts(
+        items=[{"code": "PG-545XL", "quantity": 2, "mpn": "8287B001"}], pack_quantity=2
+    )
+    miscounted = canon_pack_facts(
+        items=[{"code": "PG-545XL", "quantity": 2}, {"code": "CL-546XL", "quantity": 2}],
+        pack_quantity=4,
+    )
+
+    incomplete = model_lookup.validate_facts(
+        two_only,
+        candidates=CANON_CODES,
+        brand="Canon",
+        min_confidence=0.6,
+        identification=identification,
+    )
+    wrong_count = model_lookup.validate_facts(
+        miscounted,
+        candidates=CANON_CODES,
+        brand="Canon",
+        min_confidence=0.6,
+        identification=identification,
+    )
+
+    assert incomplete is not None and "does not cover CL546XL" in incomplete
+    assert wrong_count is not None
+    assert "describes 4 units" in wrong_count and "photos show 3" in wrong_count
+
+
+def test_a_single_cartridge_row_never_answers_a_multipack_label(client, inbox: Path) -> None:
+    """SKU-0086: a row verified for PG-545 answered 2 x PG-545XL + 1 x CL-546XL."""
+    with session() as db:
+        model_lookup.store_lookup(
+            db, brand="Canon", codes=["PG-545"], facts=canon_single_facts(), ttl_days=30
+        )
+        db.commit()
+    identification = ModelIdentification.model_validate(CANON_IDENTIFY)
+
+    with session() as db:
+        # The label shows three codes; the cached row covers one of them.
+        bare = model_lookup.find_cached_lookup(db, brand="Canon", codes=CANON_CODES)
+        # With the pack the photos show it is refused twice over (codes and pack shape).
+        packed = model_lookup.find_cached_lookup(
+            db,
+            brand="Canon",
+            codes=CANON_CODES,
+            identification=identification,
+            min_confidence=0.6,
+        )
+
+    assert bare is None
+    assert packed is None
+
+
+def test_a_single_unit_row_cannot_answer_a_multi_code_label(client) -> None:
+    """The 5-pack row's shape: verified for five codes, asked about a label showing two."""
+    identification = ModelIdentification.model_validate(
+        {"printed_codes": ["PG-545XL", "CL-546XL"], "brand": "Canon", "label_visible": True}
+    )
+    with session() as db:
+        model_lookup.store_lookup(
+            db,
+            brand="Canon",
+            codes=["PG-545XL", "CL-546XL", "PG-545", "PGI-550PGBKXL", "CL-546"],
+            facts=canon_single_facts(matched_code="PG-545"),
+            ttl_days=30,
+        )
+        db.commit()
+
+    with session() as db:
+        # Not counted (no items) and two codes on the label: refused, one paid lookup instead.
+        hit = model_lookup.find_cached_lookup(
+            db, brand="Canon", codes=["PG-545XL", "CL-546XL"], identification=identification
+        )
+        # The same row still answers a label that really did show only one of its codes.
+        single = model_lookup.find_cached_lookup(
+            db, brand="Canon", codes=["PG-545"], identification=None
+        )
+
+    assert hit is None
+    assert single is not None and single.partial is True
+
+
+def test_a_cached_single_unit_row_is_re_verified_for_a_multipack(client, inbox: Path) -> None:
+    """A row cached before the pack rules existed is ignored on read, not replayed."""
+    seeded = seed_product(client, inbox)
+    identification = ModelIdentification.model_validate(CANON_IDENTIFY)
+    with session() as db:
+        model_lookup.store_lookup(
+            db,
+            brand="Canon",
+            codes=CANON_CODES,
+            facts=canon_single_facts(matched_code="PG-545XL"),
+            ttl_days=30,
+            identification=identification,
+        )
+        db.commit()
+    provider = canon_provider()
+
+    outcome = generate(seeded.product_id, provider=provider)
+
+    assert outcome.succeeded is True
+    assert provider.lookup_calls == 1  # the poisoned row was ignored, not replayed
+    facts = outcome.generation.resolved_facts
+    assert facts is not None
+    assert facts["is_multipack"] is True
+    assert facts["pack_quantity"] == 3
+    assert [item["code"] for item in facts["items"]] == ["PG-545XL", "CL-546XL"]
+    rows = lookup_rows()
+    assert len(rows) == 1
+    assert rows[0].matched is True
+    assert rows[0].payload is not None and rows[0].payload["is_multipack"] is True
+
+
+def test_a_multipack_draft_counts_every_cartridge(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    provider = canon_provider()
+
+    outcome = generate(seeded.product_id, provider=provider)
+
+    assert outcome.succeeded is True
+    facts = outcome.generation.resolved_facts
+    assert facts is not None
+    assert facts["is_multipack"] is True
+    assert facts["pack_quantity"] == 3
+    assert facts["mpn"] == "8288B004"
+    # The lookup is a text call: it only knows the pack because the count was spelled out.
+    lookup_prompt = provider.lookup_requests[0].user_prompt
+    assert "Units counted in the photos: 3" in lookup_prompt
+    assert "- 2 x PG-545XL (XL, black)" in lookup_prompt
+    assert "- 1 x CL-546XL (XL, colour)" in lookup_prompt
+    # The draft is told the pack size and that a unit MPN is not the pack's.
+    draft = provider.draft_requests[0].user_prompt
+    assert "- Pack: 3 units in total (a multipack, not a single unit)" in draft
+    assert "- Contains 2 x PG-545XL (XL, black)" in draft
+    assert "- Contains 1 x CL-546XL (XL, colour)" in draft
+    assert "A verified MPN names one unit, never the pack" in draft
+    assert "verified strictly from the photos" in draft
+
+
+def test_the_identify_and_lookup_passes_are_told_to_count_units(client, inbox: Path) -> None:
+    seeded = seed_product(client, inbox)
+    provider = canon_provider()
+
+    generate(seeded.product_id, provider=provider)
+
+    identify = provider.identify_requests[0]
+    lookup = provider.lookup_requests[0]
+    assert identify.prompt_version == "v2"
+    assert lookup.prompt_version == "v2"
+    assert "items counts the physical units" in identify.system_prompt
+    assert "Count the physical units" in identify.user_prompt
+    assert "is_multipack is true and pack_quantity is the total" in lookup.system_prompt
+    assert "pack's own MPN" in lookup.user_prompt
+
+
+def test_refresh_facts_re_reads_the_label_and_re_verifies(client, inbox: Path) -> None:
+    """`force` re-rolls the prose; `refresh_facts` replaces the facts themselves."""
+    seeded = seed_product(client, inbox)
+    provider = fire_stick_provider()
+    generate(seeded.product_id, provider=provider)
+
+    # A forced re-roll still reads both caches, so the facts cannot change.
+    rerolled = generate(seeded.product_id, provider=provider, force=True)
+    assert provider.identify_calls == 1
+    assert provider.lookup_calls == 1
+    assert rerolled.generation.resolved_facts is not None
+    assert rerolled.generation.resolved_facts["generation"] == "1st generation (2021)"
+
+    # The reviewer's escape hatch: two paid calls, and the corrected facts land.
+    provider.lookup_payload = {
+        **FIRE_STICK_LOOKUP,
+        "product_name": "Amazon Fire TV Stick 4K Max (2nd generation)",
+        "generation": "2nd generation (2023)",
+        "mpn": "S3L46N",
+    }
+    refreshed = generate(seeded.product_id, provider=provider, force=True, refresh_facts=True)
+
+    assert refreshed.succeeded is True
+    assert provider.identify_calls == 2
+    assert provider.lookup_calls == 2
+    assert refreshed.provider_calls == 3  # identify + lookup + draft
+    facts = refreshed.generation.resolved_facts
+    assert facts is not None
+    assert facts["generation"] == "2nd generation (2023)"
+    assert facts["mpn"] == "S3L46N"
+    # One row per code set, refreshed in place rather than duplicated.
+    rows = lookup_rows()
+    assert len(rows) == 1
+    assert rows[0].product_name == "Amazon Fire TV Stick 4K Max (2nd generation)"
+    assert "2nd generation (2023)" in provider.draft_requests[-1].user_prompt
 
 
 def test_the_prompt_preview_shows_the_verified_facts_without_calling_anything(

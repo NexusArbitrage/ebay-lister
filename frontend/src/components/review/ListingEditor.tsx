@@ -66,6 +66,10 @@ interface ListingEditorProps {
   /** Ask for confirmation, then hard-delete the draft and free its SKU (DRAFT only). */
   onDelete: () => void;
   onGenerate: (force: boolean) => void;
+  /** Re-read the label and re-verify the product facts (`generate?refresh_facts=true`). */
+  onRefreshFacts: () => void;
+  /** `true` while that refresh is in flight. */
+  refreshingFacts: boolean;
   onApplyGeneration: (generationId: number) => void;
   /** Swap to an AI-suggested runner-up category (POST /products/{id}/category). */
   onSelectCandidate: (candidate: CategoryCandidate) => void;
@@ -105,6 +109,8 @@ export function ListingEditor({
   onArchive,
   onDelete,
   onGenerate,
+  onRefreshFacts,
+  refreshingFacts,
   onApplyGeneration,
   onSelectCandidate,
 }: ListingEditorProps) {
@@ -230,7 +236,12 @@ export function ListingEditor({
         </div>
       </div>
 
-      <VerifiedFacts facts={product.latest_generation?.resolved_facts} />
+      <VerifiedFacts
+        facts={product.latest_generation?.resolved_facts}
+        onRefreshFacts={onRefreshFacts}
+        refreshing={refreshingFacts}
+        disabled={busy || generating || saving}
+      />
 
       <section className="rounded-xl border border-slate-200 bg-white p-4">
         <label className="grid gap-1">

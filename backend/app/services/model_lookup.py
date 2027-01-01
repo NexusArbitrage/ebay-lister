@@ -11,11 +11,14 @@ Three jobs, all free of the network and of FastAPI so they can be tested on thei
   in ``ai_model_lookups``. A positive lookup never expires; a negative one expires after
   ``GEMINI_LOOKUP_NO_MATCH_TTL_DAYS``. :func:`find_cached_lookup` also honours a **partial
   label**: a unit showing only ``LY73PR`` (its FCC ID out of frame) still finds the row
-  verified for ``LY73PR`` + ``2AE6S-0948``.
+  verified for ``LY73PR`` + ``2AE6S-0948``. A partial hit never answers a *wider* label than
+  the row was verified for, and the key carries the pack signature, so a row verified for one
+  cartridge can never answer a multipack of three.
 * **Guardrail** — :func:`validate_facts` is the only door facts can enter a prompt through. It
   refuses anything that is not a matched candidate code with a source, the minimum confidence
   and a brand/name overlap, so the draft can never be told a model name the sources did not
-  confirm.
+  confirm. When the identify pass counted a pack it also refuses a single-unit answer, one
+  that misses a code the photos showed, or one that miscounts the units.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -34,6 +38,7 @@ from app.core.logging import get_logger
 from app.db.base import utcnow
 from app.models.ai import AiGeneration, AiIdentification, AiModelLookup
 from app.services.vision.base import ModelIdentification, ResolvedFacts
+from app.services.vision.prompts import LOOKUP_PROMPT_VERSION
 
 logger = get_logger("ai.lookup")
 
@@ -56,6 +61,14 @@ MSG_LOOKUP_UNMATCHED = (
 #: Warning when a matched lookup failed the guardrail (code, source, confidence, brand).
 MSG_LOOKUP_REJECTED = (
     "A web match for {code} was discarded ({reason}); the draft uses the photos and notes only."
+)
+
+#: Warning when the facts came from a partial-label cache hit (the label showed fewer codes
+#: than the row was verified for): the facts are real, but the pack may not be what the photos
+#: show, so the reviewer is told to check.
+MSG_PARTIAL_LOOKUP = (
+    "Verified facts for {code} came from a partial label match (this label showed {codes} of "
+    "{stored}); check the pack size against the photos."
 )
 
 #: Warning when the configured model cannot run a grounded search at all.
@@ -152,11 +165,86 @@ def candidate_codes(identification: ModelIdentification) -> tuple[str, ...]:
     return tuple(ordered)
 
 
-def compute_lookup_key(brand: str | None, codes: Sequence[str]) -> str:
-    """SHA-256 of the normalised brand and candidate codes — the cache key."""
-    payload = {"brand": normalise_brand(brand), "codes": list(code_keys(codes))}
+def item_signature(items: Sequence[Any] | None) -> str:
+    """A stable pack signature: ``"2xPG545XL+1xCL546XL"`` (empty when nothing was counted).
+
+    Derived from the identify pass's ``items`` (or a facts row's ``items``), heaviest first so
+    the same pack always signs the same way. It is what keeps a 2-pack and a 3-pack of the same
+    cartridges from sharing one cache entry, and it retires any row written before the identify
+    pass could count units at all.
+    """
+    counts: dict[str, int] = {}
+    for item in items or ():
+        key = normalise_code(strip_code_prefix(getattr(item, "code", None)))
+        if not key:
+            continue
+        try:
+            quantity = int(getattr(item, "quantity", 1) or 1)
+        except (TypeError, ValueError):
+            quantity = 1
+        counts[key] = counts.get(key, 0) + max(quantity, 1)
+    if not counts:
+        return ""
+    ordered = sorted(counts.items(), key=lambda pair: (-pair[1], pair[0]))
+    return "+".join(f"{quantity}x{key}" for key, quantity in ordered)
+
+
+def compute_lookup_key(
+    brand: str | None,
+    codes: Sequence[str],
+    *,
+    pack: str = "",
+    prompt_version: str | None = None,
+) -> str:
+    """SHA-256 of the brand, the codes, the pack signature and the lookup prompt version.
+
+    ``pack`` comes from :func:`item_signature`. ``prompt_version`` is part of the key on
+    purpose: an answer produced by a prompt that could not count units is not an answer this
+    code can trust, so bumping :data:`LOOKUP_PROMPT_VERSION` retires every row written under
+    the old contract instead of replaying it forever.
+    """
+    payload = {
+        "brand": normalise_brand(brand),
+        "codes": list(code_keys(codes)),
+        "pack": pack,
+        "v": prompt_version or LOOKUP_PROMPT_VERSION,
+    }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class PackExpectation:
+    """What the photos say the pack holds: which codes, and how many units in total."""
+
+    #: Normalised codes of every item the identify pass listed.
+    codes: tuple[str, ...]
+    #: Total physical units across those items.
+    quantity: int
+
+
+def pack_expectation(identification: ModelIdentification | None) -> PackExpectation | None:
+    """The pack the photos show, or ``None`` when they show one unit of one code.
+
+    Only the identify pass's ``items`` create an expectation. Several *codes* on one label (a
+    model number plus its FCC ID) are one unit, not a multipack, so a label that merely reads
+    three codes is never held to a pack count.
+    """
+    if identification is None or not identification.items:
+        return None
+    codes = tuple(
+        sorted(
+            {
+                normalise_code(strip_code_prefix(item.code))
+                for item in identification.items
+                if normalise_code(strip_code_prefix(item.code))
+            }
+        )
+    )
+    quantity = sum(item.quantity for item in identification.items)
+    if quantity <= 1 and len(codes) <= 1:
+        return None
+    return PackExpectation(codes=codes, quantity=quantity)
 
 
 def photo_digest(photo_hashes: Sequence[str]) -> str:
@@ -176,6 +264,7 @@ def validate_facts(
     candidates: Sequence[str],
     brand: str | None,
     min_confidence: float,
+    identification: ModelIdentification | None = None,
 ) -> str | None:
     """Why a lookup answer cannot be trusted, or ``None`` when it can be.
 
@@ -183,6 +272,11 @@ def validate_facts(
     matched and that code is one the label actually showed (the model number, or the FCC ID
     used to get past an OCR slip); it cleared the confidence floor; it cited at least one
     source URL; it named a product; and the product shares a word with the brand.
+
+    ``identification`` adds the pack guardrail: when the identify pass counted several units in
+    the photos, the answer must describe a pack, cover every code those units carry and count
+    the same number of units. That is the check that stops "2 x PG-545XL + 1 x CL-546XL" being
+    verified as the single ``PG-545`` cartridge whose MPN the sources name.
     """
     if not facts.matched:
         return "the lookup found no published match"
@@ -202,6 +296,29 @@ def validate_facts(
         haystack = _tokens(" ".join([facts.product_name, facts.brand or "", facts.mpn or ""]))
         if not (brand_tokens & haystack):
             return f"the matched product does not mention {brand}"
+    return _pack_reason(facts, identification)
+
+
+def _pack_reason(
+    facts: ResolvedFacts, identification: ModelIdentification | None
+) -> str | None:
+    """Why the answer does not describe the pack the photos show, or ``None`` when it does."""
+    expectation = pack_expectation(identification)
+    if expectation is None:
+        return None
+    if not facts.is_multipack:
+        return (
+            f"the photos show {expectation.quantity} units; the answer describes a single unit"
+        )
+    covered = {
+        normalise_code(strip_code_prefix(item.code)) for item in facts.items
+    } - {""}
+    missing = [code for code in expectation.codes if code not in covered]
+    if missing:
+        return "the answer does not cover " + ", ".join(missing) + " seen in the photos"
+    counted = sum(item.quantity for item in facts.items)
+    if counted != expectation.quantity:
+        return f"the answer describes {counted} units but the photos show {expectation.quantity}"
     return None
 
 
@@ -299,23 +416,47 @@ def find_cached_lookup(
     brand: str | None,
     codes: Sequence[str],
     now: datetime | None = None,
+    identification: ModelIdentification | None = None,
+    min_confidence: float = 0.0,
 ) -> LookupCacheHit | None:
     """A cached answer for this code set: the exact key first, then a partial-label positive.
 
     1. the exact ``lookup_key`` row — a positive row answers for good, a negative row only
        while it has not expired;
-    2. otherwise any **positive** row whose ``matched_code`` is one of the current candidates
-       and whose brand agrees — so a second unit photographed without its FCC ID still gets
-       the facts that were verified for the full label.
+    2. otherwise any **positive** row whose ``matched_code`` is one of the current candidates,
+       whose brand agrees and which was verified for *at least* every code this label shows —
+       so a second unit photographed without its FCC ID still gets the facts that were verified
+       for the full label, while a row verified for ``PG545`` can never answer a label reading
+       ``PG545XL``, ``CL546XL`` and ``PG545``.
+
+    Every hit is re-checked with :func:`validate_facts` (the guardrail) on the way out: a row
+    written before the pack rules existed — or by a prompt that could not count units — is
+    treated as a miss instead of being replayed, so a poisoned row costs one fresh lookup rather
+    than a wrong listing. A partial hit also needs the same pack shape and, when the identify
+    pass could not count units at all, a label that shows only one code.
     """
     moment = now or utcnow()
-    key = compute_lookup_key(brand, codes)
+    pack = item_signature(identification.items if identification is not None else None)
+    key = compute_lookup_key(brand, codes, pack=pack)
     row = db.scalar(select(AiModelLookup).where(AiModelLookup.lookup_key == key))
     if row is not None and (row.expires_at is None or row.expires_at > moment):
         facts = _facts_from_row(row)
         if facts is not None:
-            return LookupCacheHit(row=row, facts=facts)
-        if not row.matched:
+            reason = validate_facts(
+                facts,
+                candidates=codes,
+                brand=brand,
+                min_confidence=min_confidence,
+                identification=identification,
+            )
+            if reason is None:
+                return LookupCacheHit(row=row, facts=facts)
+            logger.info(
+                "Cached lookup row %s no longer passes the guardrail (%s); re-verifying",
+                row.id,
+                reason,
+            )
+        elif not row.matched:
             return LookupCacheHit(row=row, facts=None)
 
     keys = code_keys(codes)
@@ -331,15 +472,48 @@ def find_cached_lookup(
     ):
         if not _brand_compatible(candidate.brand, brand):
             continue
+        if not _label_covers(candidate, keys):
+            continue
         facts = _facts_from_row(candidate)
-        if facts is not None:
-            logger.info(
-                "Model lookup cache hit on matched_code %s (partial label for key %s)",
-                candidate.matched_code,
-                key[:12],
-            )
-            return LookupCacheHit(row=candidate, facts=facts, partial=True)
+        if facts is None:
+            continue
+        # A partial hit only answers a *narrower* label, and only for the same pack shape: a
+        # single-unit row (empty signature) never answers a multipack count.
+        if item_signature(facts.items) != pack:
+            continue
+        if not facts.items and len(keys) > 1:
+            # A single-unit answer cannot describe a label that printed several codes — it is
+            # a multipack (or another product), not a partial read of one cartridge.
+            continue
+        reason = validate_facts(
+            facts,
+            candidates=codes,
+            brand=brand,
+            min_confidence=min_confidence,
+            identification=identification,
+        )
+        if reason is not None:
+            logger.info("Partial lookup row %s refused (%s)", candidate.id, reason)
+            continue
+        logger.info(
+            "Model lookup cache hit on matched_code %s (partial label for key %s)",
+            candidate.matched_code,
+            key[:12],
+        )
+        return LookupCacheHit(row=candidate, facts=facts, partial=True)
     return None
+
+
+def _label_covers(row: AiModelLookup, keys: Sequence[str]) -> bool:
+    """Whether the row was verified for every code this label shows (a true partial read).
+
+    ``[LY73PR, 2AE6S-0948]`` covers ``[LY73PR]`` — the FCC ID was simply out of frame.
+    ``[PG545]`` does not cover ``[PG545XL, CL546XL, PG545]``: a subset is a partial read, a
+    superset is a different product, and answering that hit is how a multipack collapsed into
+    the one cartridge its MPN names.
+    """
+    stored = set(code_keys(row.codes or ()))
+    return set(keys) <= stored
 
 
 def store_lookup(
@@ -350,15 +524,24 @@ def store_lookup(
     facts: ResolvedFacts | None,
     ttl_days: int,
     now: datetime | None = None,
+    identification: ModelIdentification | None = None,
 ) -> AiModelLookup:
     """Insert or refresh the cache row for one code set.
 
     A positive answer (``facts`` with ``matched=True``) is kept for good (``expires_at`` NULL).
     Anything else is stored as a negative row that expires after ``ttl_days``, so a code that
     was undocumented today is looked up again next month.
+
+    ``identification`` supplies the pack signature for the key, so the 2-pack and the 3-pack of
+    the same cartridges are two rows rather than one.
     """
     moment = now or utcnow()
-    key = compute_lookup_key(brand, codes)
+    pack = item_signature(
+        identification.items
+        if identification is not None
+        else (facts.items if facts is not None else None)
+    )
+    key = compute_lookup_key(brand, codes, pack=pack)
     verified = facts if (facts is not None and facts.matched) else None
     document = facts.model_dump() if facts is not None else None
     expires_at = None if verified else moment + timedelta(days=max(int(ttl_days), 0))
@@ -415,15 +598,19 @@ __all__ = [
     "MSG_LOOKUP_UNMATCHED",
     "MSG_LOOKUP_UNSUPPORTED",
     "MSG_NO_PRINTED_CODE",
+    "MSG_PARTIAL_LOOKUP",
     "LookupCacheHit",
+    "PackExpectation",
     "candidate_codes",
     "code_keys",
     "compute_lookup_key",
     "find_cached_identification",
     "find_cached_lookup",
+    "item_signature",
     "latest_facts",
     "normalise_brand",
     "normalise_code",
+    "pack_expectation",
     "photo_digest",
     "store_identification",
     "store_lookup",

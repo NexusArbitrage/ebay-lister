@@ -153,7 +153,7 @@ data/
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/api/v1/products/{product_id}/generate` | draft a listing (`{"force": true}` or `?force=true` rerolls; body optional) → generation + updated product + `warnings` (grounded category, aspect fill; non-fatal) |
+| POST | `/api/v1/products/{product_id}/generate` | draft a listing (`{"force": true}` or `?force=true` rerolls the copy; `refresh_facts` re-reads the label and re-verifies the facts, two extra calls; body optional) → generation + updated product + `warnings` (grounded category, aspect fill; non-fatal) |
 | GET | `/api/v1/products/{product_id}/generations` | every draft for the product, newest first |
 | POST | `/api/v1/products/{product_id}/generations/{generation_id}/apply` | re-apply an older draft to the product |
 | POST | `/api/v1/ai/jobs` | `{product_ids, force?}` → `202` + job id; generation runs in the background |
@@ -433,25 +433,38 @@ written twice and the model's raw JSON is always kept for auditing (`raw_respons
   version and the SEO rules all feed the hash. Re-generating an unchanged product returns the
   stored draft with `cached: true` and costs no call; `{"force": true}` always rerolls, and
   editing a rule invalidates the cache because the rules are part of the hash.
-* **Printed codes become verified facts (prompt `v5`).** Before the draft is written, a
-  two-stage pre-pass runs (`gemini_model_lookup_enabled`, on by default):
+* **Printed codes become verified facts (prompt `v5`, counted packs in `v6`).** Before the
+  draft is written, a two-stage pre-pass runs (`gemini_model_lookup_enabled`, on by default):
   1. **identify** — a vision call transcribes the model / part / FCC / IC codes printed on the
-     photos, character by character, and never interprets them;
+     photos, character by character, and never interprets them; it also counts the physical
+     units (`items`: two black PG-545XL cartridges and one colour CL-546XL is `2` + `1`);
   2. **resolve** — a grounded (`google_search`) call verifies what that code identifies, with
      the FCC/IC ID used as the fallback when a model number was misread (an OCR slip such as
-     `M3N6RA` for `M3N5RA`).
+     `M3N6RA` for `M3N5RA`). When the photos show a pack, the prompt says so and the answer
+     verifies every unit with its own count and the pack's own MPN — a single unit's part
+     number is never the pack size.
 
   Both answers are cached: `ai_identifications` per `(product, photo digest, identify prompt)`
-  and `ai_model_lookups` per brand + code set (`lookup_key`). A positive lookup never expires,
-  a negative one expires after `GEMINI_LOOKUP_NO_MATCH_TTL_DAYS` (30), and a later unit whose
-  label shows only part of the code set (no FCC ID in frame) still reuses the facts verified
-  for the full set. Facts enter the prompt only through `model_lookup.validate_facts` — a
-  matched candidate code, at least `GEMINI_LOOKUP_MIN_CONFIDENCE` (0.6), a real source URL and
-  a brand/name overlap — so a plausible-looking name can never be smuggled into the copy. The
-  verified name, generation, MPN and specs are woven into the prompt (and the aspect-fill
-  prompt) as “Verified product facts…”, while included items and the type of any remote stay a
-  photo question. The facts are kept on `ai_generations.resolved_facts` and shown in the
-  review editor's **Verified facts** card with their sources.
+  and `ai_model_lookups` per brand + code set + **pack signature** + lookup prompt version
+  (`lookup_key`, e.g. `2xPG545XL+1xCL546XL`), so a 2-pack and a 3-pack of the same cartridges
+  are two rows rather than one. A positive lookup never expires, a negative one expires after
+  `GEMINI_LOOKUP_NO_MATCH_TTL_DAYS` (30), and a later unit whose label shows only part of the
+  code set (no FCC ID in frame) still reuses the facts verified for the full set — but only
+  when the cached row was verified for *at least* every code the new label shows, so a row
+  verified for `PG-545` can never answer a label reading `PG-545XL`, `CL-546XL` and `PG-545`.
+  Facts enter the prompt only through `model_lookup.validate_facts` — a matched candidate
+  code, at least `GEMINI_LOOKUP_MIN_CONFIDENCE` (0.6), a real source URL and a brand/name
+  overlap, and for a counted pack a multipack answer that covers every code and the same
+  number of units — so a plausible-looking name can never be smuggled into the copy. The
+  verified name, generation, MPN, pack contents and specs are woven into the prompt (and the
+  aspect-fill prompt) as “Verified product facts…”, while included items and the type of any
+  remote stay a photo question. The facts are kept on `ai_generations.resolved_facts` and
+  shown in the review editor's **Verified facts** card with their sources.
+* **Facts cached but wrong have an escape hatch.** `force` only re-rolls the prose from the
+  facts already cached; `refresh_facts=true` (the card's **Re-read label & re-verify facts**
+  button) ignores both caches and re-runs the two pre-pass calls, replacing the row in place.
+  Cached hits are re-checked against the guardrail on read, so a row written before these rules
+  existed is ignored rather than replayed.
 * **Every pre-pass failure is a warning, never a failed draft.** No label photo, no printed
   code, no published match, a rejected match, an ungrounded model or an exhausted budget all
   degrade to the photo-and-notes draft with a message the reviewer sees — for example

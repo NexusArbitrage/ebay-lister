@@ -543,8 +543,8 @@ def test_prompt_v3_carries_ram_label_decoding_and_accessory_free_title_rule() ->
 def test_prompt_v4_sends_the_condition_policy_on_every_surface() -> None:
     rendered = render_prompt(None, context(category_hints=(), notes="Vintage band tee"))
 
-    assert PROMPT_VERSION == "v5"
-    assert rendered.prompt_version == "v5"
+    assert PROMPT_VERSION == "v6"
+    assert rendered.prompt_version == "v6"
     assert 'USED_EXCELLENT (eBay\'s plain "Used")' in rendered.system_prompt
     assert "Never answer NEW, NEW_OTHER" in rendered.system_prompt
     assert "the photos alone never make an item new" in rendered.user_prompt
@@ -582,7 +582,7 @@ def verified_facts(**overrides: Any) -> ResolvedFacts:
 def test_prompt_v5_injects_the_verified_facts_and_keeps_the_photos_authoritative() -> None:
     rendered = render_prompt(None, context(resolved_facts=verified_facts()))
 
-    assert PROMPT_VERSION == "v5"
+    assert PROMPT_VERSION == "v6"
     assert "Verified product facts" in rendered.user_prompt
     assert "- Product: Amazon Fire TV Stick 4K Max (1st generation)" in rendered.user_prompt
     assert "- Generation: 1st generation (2021)" in rendered.user_prompt
@@ -632,6 +632,77 @@ def test_the_identify_and_lookup_prompt_contracts_render() -> None:
     assert "LY73PR, 2AE6S-0948" in lookup.user_prompt
     assert "FCC ID / IC ID" in lookup.system_prompt
     assert "at least one" in lookup.system_prompt
+
+
+# --------------------------------------------------------------------------- #
+# Prompt v6 — a multipack is counted, and a unit MPN never overrides the count
+# --------------------------------------------------------------------------- #
+def multipack_facts() -> ResolvedFacts:
+    return ResolvedFacts.model_validate(
+        {
+            "matched": True,
+            "matched_code": "PG-545XL",
+            "product_name": "Canon PG-545XL / CL-546XL ink cartridge multipack",
+            "brand": "Canon",
+            "mpn": "8288B004",
+            "is_multipack": True,
+            "pack_quantity": 3,
+            "items": [
+                {"code": "PG-545XL", "quantity": 2, "colour": "black", "mpn": "8287B001"},
+                {"code": "CL-546XL", "quantity": 1, "colour": "colour", "mpn": "8288B001"},
+            ],
+            "specs": [{"name": "Pack Size", "value": "3"}],
+            "sources": ["https://www.canon.co.uk/ink/pg-545xl-cl-546xl/"],
+            "confidence": 0.82,
+        }
+    )
+
+
+def test_prompt_v6_counts_the_units_of_a_multipack() -> None:
+    rendered = render_prompt(None, context(resolved_facts=multipack_facts()))
+
+    assert "- Pack: 3 units in total (a multipack, not a single unit)" in rendered.user_prompt
+    assert "- Contains 2 x PG-545XL (black) — 8287B001" in rendered.user_prompt
+    assert "- Contains 1 x CL-546XL (colour) — 8288B001" in rendered.user_prompt
+    # A verified MPN describes one unit and never shrinks the pack the photos show.
+    assert "A verified MPN names one unit, never the pack" in rendered.user_prompt
+    assert "A verified MPN names one unit, never the" in rendered.system_prompt
+    assert "Count the physical units in the photos" in rendered.system_prompt
+    # The listing rules from v1-v5 survive the bump untouched.
+    assert 'USED_EXCELLENT (eBay\'s plain "Used")' in rendered.system_prompt
+    assert "British English" in rendered.system_prompt
+    assert "- Product code: never write a product code" in rendered.rule_instructions
+
+
+def test_a_single_unit_facts_block_has_no_pack_lines() -> None:
+    rendered = render_prompt(None, context(resolved_facts=verified_facts()))
+
+    assert "- Pack:" not in rendered.user_prompt
+    assert "- Contains" not in rendered.user_prompt
+
+
+def test_the_lookup_prompt_spells_out_the_pack_the_photos_show() -> None:
+    from app.services.vision import IdentifiedItem
+    from app.services.vision.prompts import render_lookup_prompt
+
+    items = [
+        IdentifiedItem(code="PG-545XL", quantity=2, colour="black", variant="XL"),
+        IdentifiedItem(code="CL-546XL", quantity=1, colour="colour", variant="XL"),
+    ]
+    packed = render_lookup_prompt(
+        brand="Canon",
+        codes=["PG-545XL", "CL-546XL", "PG-545"],
+        product_type="ink cartridge multipack",
+        items=items,
+    )
+    single = render_lookup_prompt(brand="Canon", codes=["PG-545XL"])
+
+    assert "Units counted in the photos: 3 (a multipack, not a single unit)" in packed.user_prompt
+    assert "- 2 x PG-545XL (XL, black)" in packed.user_prompt
+    assert "- 1 x CL-546XL (XL, colour)" in packed.user_prompt
+    assert "Units counted" not in single.user_prompt
+    assert "items" in packed.response_schema["properties"]
+    assert "is_multipack" in packed.response_schema["properties"]
 
 
 def test_accessory_title_clauses_drop_trailing_descriptors_and_keep_remotes() -> None:

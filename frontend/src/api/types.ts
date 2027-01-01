@@ -664,6 +664,22 @@ export interface ResolvedFacts {
   sources: string[];
   confidence: number;
   queried_codes: string[];
+  /** `true` when these facts describe a pack (a multipack, kit or bundle), not one unit. */
+  is_multipack?: boolean;
+  /** The units the pack holds, one entry per distinct code, with its physical count. */
+  items?: ResolvedFactItem[];
+  /** Total physical units the photos showed (`null` when the pack was never counted). */
+  pack_quantity?: number | null;
+}
+
+/** One unit type inside a verified pack, e.g. `2 x PG-545XL` (black). */
+export interface ResolvedFactItem {
+  code: string;
+  quantity: number;
+  product_name?: string | null;
+  mpn?: string | null;
+  colour?: string | null;
+  variant?: string | null;
 }
 
 /** The newest generation attached to `ProductDetail`. */

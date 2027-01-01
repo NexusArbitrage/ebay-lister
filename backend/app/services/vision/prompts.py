@@ -34,6 +34,7 @@ from app.services.listing_rules import (
 from app.services.vision.base import (
     ITEM_SPECIFICS_SCHEMA,
     AspectHint,
+    IdentifiedItem,
     ListingContext,
     ResolvedFacts,
     VisionResult,
@@ -42,7 +43,7 @@ from app.services.vision.base import (
 
 #: Version stamped on ``ai_generations.prompt_version``; bump when the contract changes
 #: (it is part of the input hash, so a bump invalidates every cached draft).
-PROMPT_VERSION = "v5"
+PROMPT_VERSION = "v6"
 
 #: Caps for the rendered aspect block: a large category publishes 60+ aspects, and pasting all
 #: of them (with every allowed value) would cost more prompt tokens than the photos.
@@ -67,9 +68,16 @@ Rules that always apply:
   or defect you cannot see, read or find in the notes.
 - When verified product facts are supplied, treat them as fact for the hardware: the model,
   generation, MPN and specifications come from them exactly as given, never contradicted and
-  never re-derived from a code. What is included in the box, and the type of any remote
-  control (a basic non-voice remote versus a voice remote), must still be verified from the
-  photos: never claim a remote, feature or accessory you cannot see.
+  never re-derived from a code. A verified MPN names one unit, never the pack: it never
+  overrides the number of units the photos show. What is included in the box, and the type of
+  any remote control (a basic non-voice remote versus a voice remote), must still be verified
+  from the photos: never claim a remote, feature or accessory you cannot see.
+- Count the physical units in the photos and describe the item as what it is. A multipack,
+  kit or bundle is described by how many of each item it holds: two black PG-545XL cartridges
+  and one colour CL-546XL is "2 x PG-545XL and 1 x CL-546XL" (a 3-pack of cartridges), never
+  one cartridge, and the pack total and each item's own code belong in the title and the
+  description. Never turn a multipack into a single unit, and never invent a pack size the
+  photos do not show.
 - Write in British English (colour, centre, grey, aluminium, jewellery, organise).
 - A QR label in a photo identifies the item's SKU; a label shot is not a product photo and
   must never be described as one.
@@ -115,17 +123,20 @@ How to write it:
    rules above. Put the words in the order a UK buyer searches them: Brand, Model/Style,
    Item Type, Department/Fit, Size/Key Spec, Colour/Material/MPN. Name only the primary
    item: never append accessory clauses ("with mount", "and charger", "plus cable", "with
-   case") unless the item itself is the accessory. Use normal sentence case and British
-   English; never ALL CAPS, promotional filler ("L@@K", "must see", "bargain"), symbols or
-   repeated keywords.
+   case") unless the item itself is the accessory. For a multipack put the pack total in the
+   title with each item's code (e.g. "Canon PG-545XL CL-546XL 3 Pack Ink Cartridges"). Use
+   normal sentence case and British English; never ALL CAPS, promotional filler ("L@@K",
+   "must see", "bargain"), symbols or repeated keywords.
 3. description: 120-220 words of plain text in British English. Open with 2-3 sentences
-   saying what the item is, its visible features and what it fits. For server memory use
+   saying what the item is, its visible features and what it fits. For a multipack say how
+   many units the photos show and name each one with its own code. For server memory use
    "ECC Registered", "RDIMM" or "LRDIMM", the exact PC*-*R / PC*-*L code and "Server
    Memory"; never call full-length server RAM Laptop or SO-DIMM. Follow with 4-7 short
    bullet lines, each starting with "- ", covering the details a buyer needs: measurements,
-   material, colour, visible flaws, what is included. Lines starting with "- " are plain
-   text and welcome; markdown headings (#), bold or italics (** or __), backticks and emoji
-   are forbidden. Do not re-state the condition label.
+   material, colour, visible flaws, what is included (for a multipack, the count of each
+   item). Lines starting with "- " are plain text and welcome; markdown headings (#), bold
+   or italics (** or __), backticks and emoji are forbidden. Do not re-state the condition
+   label.
 4. item_specifics: 5-15 aspects, each one object with a "name" and a "value" (Brand, Type,
    Size, Colour, Material, Style, Model, MPN, Features, Theme...). Cover every aspect eBay
    requires for the category under its exact name, and when an aspect lists the accepted
@@ -267,7 +278,7 @@ ASPECT_FILL_RESPONSE_SCHEMA: dict[str, Any] = {
 # --------------------------------------------------------------------------- #
 #: Version stamped on the identify ``VisionRequest``; like the aspect-fill call it is its own
 #: contract, so it carries its own version rather than bumping ``PROMPT_VERSION``.
-IDENTIFY_PROMPT_VERSION = "v1"
+IDENTIFY_PROMPT_VERSION = "v2"
 
 #: System prompt for the identify pass: transcribe printed codes, never interpret them.
 IDENTIFY_SYSTEM_PROMPT = """\
@@ -287,6 +298,12 @@ Rules that always apply:
 - label_visible is true only when a printed label, rating plate or moulded code is legible.
 - brand is the manufacturer printed on the item or its label, or null when none is printed.
 - product_type is what kind of device the label belongs to in a few words, or null.
+- items counts the physical units. When the photos show more than one unit (a multipack, kit
+  or set), list every distinct code once with the number of units that carry it: two black
+  PG-545XL cartridges and one colour CL-546XL is two items, with quantity 2 and quantity 1,
+  and printed_codes still holds every code read. Never merge two different codes into one
+  item and never report one unit when the photos show several. Leave items empty when the
+  photos show one unit of one code.
 - Return exactly one JSON object that matches the response schema. No markdown fences, no
   prose before or after it.
 """
@@ -300,7 +317,8 @@ SKU: {sku_code}
 {notes_block}
 Transcribe every printed code you can read (model number, part number, FCC ID, IC ID), say
 whether a label is legible, and give the brand only if it is printed on the item. Do not guess
-at a code and do not describe the item.
+at a code and do not describe the item. Count the physical units in the photos: when several
+units are visible, list each distinct code in items with how many of it you can see.
 
 Return the JSON object now.
 """
@@ -319,6 +337,38 @@ IDENTIFY_RESPONSE_SCHEMA: dict[str, Any] = {
                 "wording in front of it (2A4DH-6392, not 'FCC ID: 2A4DH-6392'). Empty when "
                 "none is legible."
             ),
+        },
+        "items": {
+            "type": "array",
+            "description": (
+                "One object per distinct physical item with the number of units visible in "
+                "the photos, e.g. 2 x PG-545XL plus 1 x CL-546XL. Empty when the photos "
+                "show a single unit."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "The code printed on this item, as printed.",
+                    },
+                    "quantity": {
+                        "type": "integer",
+                        "description": "How many units of this item the photos show (1 or more).",
+                    },
+                    "colour": {
+                        "type": "string",
+                        "nullable": True,
+                        "description": "Colour of this unit as printed or visible, or null.",
+                    },
+                    "variant": {
+                        "type": "string",
+                        "nullable": True,
+                        "description": "Variant or size as printed (e.g. XL), or null.",
+                    },
+                },
+                "required": ["code", "quantity"],
+            },
         },
         "brand": {
             "type": "string",
@@ -346,7 +396,7 @@ IDENTIFY_RESPONSE_SCHEMA: dict[str, Any] = {
 # Grounded model lookup (stage 2): printed codes → verified product facts
 # --------------------------------------------------------------------------- #
 #: Version stamped on the lookup ``VisionRequest`` (its own contract, like aspect fill).
-LOOKUP_PROMPT_VERSION = "v1"
+LOOKUP_PROMPT_VERSION = "v2"
 
 #: System prompt for the grounded lookup. ``google_search`` supplies the sources; the prompt
 #: decides what may be called a match, and the FCC/IC fallback is how an OCR slip is recovered.
@@ -368,6 +418,12 @@ Rules that always apply:
 - product_name is the manufacturer's own name for the product, including its generation when
   the sources state one (e.g. "Amazon Fire TV Stick 4K Max (2nd generation)").
 - generation is how the sources number the model (e.g. "2nd generation (2020-2022)"), or null.
+- When the request lists several units, verify each one separately: items holds one entry per
+  code with the number of units the request counted, product_name and mpn are that code's own,
+  is_multipack is true and pack_quantity is the total. A single unit's part number is never the
+  pack's: put the multipack part number in mpn when the sources state one and leave it null when
+  they do not. For one unit, items holds that one entry (or stays empty) and is_multipack is
+  false.
 - specs lists only facts the sources state: part number, connectivity, colour, dimensions,
   power. No marketing copy and no guesses.
 - sources lists the http(s) URLs you actually relied on. A match needs at least one.
@@ -382,10 +438,11 @@ Which product carries the printed code(s) below?
 Brand printed on the item: {brand}
 Candidate codes read from the label: {code_list}
 Product type seen in the photos: {product_type}
-
+{pack_block}
 Search the web for these codes and answer with the verified product name, generation, MPN and
-key specs, plus the source URLs you relied on. If no published source names a candidate code,
-answer matched=false.
+key specs, plus the source URLs you relied on. If the photos show several units, answer with one
+item per code with its count, the pack total and the pack's own MPN (never one unit's part
+number as the pack's). If no published source names a candidate code, answer matched=false.
 
 Return the JSON object now.
 """
@@ -423,6 +480,58 @@ LOOKUP_RESPONSE_SCHEMA: dict[str, Any] = {
             "type": "string",
             "nullable": True,
             "description": "Verified manufacturer part number or true model number.",
+        },
+        "is_multipack": {
+            "type": "boolean",
+            "description": (
+                "True when the request lists several units and these facts describe the pack."
+            ),
+        },
+        "pack_quantity": {
+            "type": "integer",
+            "nullable": True,
+            "description": "Total units in the pack the photos show, or null for a single unit.",
+        },
+        "items": {
+            "type": "array",
+            "description": (
+                "One object per unit type the pack holds, with the count seen in the photos. "
+                "Empty for a single unit."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "The candidate code for this unit, as printed.",
+                    },
+                    "quantity": {
+                        "type": "integer",
+                        "description": "How many of this unit the photos show (1 or more).",
+                    },
+                    "product_name": {
+                        "type": "string",
+                        "nullable": True,
+                        "description": "The manufacturer's name for this unit, or null.",
+                    },
+                    "mpn": {
+                        "type": "string",
+                        "nullable": True,
+                        "description": "This unit's own part number, or null.",
+                    },
+                    "colour": {
+                        "type": "string",
+                        "nullable": True,
+                        "description": "Colour of this unit, or null.",
+                    },
+                    "variant": {
+                        "type": "string",
+                        "nullable": True,
+                        "description": "Variant or size of this unit (e.g. XL), or null.",
+                    },
+                },
+                "required": ["code", "quantity"],
+            },
         },
         "specs": ITEM_SPECIFICS_SCHEMA,
         "sources": {
@@ -557,6 +666,8 @@ def render_aspect_fill_prompt(
             details_lines.append(f"Verified generation: {facts.generation}")
         if facts.mpn:
             details_lines.append(f"Verified MPN: {facts.mpn}")
+        if facts.is_multipack or len(facts.items) > 1:
+            details_lines.append("Verified pack: " + ", ".join(facts.item_labels()))
         known_lines.extend(
             f"- {name}: {value}" for name, value in facts.specs.items() if str(name).strip()
         )
@@ -612,13 +723,34 @@ def render_identify_prompt(
     )
 
 
+def _lookup_pack_block(items: Sequence[IdentifiedItem]) -> str:
+    """The units the photos show, as a prompt block (empty for a single unit).
+
+    The lookup is a *text* call — it never sees the photos — so a multipack can only be verified
+    as a multipack if the count the identify pass took is spelled out here.
+    """
+    counted = [item for item in items if item.code]
+    if not counted or (len(counted) == 1 and counted[0].quantity <= 1):
+        return ""
+    total = sum(item.quantity for item in counted)
+    lines = [f"Units counted in the photos: {total} (a multipack, not a single unit)"]
+    lines.extend(f"- {item.label()}" for item in counted)
+    return "\n".join(lines) + "\n"
+
+
 def render_lookup_prompt(
     *,
     brand: str | None,
     codes: Sequence[str],
     product_type: str | None = None,
+    items: Sequence[IdentifiedItem] = (),
 ) -> LookupPrompt:
-    """Render the grounded lookup for a set of printed codes (no photos are sent)."""
+    """Render the grounded lookup for a set of printed codes (no photos are sent).
+
+    ``items`` is the identify pass's unit count: when the photos show a multipack the prompt
+    says so, so the answer verifies the pack (one item per code with its count) instead of one
+    cartridge whose MPN then represents the whole box.
+    """
     code_list = ", ".join(str(code).strip() for code in codes if str(code).strip())
     user_prompt = _safe_format(
         LOOKUP_USER_PROMPT_TEMPLATE,
@@ -626,6 +758,7 @@ def render_lookup_prompt(
             "brand": (brand or "").strip() or "(not printed)",
             "code_list": code_list or "(none)",
             "product_type": (product_type or "").strip() or "(unknown)",
+            "pack_block": _lookup_pack_block(items),
         },
     ).strip()
     return LookupPrompt(
@@ -829,15 +962,24 @@ def _identified_block(context: ListingContext) -> str:
         lines.append(f"- MPN: {facts.mpn}")
     if facts.matched_code:
         lines.append(f"- Matched code: {facts.matched_code}")
+    total = facts.pack_quantity or sum(item.quantity for item in facts.items)
+    if facts.is_multipack or len(facts.items) > 1 or total > 1:
+        lines.append(f"- Pack: {total} units in total (a multipack, not a single unit)")
+        for item in facts.items:
+            named = " / ".join(part for part in (item.product_name, item.mpn) if part)
+            suffix = f" — {named}" if named else ""
+            lines.append(f"- Contains {item.label()}{suffix}")
     for name, value in facts.specs.items():
         lines.append(f"- {name}: {value}")
     if facts.sources:
         lines.append(f"- Sources: {', '.join(facts.sources[:3])}")
     lines.append(
         "These facts govern the hardware: use the model, generation, MPN and specifications "
-        "exactly as given and never contradict them. What is included in the box, and the type "
-        "of any remote control (a basic non-voice remote versus a voice remote), must still be "
-        "verified strictly from the photos — describe only what the photos show."
+        "exactly as given and never contradict them. A verified MPN names one unit, never the "
+        "pack: describe the item as the multipack the photos show, with every unit and its "
+        "count. What is included in the box, and the type of any remote control (a basic "
+        "non-voice remote versus a voice remote), must still be verified strictly from the "
+        "photos — describe only what the photos show."
     )
     return "\n".join(lines) + "\n"
 

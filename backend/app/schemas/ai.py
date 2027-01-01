@@ -54,11 +54,22 @@ class GenerateRequest(BaseModel):
 
     ``force`` bypasses the ``input_hash`` cache: use it to re-roll an unchanged photo set,
     not to recover from an error (a failed attempt never populates the cache).
+
+    ``refresh_facts`` goes further and re-runs the identify → resolve pre-pass, ignoring the
+    cached label read and the cached lookup: two extra paid calls that replace facts which are
+    cached but wrong. ``force`` alone never changes the facts a draft is written from.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     force: bool = Field(False, description="Ignore a cached generation for identical inputs")
+    refresh_facts: bool = Field(
+        False,
+        description=(
+            "Re-read the label and re-verify the product facts, ignoring both lookup caches "
+            "(two extra provider calls)"
+        ),
+    )
 
 
 class GenerateResponse(BaseModel):

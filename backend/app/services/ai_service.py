@@ -391,17 +391,21 @@ def _identify_codes(
     provider: VisionProvider,
     settings: Settings,
     warnings: list[str],
+    refresh: bool = False,
 ) -> tuple[ModelIdentification | None, int]:
     """The identify pass: what model/part/regulator codes are printed on the photos?
 
     Cached per ``(product, photo digest, prompt version)``, so a forced re-roll or a new note
-    re-drafts without paying for the same photo read again. Returns ``(identification, calls)``.
+    re-drafts without paying for the same photo read again. ``refresh`` ignores that cache and
+    reads the photos again (the reviewer asked for the label to be re-read). Returns
+    ``(identification, calls)``.
     """
-    cached = model_lookup.find_cached_identification(
-        db, product_id=product.id, digest=digest, prompt_version=IDENTIFY_PROMPT_VERSION
-    )
-    if cached is not None:
-        return cached, 0
+    if not refresh:
+        cached = model_lookup.find_cached_identification(
+            db, product_id=product.id, digest=digest, prompt_version=IDENTIFY_PROMPT_VERSION
+        )
+        if cached is not None:
+            return cached, 0
     if not _budget_headroom(db, settings, already_spent=0):
         warnings.append(model_lookup.MSG_LOOKUP_BUDGET)
         return None, 0
@@ -443,6 +447,7 @@ def _resolve_lookup(
     provider: VisionProvider,
     settings: Settings,
     warnings: list[str],
+    refresh: bool = False,
 ) -> tuple[ResolvedFacts | None, int]:
     """The grounded lookup: verify what the printed code identifies.
 
@@ -451,6 +456,9 @@ def _resolve_lookup(
     rejected, unsupported, transport failure, no budget) becomes a warning with no facts. Only a
     genuine no-match is cached (as a negative row for ``ttl_days``); a guardrail rejection is
     logged and warned about but never cached, because it indicts the transcript, not the product.
+
+    ``refresh`` skips the lookup cache entirely: the reviewer asked for the label and its facts
+    to be re-verified, which is the only way to replace a row that is cached but wrong.
     """
     codes = model_lookup.candidate_codes(identification)
     if not codes:
@@ -458,7 +466,17 @@ def _resolve_lookup(
         return None, spent
 
     brand = identification.brand or product.brand
-    hit = model_lookup.find_cached_lookup(db, brand=brand, codes=codes)
+    hit = (
+        None
+        if refresh
+        else model_lookup.find_cached_lookup(
+            db,
+            brand=brand,
+            codes=codes,
+            identification=identification,
+            min_confidence=settings.gemini_lookup_min_confidence,
+        )
+    )
     if hit is not None:
         if hit.facts is not None:
             logger.info(
@@ -467,6 +485,16 @@ def _resolve_lookup(
                 hit.facts.matched_code,
                 ", partial label" if hit.partial else "",
             )
+            if hit.partial:
+                # The facts are real but were verified for a *fuller* label: the pack may still
+                # be misdescribed, so the reviewer is told where the facts came from.
+                warnings.append(
+                    model_lookup.MSG_PARTIAL_LOOKUP.format(
+                        code=codes[0],
+                        codes=", ".join(codes),
+                        stored=", ".join(sorted(model_lookup.code_keys(hit.row.codes or ()))),
+                    )
+                )
             return hit.facts, spent
         warnings.append(model_lookup.MSG_LOOKUP_UNMATCHED.format(code=codes[0]))
         logger.warning(
@@ -483,7 +511,10 @@ def _resolve_lookup(
         return None, spent
 
     prompt = render_lookup_prompt(
-        brand=brand, codes=codes, product_type=identification.product_type
+        brand=brand,
+        codes=codes,
+        product_type=identification.product_type,
+        items=identification.items,
     )
     request = VisionRequest(
         system_prompt=prompt.system_prompt,
@@ -517,6 +548,7 @@ def _resolve_lookup(
         candidates=codes,
         brand=brand,
         min_confidence=settings.gemini_lookup_min_confidence,
+        identification=identification,
     )
     if reason is not None:
         if facts.matched:
@@ -535,7 +567,14 @@ def _resolve_lookup(
         else:
             # A genuine "nothing published matches this code": remember it (with the TTL) so the
             # same search is not paid for again, and tell the reviewer why the code is not a fact.
-            model_lookup.store_lookup(db, brand=brand, codes=codes, facts=facts, ttl_days=ttl_days)
+            model_lookup.store_lookup(
+                db,
+                brand=brand,
+                codes=codes,
+                facts=facts,
+                ttl_days=ttl_days,
+                identification=identification,
+            )
             logger.warning(
                 "Model lookup for product %s found no published match for %s",
                 product.id,
@@ -545,7 +584,14 @@ def _resolve_lookup(
         return None, spent
 
     verified = facts.model_copy(update={"queried_codes": list(codes)})
-    model_lookup.store_lookup(db, brand=brand, codes=codes, facts=verified, ttl_days=ttl_days)
+    model_lookup.store_lookup(
+        db,
+        brand=brand,
+        codes=codes,
+        facts=verified,
+        ttl_days=ttl_days,
+        identification=identification,
+    )
     logger.info(
         "Verified %s as %s for product %s (%s source(s))",
         verified.matched_code,
@@ -565,6 +611,7 @@ def resolve_model_facts(
     provider: VisionProvider,
     settings: Settings,
     warnings: list[str],
+    refresh: bool = False,
 ) -> tuple[ResolvedFacts | None, int]:
     """Identify the printed codes on the photos, then verify them with a grounded lookup.
 
@@ -573,6 +620,9 @@ def resolve_model_facts(
     guardrail, the model cannot ground, or the budget had no room — and a warning says which.
     ``provider_calls`` counts every metered call the pre-pass spent, so the caller can record
     it on the generation row and keep ``calls_today`` honest.
+
+    ``refresh`` re-reads the label and re-verifies the facts, ignoring both caches: two paid
+    calls that replace whatever was cached (including a row that is cached but wrong).
     """
     if not settings.gemini_model_lookup_enabled:
         return None, 0
@@ -585,6 +635,7 @@ def resolve_model_facts(
         provider=provider,
         settings=settings,
         warnings=warnings,
+        refresh=refresh,
     )
     if identification is None:
         return None, spent
@@ -596,6 +647,7 @@ def resolve_model_facts(
         provider=provider,
         settings=settings,
         warnings=warnings,
+        refresh=refresh,
     )
 
 
@@ -995,6 +1047,7 @@ def generate_for_product(
     paths: DataPaths | None = None,
     trigger: AiTrigger = AiTrigger.MANUAL,
     ebay_client: EbayClient | None = None,
+    refresh_facts: bool = False,
 ) -> GenerateOutcome:
     """Draft (or re-draft) the listing for one product.
 
@@ -1008,6 +1061,10 @@ def generate_for_product(
     reconciliation, and one text-only aspect-fill call for missing required aspects (degrading
     cleanly to a warning when eBay or the provider fails). A cache hit spends no eBay or aux
     provider call and never touches the category.
+
+    ``refresh_facts`` re-reads the label and re-verifies the product facts (two paid pre-pass
+    calls, both caches ignored), so a reviewer can replace facts that are cached but wrong. It
+    is separate from ``force``, which only re-rolls the prose from the facts already cached.
     """
     settings = settings or get_settings()
     paths = paths or get_data_paths()
@@ -1035,6 +1092,7 @@ def generate_for_product(
         provider=provider,
         settings=settings,
         warnings=warnings,
+        refresh=refresh_facts,
     )
 
     context = build_context(db, product, photos, rules, resolved_facts=facts)

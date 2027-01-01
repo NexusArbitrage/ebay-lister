@@ -61,6 +61,13 @@ def generate_listing(
     force: bool = Query(
         False, description="Bypass the input-hash cache (same as the JSON body's force)"
     ),
+    refresh_facts: bool = Query(
+        False,
+        description=(
+            "Re-read the label and re-verify the product facts, ignoring both lookup caches "
+            "(two extra provider calls)"
+        ),
+    ),
 ) -> GenerateResponse:
     """Draft the listing from the product's photos and the stored SEO rules.
 
@@ -75,6 +82,10 @@ def generate_listing(
 
     ``force`` is accepted in the query string as well as the body (PLAN.md §4.5 writes it as
     ``?force=true``), so the review page's Regenerate button can be a plain URL.
+
+    ``refresh_facts`` is the billed escape hatch for facts that are cached but wrong: it re-reads
+    the label and re-verifies the product facts (identify + grounded lookup) instead of reusing
+    the cached answer. ``force`` alone never does that — it only re-rolls the prose.
     """
     product = ai_service.get_product(db, product_id)
     outcome = ai_service.generate_for_product(
@@ -83,6 +94,7 @@ def generate_listing(
         force=force or bool(payload and payload.force),
         settings=settings,
         ebay_client=client,
+        refresh_facts=refresh_facts or bool(payload and payload.refresh_facts),
     )
     db.commit()
     return GenerateResponse.from_outcome(outcome)

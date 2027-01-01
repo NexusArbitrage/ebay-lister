@@ -508,16 +508,29 @@ export const productApi = {
    *
    * `force` travels in both the URL (the form PLAN.md documents, so a plain link can reroll)
    * and the JSON body (what this backend reads), which keeps the call correct either way.
+   *
+   * `refreshFacts` is the billed escape hatch for facts that are cached but wrong: it re-reads
+   * the label and re-verifies the product facts (two extra provider calls). `force` alone only
+   * re-rolls the prose from the facts already cached.
    */
-  generate: (productId: number, force = false): Promise<GenerateResponse> =>
-    request<GenerateResponse>(
-      `/products/${productId}/generate${force ? "?force=true" : ""}`,
+  generate: (
+    productId: number,
+    force = false,
+    refreshFacts = false,
+  ): Promise<GenerateResponse> => {
+    const params = new URLSearchParams();
+    if (force) params.set("force", "true");
+    if (refreshFacts) params.set("refresh_facts", "true");
+    const query = params.toString();
+    return request<GenerateResponse>(
+      `/products/${productId}/generate${query ? `?${query}` : ""}`,
       {
         method: "POST",
-        body: { force },
-        timeoutMs: 120_000,
+        body: { force, refresh_facts: refreshFacts },
+        timeoutMs: 180_000,
       },
-    ),
+    );
+  },
 
   /**
    * Apply an eBay-suggested category chip (or a typed leaf id) as the **manual** category.

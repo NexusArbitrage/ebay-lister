@@ -204,6 +204,8 @@ export function ReviewQueuePage() {
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
+  /** `true` while the billed "re-read label & re-verify facts" pass is in flight. */
+  const [refreshingFacts, setRefreshingFacts] = useState(false);
   /** Delete-draft confirmation: open state, in-flight flag and the server's refusal message. */
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -562,9 +564,10 @@ export function ReviewQueuePage() {
   }, [detail, refreshBins, refreshList]);
 
   const generate = useCallback(
-    async (force: boolean) => {
+    async (force: boolean, refreshFacts = false) => {
       if (!detail) return;
       setGenerating(true);
+      setRefreshingFacts(refreshFacts);
       setError(null);
       setNotice(null);
       setWarnings([]);
@@ -576,7 +579,10 @@ export function ReviewQueuePage() {
           const saved = await save();
           if (!saved) return;
         }
-        const result = await productApi.generate(detail.id, force);
+        // `refreshFacts` is the billed escape hatch: the backend re-reads the label and re-runs
+        // the grounded lookup (two extra AI calls) instead of reusing the cached facts. `force`
+        // alone only re-rolls the prose from the facts already cached.
+        const result = await productApi.generate(detail.id, force, refreshFacts);
         setWarnings(result.warnings ?? []);
         if (!result.succeeded) {
           setError(
@@ -587,7 +593,9 @@ export function ReviewQueuePage() {
           setNotice(
             result.cached
               ? "Reused the cached AI draft for these exact photos."
-              : `AI draft generated in ${result.generation.latency_ms ?? "?"} ms.`,
+              : refreshFacts
+                ? `Label re-read and facts re-verified in ${result.generation.latency_ms ?? "?"} ms.`
+                : `AI draft generated in ${result.generation.latency_ms ?? "?"} ms.`,
           );
         }
         await refreshDetail(detail.id);
@@ -596,6 +604,7 @@ export function ReviewQueuePage() {
         setError(describeError(caught));
       } finally {
         setGenerating(false);
+        setRefreshingFacts(false);
       }
     },
     [detail, dirty, refreshDetail, refreshList, save],
@@ -1338,6 +1347,12 @@ export function ReviewQueuePage() {
                 onGenerate={(force) => {
                   void generate(force);
                 }}
+                onRefreshFacts={() => {
+                  // Force as well: the facts may come back identical, and the reviewer asked
+                  // for a fresh draft from them, not the cached one.
+                  void generate(true, true);
+                }}
+                refreshingFacts={refreshingFacts}
                 onApplyGeneration={(generationId) => {
                   void applyGeneration(generationId);
                 }}

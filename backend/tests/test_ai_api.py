@@ -110,6 +110,43 @@ def test_generate_accepts_force_as_a_query_parameter(client, inbox: Path) -> Non
     assert forced.json()["generation"]["id"] != first.json()["generation"]["id"]
 
 
+def test_generate_accepts_refresh_facts_as_a_query_parameter(client, inbox: Path) -> None:
+    """The review page's "re-read label & re-verify facts" escape hatch."""
+    seeded = seed_product(client, inbox)
+    first = client.post(GENERATE.format(product_id=seeded.product_id))
+
+    refreshed = client.post(
+        f"{GENERATE.format(product_id=seeded.product_id)}?force=true&refresh_facts=true"
+    )
+
+    assert refreshed.status_code == 200, refreshed.text
+    body = refreshed.json()
+    assert body["cached"] is False
+    # The fake label read is empty, so the refresh pays for the identify pass again: identify
+    # + draft = 2 calls, and the pre-pass call is charged to the row.
+    assert body["provider_calls"] == 2
+    assert body["generation"]["aux_provider_calls"] == 1
+    assert body["generation"]["id"] != first.json()["generation"]["id"]
+
+
+def test_generate_accepts_refresh_facts_in_the_body(client, inbox: Path) -> None:
+    """`refresh_facts` is honoured from the body, and stays independent of `force`."""
+    seeded = seed_product(client, inbox)
+    first = client.post(GENERATE.format(product_id=seeded.product_id))
+
+    response = client.post(
+        GENERATE.format(product_id=seeded.product_id), json={"refresh_facts": True}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    # The label was read again (1 paid call) but the photos, notes and facts are identical,
+    # so the draft itself is the cached one — `force` is what re-rolls the prose.
+    assert body["cached"] is True
+    assert body["provider_calls"] == 1
+    assert body["generation"]["id"] == first.json()["generation"]["id"]
+
+
 def test_generate_requires_usable_photos(client, inbox: Path) -> None:
     seeded = seed_product(client, inbox)
     remove_photos(seeded.product_id)

@@ -21,7 +21,14 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from app.core.logging import get_logger
 
@@ -289,8 +296,84 @@ MAX_PRINTED_CODES = 12
 #: Longest printed code accepted (an FCC ID with a grantee prefix is ~14 characters).
 MAX_CODE_CHARS = 32
 
+#: Most distinct physical items one identification may list (a multipack's cartridge types).
+MAX_IDENTIFIED_ITEMS = 12
+
+#: Most units a single identified item may claim: a 20-pack of batteries is not a typo, a
+#: 500-pack from a model that miscounted is.
+MAX_ITEM_QUANTITY = 99
+
 #: Most source URLs kept from one grounded lookup (the reviewer needs one or two to check).
 MAX_LOOKUP_SOURCES = 5
+
+#: Separators that carry no meaning in a printed code (``PG-545XL`` == ``PG545XL``). Kept local
+#: so this module stays free of any service import (``model_lookup`` imports *this* module).
+_ITEM_CODE_NOISE = re.compile(r"[^A-Z0-9]")
+
+
+def _item_code_key(value: str | None) -> str:
+    """Comparison form of an item code: upper-case ``A-Z0-9`` only."""
+    return _ITEM_CODE_NOISE.sub("", str(value or "").upper())
+
+
+def _clean_optional_text(value: str | None) -> str | None:
+    """Collapse whitespace and turn an empty string into ``None``."""
+    if value is None:
+        return None
+    cleaned = " ".join(value.split())
+    return cleaned or None
+
+
+def _clamp_quantity(value: Any) -> int:
+    """A physical unit count: whole number, at least 1, capped at :data:`MAX_ITEM_QUANTITY`."""
+    try:
+        number = int(float(value))
+    except (TypeError, ValueError):
+        return 1
+    return min(max(number, 1), MAX_ITEM_QUANTITY)
+
+
+class IdentifiedItem(BaseModel):
+    """One distinct item in the photos, with the number of physical units that carry it.
+
+    A single-unit product is one item with ``quantity=1`` (or no items at all). A multipack is
+    what this model exists for: two black PG-545XL cartridges and one colour CL-546XL are two
+    items with quantities 2 and 1, never one item called "PG-545". The count is what stops the
+    grounded lookup — and therefore the draft — collapsing a pack into the single cartridge its
+    MPN names.
+    """
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    #: The code printed on this item, exactly as printed (no guesses).
+    code: str = ""
+    #: How many physical units of this item the photos show.
+    quantity: int = 1
+    #: Colour as printed or visible (``black``), or ``None``.
+    colour: str | None = None
+    #: Variant / size / capacity as printed (``XL``), or ``None``.
+    variant: str | None = None
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def _clean_code(cls, value: Any) -> str:
+        return " ".join(str(value or "").split()).strip(" .,;:-").upper()[:MAX_CODE_CHARS]
+
+    @field_validator("colour", "variant")
+    @classmethod
+    def _clean_optional(cls, value: str | None) -> str | None:
+        return _clean_optional_text(value)
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def _clean_quantity(cls, value: Any) -> int:
+        return _clamp_quantity(value)
+
+    def label(self) -> str:
+        """``"2 x PG-545XL (black)"`` — the one-line form the prompts render."""
+        head = f"{self.quantity} x {self.code}".strip()
+        detail = ", ".join(part for part in (self.variant, self.colour) if part)
+        return f"{head} ({detail})" if detail else head
 
 
 class ModelIdentification(BaseModel):
@@ -305,12 +388,60 @@ class ModelIdentification(BaseModel):
 
     #: Codes exactly as printed (``S3L46N``, ``LY73PR``, ``2AE6S-0948``), no guesses.
     printed_codes: list[str] = Field(default_factory=list)
+    #: Distinct physical items with their unit counts (empty when the pass could not count).
+    items: list[IdentifiedItem] = Field(default_factory=list)
     brand: str | None = None
     #: What kind of thing the label belongs to, e.g. ``streaming stick``.
     product_type: str | None = None
     #: Whether any printed label was legible at all (drives the "photograph the label" warning).
     label_visible: bool = False
     confidence: float = 0.0
+
+    @field_validator("items", mode="before")
+    @classmethod
+    def _normalise_items(cls, value: Any) -> list[IdentifiedItem]:
+        """Keep the plausible items and merge repeats of one code into a single count.
+
+        An entry with no code is dropped rather than failing the whole identification: the
+        transcript is still usable, it just cannot count that item.
+        """
+        if value is None:
+            return []
+        raw: list[Any]
+        if isinstance(value, dict):
+            raw = [value]
+        elif isinstance(value, (list, tuple)):
+            raw = list(value)
+        else:
+            return []
+        merged: dict[str, IdentifiedItem] = {}
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                item = IdentifiedItem.model_validate(entry)
+            except ValidationError:
+                continue
+            key = _item_code_key(item.code)
+            if not key:
+                continue
+            previous = merged.get(key)
+            if previous is not None:
+                item = previous.model_copy(
+                    update={"quantity": _clamp_quantity(previous.quantity + item.quantity)}
+                )
+            merged[key] = item
+        return list(merged.values())[:MAX_IDENTIFIED_ITEMS]
+
+    @property
+    def pack_quantity(self) -> int:
+        """How many physical units the photos show in total (at least 1)."""
+        return sum(item.quantity for item in self.items) or 1
+
+    @property
+    def is_multipack(self) -> bool:
+        """True when the photos show more than one unit, or more than one kind of item."""
+        return len(self.items) > 1 or self.pack_quantity > 1
 
     @field_validator("printed_codes", mode="before")
     @classmethod
@@ -355,6 +486,46 @@ class ModelIdentification(BaseModel):
         return min(max(float(value), 0.0), 1.0)
 
 
+class ResolvedItem(BaseModel):
+    """One unit type inside a verified pack: its code, how many, and what the sources call it.
+
+    ``quantity`` is the physical count the photos showed (not the retailer's pack claim), so a
+    three-cartridge multipack is ``2 x PG-545XL`` plus ``1 x CL-546XL``.
+    """
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    code: str = ""
+    quantity: int = 1
+    #: The manufacturer's name for this unit, when the sources name it.
+    product_name: str | None = None
+    #: This unit's own part number, when the sources give one.
+    mpn: str | None = None
+    colour: str | None = None
+    variant: str | None = None
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def _clean_code(cls, value: Any) -> str:
+        return " ".join(str(value or "").split()).strip(" .,;:-").upper()[:MAX_CODE_CHARS]
+
+    @field_validator("product_name", "mpn", "colour", "variant")
+    @classmethod
+    def _clean_optional(cls, value: str | None) -> str | None:
+        return _clean_optional_text(value)
+
+    @field_validator("quantity", mode="before")
+    @classmethod
+    def _clean_quantity(cls, value: Any) -> int:
+        return _clamp_quantity(value)
+
+    def label(self) -> str:
+        """``"2 x PG-545XL (XL, black)"`` — the line the prompts and the facts block render."""
+        head = f"{self.quantity} x {self.code}".strip()
+        detail = ", ".join(part for part in (self.variant, self.colour) if part)
+        return f"{head} ({detail})" if detail else head
+
+
 class ResolvedFacts(BaseModel):
     """Verified facts about one item — the output of the grounded lookup and the cache row.
 
@@ -362,6 +533,10 @@ class ResolvedFacts(BaseModel):
     other field is only trustworthy when ``matched`` is ``True``: the writer in
     :mod:`app.services.model_lookup` refuses facts without a code match, a source URL, the
     minimum confidence and a brand/name overlap.
+
+    For a multipack, ``items`` carries the units the sources verified and ``pack_quantity`` the
+    total the photos showed: a unit's MPN (``8287B001``) describes one cartridge, never the
+    three-cartridge box it was sold in, so the pack size is stated separately and explicitly.
     """
 
     model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
@@ -381,14 +556,68 @@ class ResolvedFacts(BaseModel):
     confidence: float = 0.0
     #: The codes the lookup was asked about — kept so a partial-label cache hit can be traced.
     queried_codes: list[str] = Field(default_factory=list)
+    #: True when these facts describe a pack of several units rather than one item.
+    is_multipack: bool = False
+    #: The units the pack holds, one entry per distinct code, with its physical count.
+    items: list[ResolvedItem] = Field(default_factory=list)
+    #: Total physical units the photos showed (``None`` when the pack was never counted).
+    pack_quantity: int | None = None
 
     @field_validator("matched_code", "product_name", "brand", "generation", "mpn")
     @classmethod
     def _blank_to_none(cls, value: str | None) -> str | None:
+        return _clean_optional_text(value)
+
+    @field_validator("items", mode="before")
+    @classmethod
+    def _normalise_items(cls, value: Any) -> list[ResolvedItem]:
+        """Keep the items that name a code; a malformed entry never sinks the answer."""
         if value is None:
+            return []
+        raw: list[Any]
+        if isinstance(value, dict):
+            raw = [value]
+        elif isinstance(value, (list, tuple)):
+            raw = list(value)
+        else:
+            return []
+        items: list[ResolvedItem] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                item = ResolvedItem.model_validate(entry)
+            except ValidationError:
+                continue
+            if _item_code_key(item.code):
+                items.append(item)
+        return items[:MAX_IDENTIFIED_ITEMS]
+
+    @field_validator("pack_quantity", mode="before")
+    @classmethod
+    def _clean_pack_quantity(cls, value: Any) -> int | None:
+        if value is None or value == "":
             return None
-        cleaned = " ".join(value.split())
-        return cleaned or None
+        return _clamp_quantity(value)
+
+    @model_validator(mode="after")
+    def _derive_pack(self) -> ResolvedFacts:
+        """Keep the pack fields consistent with the item list.
+
+        A lookup that lists two cartridges *is* a multipack even if it forgot to say so, and
+        the total is the sum of the counts it gave. A single unit stays a single unit.
+        """
+        total = sum(item.quantity for item in self.items)
+        if total:
+            if self.pack_quantity is None:
+                self.pack_quantity = total
+            if total > 1 or len(self.items) > 1:
+                self.is_multipack = True
+        return self
+
+    def item_labels(self) -> list[str]:
+        """One ``"2 x PG-545XL (black)"`` line per verified unit type, in order."""
+        return [item.label() for item in self.items]
 
     @field_validator("specs", mode="before")
     @classmethod
@@ -1021,12 +1250,15 @@ __all__ = [
     "ITEM_SPECIFICS_SCHEMA",
     "MAX_BACKOFF_SECONDS",
     "MAX_CODE_CHARS",
+    "MAX_IDENTIFIED_ITEMS",
+    "MAX_ITEM_QUANTITY",
     "MAX_LOOKUP_SOURCES",
     "MAX_PRINTED_CODES",
     "RETRYABLE_STATUS_CODES",
     "AspectFillResponse",
     "AspectFillResult",
     "AspectHint",
+    "IdentifiedItem",
     "IdentifyResponse",
     "ImageInput",
     "ItemSpecific",
@@ -1034,6 +1266,7 @@ __all__ = [
     "LookupResponse",
     "ModelIdentification",
     "ResolvedFacts",
+    "ResolvedItem",
     "TITLE_HARD_LIMIT",
     "VisionError",
     "VisionGroundingUnsupportedError",
