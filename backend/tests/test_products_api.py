@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 from ai_factory import seed_product
 from photo_factory import write_photo
 from product_factory import (
+    DEFAULT_DESCRIPTION,
     DEFAULT_PRICE_CENTS,
     PRODUCTS,
     active_photo_ids,
@@ -587,7 +588,10 @@ def test_non_copy_edits_do_not_demand_a_description(client, inbox: Path) -> None
     ``PATCH {notes}`` is the review editor's on-blur "Notes for AI" save and the flush behind
     *Generate AI* — the button that exists to write the missing description. ``PATCH
     {storage_bin}`` is the inventory page's put-away. Neither one writes prose, so neither one
-    may be refused by the "a description is required" rule.
+    may be refused by the "a description is required" rule. The combined patch is the shape
+    *Save draft* now sends: the editor posts only the fields the operator changed
+    (``dirtyPayloadFromForm``), so binning a blank draft arrives as ``{storage_bin, quantity,
+    notes}`` instead of the whole form with ``description: null``.
     """
     blank = seed_product(client, inbox)  # ingested and nothing typed yet: no title, no description
 
@@ -601,9 +605,17 @@ def test_non_copy_edits_do_not_demand_a_description(client, inbox: Path) -> None
     assert binned.status_code == 200, binned.text
     assert binned.json()["storage_bin"] == "BIN-A1"
 
+    saved = client.patch(
+        f"{PRODUCTS}/{blank.product_id}",
+        json={"storage_bin": "BIN-A1", "quantity": 3, "notes": "sleeve print is cracked"},
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["quantity"] == 3
+
     body = detail(client, blank.product_id)
     assert body["notes"] == "sleeve print is cracked"
     assert body["storage_bin"] == "BIN-A1"
+    assert body["quantity"] == 3
     assert body["description"] is None  # the copy is still the AI pass's job
     assert body["status"] == "DRAFT"
 
@@ -611,7 +623,12 @@ def test_non_copy_edits_do_not_demand_a_description(client, inbox: Path) -> None
 def test_a_blank_description_is_still_refused_when_the_save_touches_it(
     client, inbox: Path
 ) -> None:
-    """The editor's *Save draft* sends the whole form, so it is still a field-mapped 422."""
+    """Naming ``description`` in the patch is still a field-mapped 422.
+
+    The API contract is unchanged: the missing-description rule keys on the patch *writing*
+    ``description``. What changed is the editor — *Save draft* no longer sends the whole form,
+    so it only reaches this 422 when the operator really did clear the description.
+    """
     blank = seed_product(client, inbox)
 
     response = client.patch(
@@ -629,6 +646,31 @@ def test_a_blank_description_is_still_refused_when_the_save_touches_it(
     stored = detail(client, blank.product_id)
     assert stored["title"] is None
     assert stored["notes"] is None
+
+
+def test_clearing_the_description_of_a_draft_with_copy_is_refused(client, inbox: Path) -> None:
+    """The 422 *Save draft* can still hit: the operator empties the description they had.
+
+    Everything else in the same patch is rolled back with it — a refused save must not leave
+    half of itself behind on the row.
+    """
+    seeded = make_product(client, inbox)
+
+    response = client.patch(
+        f"{PRODUCTS}/{seeded.product_id}",
+        json={"description": None, "notes": "typo fixed", "storage_bin": "BIN-B2"},
+    )
+
+    assert response.status_code == 422, response.text
+    error = response.json()["error"]
+    assert error["code"] == "LISTING_COPY_INVALID"
+    assert error["details"]["fields"] == {
+        "description": listing_rules.MSG_DESCRIPTION_MISSING
+    }
+    stored = detail(client, seeded.product_id)
+    assert stored["description"] == DEFAULT_DESCRIPTION
+    assert stored["notes"] is None
+    assert stored["storage_bin"] is None
 
 
 def test_a_metadata_only_patch_still_validates_the_stored_copy(
@@ -880,6 +922,49 @@ def test_all_missing_fields_are_reported_together(client, inbox: Path) -> None:
         "category_id",
     }
     assert detail(client, seeded.product_id)["status"] == "DRAFT"
+
+
+def test_a_saved_bin_does_not_make_a_blank_draft_approvable(client, inbox: Path) -> None:
+    """*Save draft* accepting a blank draft must not loosen approval.
+
+    The operator bins a freshly ingested item and presses Approve straight away: the bin save
+    succeeds (no description needed for metadata) and approval then names everything that is
+    genuinely missing — including the description the AI pass has not written yet.
+    """
+    blank = seed_product(client, inbox)
+    saved = client.patch(f"{PRODUCTS}/{blank.product_id}", json={"storage_bin": "BIN-A1"})
+    assert saved.status_code == 200, saved.text
+
+    rejected = client.post(f"{PRODUCTS}/{blank.product_id}/approve")
+
+    assert rejected.status_code == 422, rejected.text
+    error = rejected.json()["error"]
+    assert error["code"] == approval_service.APPROVAL_ERROR_CODE
+    assert error["details"]["fields"] == {
+        "title": approval_service.MSG_TITLE_MISSING,
+        "price_cents": approval_service.MSG_PRICE_MISSING,
+        "condition_code": approval_service.MSG_CONDITION_MISSING,
+        "category_id": approval_service.MSG_CATEGORY_MISSING,
+        "description": listing_rules.MSG_DESCRIPTION_MISSING,
+    }
+    stored = detail(client, blank.product_id)
+    assert stored["status"] == "DRAFT"
+    assert stored["storage_bin"] == "BIN-A1"
+    assert client.get(f"{PRODUCTS}/{blank.product_id}/history").json() == []
+
+    # With the only listing photo excluded, approval names that too.
+    for photo_id in active_photo_ids(client, blank.product_id):
+        excluded = client.post(
+            f"{PRODUCTS}/{blank.product_id}/photos/{photo_id}/exclude"
+        )
+        assert excluded.status_code == 200, excluded.text
+
+    photoless = client.post(f"{PRODUCTS}/{blank.product_id}/approve")
+
+    assert photoless.status_code == 422
+    assert photoless.json()["error"]["details"]["fields"]["photos"] == (
+        approval_service.MSG_PHOTOS_MISSING
+    )
 
 
 def test_approval_needs_at_least_one_photo(client, inbox: Path) -> None:

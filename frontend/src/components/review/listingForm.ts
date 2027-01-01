@@ -128,14 +128,22 @@ export function payloadFromForm(form: ListingForm): ProductUpdatePayload {
 }
 
 /**
- * The `PATCH` body for a flush that must not touch what the operator did not edit.
+ * The `PATCH` body for a save that must not touch what the operator did not edit.
  *
- * `payloadFromForm` sends the whole form on purpose ("make the draft look like this"), but the
- * pre-AI flush runs *before* the description exists: sending `description: null` for a
- * brand-new draft is refused by the "a description is required" rule. Keep only the keys whose
- * normalised value differs — comparing the two *payloads* (not raw form fields) so trimming and
- * `emptyToNull` can never make the two builders disagree — and an untouched draft flushes to
- * `{}`, which the caller skips entirely.
+ * This is the **shared save rule** — *Save draft*, the pre-AI flush, approve and every state
+ * transition send this payload. `payloadFromForm` sends the whole form ("make the draft look
+ * like this"), but a draft arrives from ingestion with no copy at all, and sending
+ * `description: null` for one is refused by the "a description is required" rule — so binning
+ * an item, or setting its quantity/notes/price, before the AI pass writes the description would
+ * fail on a field the operator never touched. Keep only the keys whose normalised value
+ * differs — comparing the two *payloads* (not raw form fields) so trimming and `emptyToNull`
+ * can never make the two builders disagree — and an untouched draft sends `{}`, which the
+ * caller skips entirely.
+ *
+ * Every editable field (`ListingForm`'s 19) is covered because both sides go through
+ * `payloadFromForm`, including `quantity` and the nullable pair `storage_bin` / `notes`: a
+ * field cleared back to empty differs from the stored value, so it is sent as an explicit
+ * `null` and the clear still persists.
  */
 export function dirtyPayloadFromForm(
   product: ProductDetail,

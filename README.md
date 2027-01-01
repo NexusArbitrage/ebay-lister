@@ -530,17 +530,20 @@ one fully, and approves it for Step 6 to publish. Every call it makes is local.
   no description until the AI pass writes them, and both `PATCH {notes}` (the on-blur save
   above) and `PATCH {storage_bin}` (the inventory put-away) have to work on it. The API
   therefore raises "A description is required." only when the patch itself writes or clears
-  `description` — which is what the editor's whole-form *Save draft* does, so that button
-  still refuses a blank draft. The rest of the copy guardrails (banned terms, Condition
-  section, packaging promises, condition wording) run on every write, so clearing a note that
-  justified a Condition/Flaw section is still a `422`. Approval and publishing keep the
-  unconditional rule.
+  `description`. *Save draft*, the pre-AI flush, approve and the state transitions all send
+  **only the fields the operator actually changed** (`dirtyPayloadFromForm`), so a blank draft
+  takes its bin, quantity, notes and price before *Generate AI* writes the copy: the
+  description is never sent unless the operator edited it — and an explicit clear of existing
+  copy is still a field-mapped `422`. A save with nothing to send never leaves the browser. The
+  rest of the copy guardrails (banned terms, Condition section, packaging promises, condition
+  wording) run on every write, so clearing a note that justified a Condition/Flaw section is
+  still a `422`. Approval and publishing keep the unconditional rule.
 * **AI from the queue.** The editor's *Generate AI / Regenerate* calls
   `POST /products/{id}/generate` (saving unsaved edits first) and the history picker
-  re-applies an older draft. That pre-AI flush sends **only the fields the operator actually
-  changed** (`dirtyPayloadFromForm`), so the button can complete a draft whose description is
-  still empty instead of tripping the rule above; a flush with nothing to send never leaves
-  the browser. The sidebar's four quick-filter chips ("No AI draft", "Drafts",
+  re-applies an older draft. That pre-AI flush sends only the changed fields — the same
+  `dirtyPayloadFromForm` rule as *Save draft* — so the button can complete a draft whose
+  description is still empty instead of tripping the rule above. The sidebar's four
+  quick-filter chips ("No AI draft", "Drafts",
   "Ready to publish", "Everything") narrow the list, and each row has a checkbox feeding the
   sticky **batch action bar**: generate/regenerate AI, apply one postage preset, approve
   drafts, and a dry-run or live publish. Batch postage and approve call the routes above and

@@ -28,6 +28,8 @@ from sqlalchemy import func, select
 from ai_factory import seed_product
 from ebay_factory import FakeEbay, make_client, make_settings
 
+PRODUCTS = "/api/v1/products"
+
 
 def session():
     """A fresh session for one service call (the service never commits by itself)."""
@@ -320,6 +322,49 @@ def test_apply_generation_reenforces_the_current_rules(client, inbox: Path) -> N
         assert "vintage" not in (product.title or "").lower()
 
     assert "vintage" in (generation_rows()[0].result or {}).get("title", "").lower()
+
+
+def test_generation_keeps_the_bin_quantity_notes_and_price(client, inbox: Path) -> None:
+    """The AI pass owns the copy only — metadata saved before it survives generate *and* apply.
+
+    The workflow the editor now allows: bin the item, set its quantity, notes and price on the
+    blank draft (*Save draft* sends only those changed fields), then press *Generate AI*. The
+    generation overwrites title/description/brand/aspects, and neither the generate path nor
+    the re-apply path may touch the storage or money columns.
+    """
+    seeded = seed_product(client, inbox)
+    saved = client.patch(
+        f"{PRODUCTS}/{seeded.product_id}",
+        json={
+            "storage_bin": "BIN-A1",
+            "quantity": 4,
+            "notes": "came from a house clearance box",
+            "price_cents": 2_599,
+        },
+    )
+    assert saved.status_code == 200, saved.text
+
+    outcome = generate(seeded.product_id)
+
+    assert outcome.succeeded is True
+    assert outcome.product.title
+    assert outcome.product.description
+    assert outcome.product.storage_bin == "BIN-A1"
+    assert outcome.product.quantity == 4
+    assert outcome.product.notes == "came from a house clearance box"
+    assert outcome.product.price_cents == 2_599
+
+    # Re-applying the stored result from the history picker must not clobber them either.
+    with session() as db:
+        product, generation = ai_service.apply_generation(
+            db, seeded.product_id, outcome.generation.id
+        )
+        db.commit()
+        assert generation.id == outcome.generation.id
+        assert product.storage_bin == "BIN-A1"
+        assert product.quantity == 4
+        assert product.notes == "came from a house clearance box"
+        assert product.price_cents == 2_599
 
 
 # --------------------------------------------------------------------------- #

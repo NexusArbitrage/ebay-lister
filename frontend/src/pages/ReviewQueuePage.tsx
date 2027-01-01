@@ -58,7 +58,6 @@ import {
   formFromProduct,
   isDirty,
   mergeCategoryIntoForm,
-  payloadFromForm,
   type ListingForm,
 } from "../components/review/listingForm";
 import { emptyToNull } from "../components/review/reviewOptions";
@@ -393,41 +392,47 @@ export function ReviewQueuePage() {
   /**
    * Persist the form; returns the refreshed draft, or `null` when the save failed.
    *
-   * `onlyChanged` is for the pre-AI flush: it sends just the fields the operator edited, so a
-   * draft whose description is still empty is not refused by the "a description is required"
-   * rule — the AI pass is what fills it. A flush with nothing to send never leaves the browser.
+   * Every caller — *Save draft*, the pre-AI flush, approve and the state transitions — sends
+   * **only the fields the operator actually changed** (`dirtyPayloadFromForm`). That is what
+   * lets a draft whose description is still empty be binned, or given a quantity, notes and a
+   * price, before the AI pass writes its copy: a whole-form save would send `description: null`
+   * and trip the API's "a description is required" rule, which applies to any write that
+   * touches the description. A save with nothing to send never leaves the browser — it just
+   * re-normalises the form (a whitespace-only edit trims to the stored value).
    */
-  const save = useCallback(
-    async (options?: { onlyChanged?: boolean }): Promise<ProductDetail | null> => {
-      if (!detail || !form) return null;
-      if (!isDirty(detail, form)) return detail;
-      const payload = options?.onlyChanged
-        ? dirtyPayloadFromForm(detail, form)
-        : payloadFromForm(form);
-      if (Object.keys(payload).length === 0) return detail;
-      setSaving(true);
-      setError(null);
-      setNotice(null);
-      try {
-        const updated = await productApi.update(detail.id, payload);
-        setDetail(updated);
-        setForm(formFromProduct(updated));
-        setFieldErrors({});
-        setNotesSavedFor(null);
-        setNotice("Draft saved.");
-        await refreshList();
-        refreshBins();
-        return updated;
-      } catch (caught) {
-        setFieldErrors(fieldErrorsFrom(caught));
-        setError(describeError(caught));
-        return null;
-      } finally {
-        setSaving(false);
-      }
-    },
-    [detail, form, refreshBins, refreshList],
-  );
+  const save = useCallback(async (): Promise<ProductDetail | null> => {
+    if (!detail || !form) return null;
+    if (!isDirty(detail, form)) return detail;
+    const payload = dirtyPayloadFromForm(detail, form);
+    if (Object.keys(payload).length === 0) {
+      // Nothing differs once trimmed: no request to make, but the form still holds the
+      // untrimmed text — re-normalise it and confirm the (already stored) draft.
+      setForm(formFromProduct(detail));
+      setFieldErrors({});
+      setNotice("Draft saved.");
+      return detail;
+    }
+    setSaving(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await productApi.update(detail.id, payload);
+      setDetail(updated);
+      setForm(formFromProduct(updated));
+      setFieldErrors({});
+      setNotesSavedFor(null);
+      setNotice("Draft saved.");
+      await refreshList();
+      refreshBins();
+      return updated;
+    } catch (caught) {
+      setFieldErrors(fieldErrorsFrom(caught));
+      setError(describeError(caught));
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  }, [detail, form, refreshBins, refreshList]);
 
   /**
    * Save "Notes for AI" alone, on blur.
@@ -565,10 +570,10 @@ export function ReviewQueuePage() {
       setWarnings([]);
       try {
         if (dirty) {
-          // Flush what the operator actually edited (notes, price, title…) and nothing else:
-          // the AI pass is what fills an empty description, so a whole-form save here would
-          // reject the very draft the button exists to complete.
-          const saved = await save({ onlyChanged: true });
+          // Flush what the operator actually edited (notes, price, title, bin…) and nothing
+          // else: the AI pass is what fills an empty description, so the save sends only the
+          // changed fields — the same rule as the editor's *Save draft*.
+          const saved = await save();
           if (!saved) return;
         }
         const result = await productApi.generate(detail.id, force);
