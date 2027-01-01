@@ -432,25 +432,59 @@ def process_and_store_photo(
     )
 
 
-def move_stored_photo(
-    photo: Photo, *, folder: str, index: int, paths: DataPaths | None = None
-) -> str:
-    """Move an archived photo into ``processed/<folder>/NN.jpg`` (orphan reassignment)."""
-    paths = paths or get_data_paths()
+def _move_processed_file(photo: Photo, destination_rel: str, *, paths: DataPaths) -> str:
+    """Move the archived JPEG behind ``photo`` to ``destination_rel`` and retarget the row.
+
+    The one place a ``photos.stored_path`` value is rewritten, so reassignment and re-homing
+    to the orphan tray agree on the move, the folder tidy-up and the missing-file fallback.
+    """
     current = processed_file(paths, photo.stored_path)
-    destination_rel = f"{folder}/{stored_filename(index)}"
     destination = paths.processed / destination_rel
     destination.parent.mkdir(parents=True, exist_ok=True)
 
     if current.resolve() != destination.resolve():
         if current.exists():
             shutil.move(str(current), str(destination))
-        else:  # orphan file vanished on disk: keep the DB consistent anyway
+        else:  # archived file vanished on disk: keep the DB consistent anyway
             logger.warning("Archived file missing for photo %s: %s", photo.id, current)
         _drop_empty_parent(current, paths)
 
     photo.stored_path = destination_rel
     return destination_rel
+
+
+def move_stored_photo(
+    photo: Photo, *, folder: str, index: int, paths: DataPaths | None = None
+) -> str:
+    """Move an archived photo into ``processed/<folder>/NN.jpg`` (orphan reassignment)."""
+    paths = paths or get_data_paths()
+    return _move_processed_file(photo, f"{folder}/{stored_filename(index)}", paths=paths)
+
+
+def unassigned_relpath(photo: Photo) -> str:
+    """``_unassigned/<captured>-<sha8>.jpg`` — where an unassigned photo's bytes belong.
+
+    The name is the one ingestion gives a photo that never saw a QR label, so a re-homed
+    duplicate lands next to the real orphans and still sorts by capture time.
+    """
+    captured_at = photo.captured_at or photo.ingested_at
+    return f"{UNASSIGNED_FOLDER}/{orphan_filename(captured_at, photo.sha256)}"
+
+
+def move_photo_to_unassigned(photo: Photo, *, paths: DataPaths | None = None) -> str:
+    """Move an archived photo into ``processed/_unassigned`` (duplicate → orphan tray).
+
+    Refuses to overwrite a *different* photo parked under the same name (``FileExistsError``):
+    ``shutil.move`` silently replaces the target on POSIX, and an orphan's only copy must never
+    be clobbered. Callers check :func:`unassigned_relpath` up front and report a ``409``.
+    """
+    paths = paths or get_data_paths()
+    destination_rel = unassigned_relpath(photo)
+    current = processed_file(paths, photo.stored_path)
+    destination = paths.processed / destination_rel
+    if destination.exists() and current.resolve() != destination.resolve():
+        raise FileExistsError(f"{destination_rel} already holds another photo")
+    return _move_processed_file(photo, destination_rel, paths=paths)
 
 
 def _drop_empty_parent(file: Path, paths: DataPaths) -> None:

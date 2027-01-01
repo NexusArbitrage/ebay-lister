@@ -2,8 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError } from "../api/client";
 import { ingestApi } from "../api/endpoints";
-import type { IngestStatusResponse, IngestionRun, Photo, ScanResponse } from "../api/types";
+import type {
+  IngestStatusResponse,
+  IngestionRun,
+  IngestionRunFile,
+  Photo,
+  ScanResponse,
+} from "../api/types";
 import { PageHeader } from "../components/PageHeader";
+import { AllowOrphanDialog } from "../components/ingest/AllowOrphanDialog";
 import { IngestStatusCard } from "../components/ingest/IngestStatusCard";
 import { OrphanDeleteDialog } from "../components/ingest/OrphanDeleteDialog";
 import { OrphanTray } from "../components/ingest/OrphanTray";
@@ -18,6 +25,12 @@ const STATUS_POLL_MS = 5_000;
 interface PendingOrphanDelete {
   photoIds: number[];
   clearAll: boolean;
+}
+
+/** A duplicate waiting for confirmation before its photo leaves the product it sits on. */
+interface PendingAllowOrphan {
+  runId: number;
+  file: IngestionRunFile;
 }
 
 function describeError(error: unknown): string {
@@ -67,7 +80,11 @@ export function IngestionPage() {
   const [orphanTotal, setOrphanTotal] = useState(0);
   const [expandedRunId, setExpandedRunId] = useState<number | null>(null);
   const [runDetail, setRunDetail] = useState<IngestionRun | null>(null);
+  const [runFiles, setRunFiles] = useState<IngestionRunFile[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [allowOrphan, setAllowOrphan] = useState<PendingAllowOrphan | null>(null);
+  const [allowBusy, setAllowBusy] = useState(false);
+  const [allowError, setAllowError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -245,22 +262,87 @@ export function IngestionPage() {
     }
   };
 
+  const loadRunDetail = useCallback(async (runId: number) => {
+    const [run, files] = await Promise.all([ingestApi.getRun(runId), ingestApi.runFiles(runId)]);
+    setRunDetail(run);
+    setRunFiles(files.items);
+  }, []);
+
   const toggleRunDetail = async (runId: number) => {
     if (expandedRunId === runId) {
       setExpandedRunId(null);
       setRunDetail(null);
+      setRunFiles([]);
       return;
     }
     setExpandedRunId(runId);
     setRunDetail(null);
+    setRunFiles([]);
     setDetailLoading(true);
     try {
-      setRunDetail(await ingestApi.getRun(runId));
+      await loadRunDetail(runId);
     } catch (caught) {
       setError(describeError(caught));
     } finally {
       setDetailLoading(false);
     }
+  };
+
+  /** Move the already-ingested photo behind a duplicate into the orphan tray. */
+  const runAllowOrphan = async (
+    runId: number,
+    file: IngestionRunFile,
+    confirmArchived: boolean,
+  ) => {
+    setAllowBusy(true);
+    setAllowError(null);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await ingestApi.allowOrphan(runId, file.index, confirmArchived);
+      setAllowOrphan(null);
+      const sku = result.previous_sku_code ?? `product #${result.previous_product_id}`;
+      if (result.already_orphaned) {
+        setNotice(`Photo #${result.photo.id} is already waiting in the Orphan Tray.`);
+      } else if (result.product_unapproved) {
+        setNotice(
+          `Moved photo #${result.photo.id} out of ${sku} into the Orphan Tray; ${sku} had no ` +
+            "listing photos left, so it is back in DRAFT.",
+        );
+      } else if (result.detached) {
+        setNotice(
+          `Moved photo #${result.photo.id} (${result.previous_photo_status}) out of ${sku} into ` +
+            `the Orphan Tray; ${sku} keeps ${result.product_photo_count} listing photo(s).`,
+        );
+      } else {
+        setNotice(
+          `Moved photo #${result.photo.id} into the Orphan Tray; ${result.orphan_count} waiting.`,
+        );
+      }
+      await Promise.all([refreshOverview(), loadRunDetail(runId)]);
+    } catch (caught) {
+      const message = describeError(caught);
+      if (allowOrphan) {
+        setAllowError(message);
+      } else {
+        setError(message);
+      }
+    } finally {
+      setAllowBusy(false);
+    }
+  };
+
+  /**
+   * A photo attached to a product is detached from it, so ask first — the dialog names the SKU,
+   * the photo's state and the slot it loses. A photo with no product has nothing to lose.
+   */
+  const requestAllowOrphan = (runId: number, file: IngestionRunFile) => {
+    setAllowError(null);
+    if (file.matched_product_id === null) {
+      void runAllowOrphan(runId, file, false);
+      return;
+    }
+    setAllowOrphan({ runId, file });
   };
 
   const orphanCount = status?.orphan_count ?? orphanTotal;
@@ -313,14 +395,18 @@ export function IngestionPage() {
             total={runTotal}
             page={runPage}
             pageSize={RUN_PAGE_SIZE}
-            busy={busy}
+            busy={busy || allowBusy}
             expandedRunId={expandedRunId}
             detail={runDetail}
+            files={runFiles}
             detailLoading={detailLoading}
             onToggle={(runId) => {
               void toggleRunDetail(runId);
             }}
             onPageChange={setRunPage}
+            onAllowOrphan={(file) => {
+              if (expandedRunId !== null) requestAllowOrphan(expandedRunId, file);
+            }}
           />
         </section>
 
@@ -334,6 +420,26 @@ export function IngestionPage() {
           onRequestDelete={requestOrphanDelete}
         />
       </div>
+
+      {allowOrphan ? (
+        <AllowOrphanDialog
+          file={allowOrphan.file}
+          busy={allowBusy}
+          error={allowError}
+          onCancel={() => {
+            if (allowBusy) return;
+            setAllowOrphan(null);
+            setAllowError(null);
+          }}
+          onConfirm={() => {
+            void runAllowOrphan(
+              allowOrphan.runId,
+              allowOrphan.file,
+              allowOrphan.file.requires_archive_confirmation,
+            );
+          }}
+        />
+      ) : null}
 
       {orphanDelete ? (
         <OrphanDeleteDialog

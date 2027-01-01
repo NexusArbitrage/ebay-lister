@@ -12,6 +12,7 @@ import type {
   AdRateAssignPayload,
   AiGeneration,
   AiJob,
+  AllowOrphanResponse,
   BatchActionResponse,
   BackupRunResponse,
   BackupStatusResponse,
@@ -36,6 +37,7 @@ import type {
   GenerateResponse,
   IngestStatusResponse,
   IngestionRun,
+  IngestionRunFilesResponse,
   IngestionRunPage,
   LayoutsResponse,
   LocationSyncResponse,
@@ -300,6 +302,29 @@ export const ingestApi = {
 
   getRun: (runId: number): Promise<IngestionRun> => request<IngestionRun>(`/ingest/runs/${runId}`),
 
+  /**
+   * One run's audit trail with `duplicate` lines matched against the database: which photo a
+   * skipped file collided with, where it sits now, and whether "Allow to orphans" may act.
+   */
+  runFiles: (runId: number): Promise<IngestionRunFilesResponse> =>
+    request<IngestionRunFilesResponse>(`/ingest/runs/${runId}/files`),
+
+  /**
+   * Park the photo a skipped duplicate collides with in the orphan tray.
+   *
+   * `confirmArchived` is required by the server when the photo still sits on an `ARCHIVED`
+   * product; live listings are refused outright.
+   */
+  allowOrphan: (
+    runId: number,
+    fileIndex: number,
+    confirmArchived = false,
+  ): Promise<AllowOrphanResponse> =>
+    request<AllowOrphanResponse>(
+      `/ingest/runs/${runId}/files/${fileIndex}/allow-orphan` +
+        queryString({ confirm_archived: confirmArchived ? "true" : undefined }),
+      { method: "POST" },
+    ),
   listOrphans: (limit = 100): Promise<OrphanListResponse> =>
     request<OrphanListResponse>(`/ingest/orphans${queryString({ limit })}`),
 

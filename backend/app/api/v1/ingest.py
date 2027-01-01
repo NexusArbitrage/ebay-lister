@@ -15,6 +15,9 @@ from app.api.deps import DbSession, SettingsDep
 from app.core.paths import get_data_paths
 from app.db.enums import IngestionTrigger
 from app.schemas.ingest import (
+    AllowOrphanResponse,
+    IngestionRunFileRead,
+    IngestionRunFilesResponse,
     IngestionRunPage,
     IngestionRunRead,
     IngestStatusResponse,
@@ -102,6 +105,57 @@ def get_run(run_id: int, db: DbSession) -> IngestionRunRead:
     """A single run, including its per-file audit trail."""
     return IngestionRunRead.model_validate(ingest_service.get_run(db, run_id))
 
+
+@router.get(
+    "/runs/{run_id}/files",
+    response_model=IngestionRunFilesResponse,
+    summary="A run's files with duplicate matches resolved",
+    responses={404: {"description": "No such ingestion run"}},
+)
+def list_run_files(run_id: int, db: DbSession) -> IngestionRunFilesResponse:
+    """Every audit entry of one run, with ``duplicate`` lines matched against ``photos`` live.
+
+    Runs written before duplicates recorded their match store only the inbox filename, so this
+    is what makes an old run actionable: each duplicate line comes back with the photo it
+    collided with (id, thumbnail, SKU, photo/product status, slot) and either
+    ``can_allow_orphan`` or the ``reason`` the action is unavailable.
+    """
+    resolutions = ingest_service.list_run_files(db, run_id)
+    return IngestionRunFilesResponse(
+        run_id=run_id,
+        items=[IngestionRunFileRead.from_resolution(item) for item in resolutions],
+    )
+
+
+@router.post(
+    "/runs/{run_id}/files/{file_index}/allow-orphan",
+    response_model=AllowOrphanResponse,
+    summary="Park a duplicate in the orphan tray",
+    responses={
+        404: {"description": "No such run or no such file entry"},
+        409: {"description": "Not a duplicate, or its photo may not leave its product"},
+    },
+)
+def allow_orphan(
+    run_id: int,
+    file_index: int,
+    db: DbSession,
+    confirm_archived: bool = Query(
+        False, description="Required to detach a photo from an ARCHIVED product"
+    ),
+) -> AllowOrphanResponse:
+    """Re-home the photo a skipped duplicate collided with into the orphan tray.
+
+    The existing ``photos`` row is detached from its product, flipped to ``ORPHAN`` and its
+    archive copy moved to ``processed/_unassigned`` (the SHA-256 stays, so re-drops still
+    dedupe). Refused for a label shot, for a photo on a live listing (``409``) and — unless
+    ``confirm_archived`` is set — for an ``ARCHIVED`` product. An orphan is a ``200`` no-op.
+    """
+    result = ingest_service.allow_duplicate_to_orphans(
+        db, run_id, file_index, confirm_archived=confirm_archived
+    )
+    db.commit()
+    return AllowOrphanResponse.from_result(result)
 
 @router.get("/orphans", response_model=OrphanListResponse, summary="Photos awaiting a product")
 def list_orphans(db: DbSession, limit: int = Query(100, ge=1, le=500)) -> OrphanListResponse:

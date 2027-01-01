@@ -8,20 +8,31 @@ label-first workflow works end to end over HTTP.
 from __future__ import annotations
 
 import io
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from app.core.config import get_settings
 from app.core.paths import get_data_paths
 from app.db.base import get_session_factory
-from app.db.enums import PhotoStatus
+from app.db.enums import PhotoStatus, ProductStatus
+from app.models.ingestion import IngestionRun
 from app.models.photo import Photo
+from app.models.product import Product
 from app.services import image_service, ingest_service
 from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from photo_factory import write_photo
+from product_factory import (
+    DEFAULT_BRAND,
+    DEFAULT_CATEGORY_ID,
+    DEFAULT_CONDITION,
+    DEFAULT_DESCRIPTION,
+    DEFAULT_PRICE_CENTS,
+    DEFAULT_TITLE,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -655,4 +666,466 @@ def test_orphan_files_survive_a_failed_commit(client, inbox: Path, monkeypatch) 
     assert all(path.is_file() for path in files)
     assert [photo.id for photo in photo_rows()] == [orphan.id]
     assert client.get("/api/v1/ingest/status").json()["orphan_count"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Duplicate matches and "Allow to orphans"
+# --------------------------------------------------------------------------- #
+#: The fields approval needs, so a seeded product can reach ``APPROVED`` through the API.
+APPROVABLE = {
+    "title": DEFAULT_TITLE,
+    "price_cents": DEFAULT_PRICE_CENTS,
+    "condition_code": DEFAULT_CONDITION,
+    "category_id": DEFAULT_CATEGORY_ID,
+    "brand": DEFAULT_BRAND,
+    "description": DEFAULT_DESCRIPTION,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class DuplicateSeed:
+    """A labelled product whose photo was dropped twice, so the second scan skips a duplicate."""
+
+    sku_code: str
+    product_id: int
+    #: The listing photo the duplicate collided with.
+    photo_id: int
+    #: The run that skipped the replayed file (it has exactly one audit line, at index 0).
+    duplicate_run_id: int
+    ingest_run_id: int
+    #: Exact bytes of the listing photo, for tests that re-drop it yet again.
+    payload: bytes
+    #: Exact bytes of the QR label shot (a ``EXCLUDED`` boundary photo).
+    label_payload: bytes
+
+
+def seed_duplicate(
+    client, inbox: Path, *, extra_shots: int = 0, replay_name: str = "PXL_REPLAY.jpg"
+) -> DuplicateSeed:
+    """Ingest a labelled product, then replay its first photo so the next scan dedupes it."""
+    (code,) = issue_codes(client, count=1)
+    label = write_photo(inbox / "IMG_0001.jpg", qr_code=code, captured_at="2026:08:12 10:00:00")
+    shot = write_photo(inbox / "IMG_0002.jpg", captured_at="2026:08:12 10:00:04", tint=-8)
+    label_payload, payload = label.read_bytes(), shot.read_bytes()
+    for index in range(extra_shots):
+        write_photo(
+            inbox / f"IMG_{index + 3:04d}.jpg",
+            captured_at=f"2026:08:12 10:00:{8 + 4 * index:02d}",
+            tint=4 + index,
+        )
+    ingest_run_id = scan(client)["run_id"]
+
+    (inbox / replay_name).write_bytes(payload)
+    body = scan(client)
+    assert body["counts"]["duplicates_skipped"] == 1
+
+    matched = next(row for row in photo_rows() if row.filename == "IMG_0002.jpg")
+    assert matched.product_id is not None
+    return DuplicateSeed(
+        sku_code=code,
+        product_id=matched.product_id,
+        photo_id=matched.id,
+        duplicate_run_id=body["run_id"],
+        ingest_run_id=ingest_run_id,
+        payload=payload,
+        label_payload=label_payload,
+    )
+
+
+def run_files(client, run_id: int) -> list[dict]:
+    """``GET /api/v1/ingest/runs/{id}/files`` — the audit trail with duplicates resolved."""
+    response = client.get(f"/api/v1/ingest/runs/{run_id}/files")
+    assert response.status_code == 200, response.text
+    return response.json()["items"]
+
+
+def allow_orphan(client, run_id: int, file_index: int = 0, **params):
+    """``POST .../allow-orphan`` for one audit line of a run."""
+    return client.post(
+        f"/api/v1/ingest/runs/{run_id}/files/{file_index}/allow-orphan", params=params or None
+    )
+
+
+def test_duplicate_entries_record_the_matched_photo(client, inbox: Path) -> None:
+    seed = seed_duplicate(client, inbox)
+    stored = next(photo for photo in photo_rows() if photo.id == seed.photo_id)
+
+    entry = client.get(f"/api/v1/ingest/runs/{seed.duplicate_run_id}").json()["details"]["items"][0]
+
+    assert entry["action"] == "duplicate"
+    assert entry["inbox_removed"] is True
+    assert entry["sha256"] == stored.sha256
+    assert entry["matched_photo_id"] == seed.photo_id
+    assert entry["matched_product_id"] == seed.product_id
+    assert entry["matched_sku_code"] == seed.sku_code
+    assert entry["matched_photo_status"] == "INGESTED"
+    assert entry["matched_product_status"] == "DRAFT"
+    assert entry["matched_file_present"] is True
+
+    (line,) = run_files(client, seed.duplicate_run_id)
+    assert line["index"] == 0
+    assert line["file"] == "PXL_REPLAY.jpg"
+    assert line["action"] == "duplicate"
+    assert line["sha256"] == stored.sha256
+    assert line["matched_photo_id"] == seed.photo_id
+    assert line["matched_thumbnail_url"] == (
+        f"/api/v1/media/photos/{seed.photo_id}?size=thumb&v={stored.media_version}"
+    )
+    assert line["matched_sku_code"] == seed.sku_code
+    assert line["matched_label"] == f"{seed.sku_code} · INGESTED · DRAFT"
+    assert line["matched_slot"] == "photo 1 of 1"
+    assert line["source"] == "archive"
+    assert line["can_allow_orphan"] is True
+    assert line["requires_archive_confirmation"] is False
+    assert line["already_orphaned"] is False
+    assert line["reason"] is None
+
+    # The ingest run's own lines carry no match: only a duplicate has one to resolve.
+    ingested = run_files(client, seed.ingest_run_id)
+    assert [item["action"] for item in ingested] == ["ingested", "ingested"]
+    assert {item["matched_photo_id"] for item in ingested} == {None}
+    assert {item["can_allow_orphan"] for item in ingested} == {False}
+
+
+def test_allow_orphan_parks_the_duplicate_in_the_tray(client, inbox: Path) -> None:
+    seed = seed_duplicate(client, inbox)
+    paths = get_data_paths()
+    before = next(photo for photo in photo_rows() if photo.id == seed.photo_id)
+    archive = paths.processed / before.stored_path
+    assert archive.is_file()
+
+    response = allow_orphan(client, seed.duplicate_run_id)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    after = next(photo for photo in photo_rows() if photo.id == seed.photo_id)
+    # Same row, same bytes, same cache token: only where it lives changed.
+    assert after.id == seed.photo_id
+    assert after.sha256 == before.sha256
+    assert after.revision == before.revision == 0
+    assert after.status is PhotoStatus.ORPHAN
+    assert after.product_id is None
+    assert after.sort_index == 0
+    assert after.is_primary is False
+    assert after.stored_path == (
+        f"_unassigned/{after.captured_at:%Y%m%d-%H%M%S}-{after.sha256[:8]}.jpg"
+    )
+    assert body["photo"]["id"] == seed.photo_id
+    assert body["photo"]["stored_path"] == after.stored_path
+    assert body["photo"]["status"] == "ORPHAN"
+    assert body["previous_photo_status"] == "INGESTED"
+    assert body["previous_product_id"] == seed.product_id
+    assert body["previous_sku_code"] == seed.sku_code
+    assert body["previous_product_status"] == "DRAFT"
+    assert body["detached"] is True
+    assert body["already_orphaned"] is False
+    assert body["sourced_from"] == "archive"
+    assert body["product_photo_count"] == 0
+    assert body["product_unapproved"] is False
+    assert body["orphan_count"] == 1
+
+    # The archive copy moved (not copied) and its derivations stayed where they were.
+    assert not archive.exists()
+    assert (paths.processed / after.stored_path).is_file()
+    assert image_service.thumbnail_file(paths, seed.photo_id).is_file()
+    assert image_service.ai_file(paths, seed.photo_id).is_file()
+
+    tray = client.get("/api/v1/ingest/orphans").json()
+    assert [item["id"] for item in tray["items"]] == [seed.photo_id]
+    assert tray["total"] == 1
+    assert client.get("/api/v1/ingest/status").json()["orphan_count"] == 1
+
+    detail = client.get(f"/api/v1/products/{seed.product_id}").json()
+    assert detail["photos"] == []
+    # Only the QR label shot is left in the product's photo set.
+    assert [photo["is_qr_boundary"] for photo in detail["excluded_photos"]] == [True]
+
+    # The same audit line now reports the parked photo instead of a product slot.
+    (line,) = run_files(client, seed.duplicate_run_id)
+    assert line["matched_photo_status"] == "ORPHAN"
+    assert line["matched_label"] == "Orphan Tray"
+    assert line["matched_product_id"] is None
+    assert line["matched_slot"] is None
+    assert line["already_orphaned"] is True
+    assert line["can_allow_orphan"] is False
+    assert line["reason"] == "Already in the Orphan Tray."
+
+
+def test_allow_orphan_is_idempotent(client, inbox: Path) -> None:
+    seed = seed_duplicate(client, inbox)
+    assert allow_orphan(client, seed.duplicate_run_id).status_code == 200
+    rows_before = len(photo_rows())
+
+    again = allow_orphan(client, seed.duplicate_run_id)
+
+    assert again.status_code == 200, again.text
+    body = again.json()
+    assert body["already_orphaned"] is True
+    assert body["detached"] is False
+    assert body["photo"]["id"] == seed.photo_id
+    assert body["photo"]["status"] == "ORPHAN"
+    assert body["orphan_count"] == 1
+    assert len(photo_rows()) == rows_before
+    assert [
+        photo.id for photo in photo_rows() if photo.status is PhotoStatus.ORPHAN
+    ] == [seed.photo_id]
+
+
+def test_allow_orphan_requires_a_duplicate_entry(client, inbox: Path) -> None:
+    seed = seed_duplicate(client, inbox)
+
+    not_duplicate = allow_orphan(client, seed.ingest_run_id, 0)
+    assert not_duplicate.status_code == 409
+    assert not_duplicate.json()["error"]["code"] == "FILE_NOT_A_DUPLICATE"
+
+    missing_index = allow_orphan(client, seed.duplicate_run_id, 5)
+    assert missing_index.status_code == 404
+    assert missing_index.json()["error"]["code"] == "INGEST_FILE_ENTRY_NOT_FOUND"
+
+    unknown_run = allow_orphan(client, 9999)
+    assert unknown_run.status_code == 404
+    assert unknown_run.json()["error"]["code"] == "INGEST_RUN_NOT_FOUND"
+
+    missing_files = client.get("/api/v1/ingest/runs/9999/files")
+    assert missing_files.status_code == 404
+    assert missing_files.json()["error"]["code"] == "INGEST_RUN_NOT_FOUND"
+
+    kept = next(photo for photo in photo_rows() if photo.id == seed.photo_id)
+    assert kept.status is PhotoStatus.INGESTED
+    assert kept.product_id == seed.product_id
+
+
+def test_allow_orphan_refuses_a_photo_on_a_live_listing(client, inbox: Path) -> None:
+    seed = seed_duplicate(client, inbox)
+    with get_session_factory()() as session:
+        product = session.get(Product, seed.product_id)
+        assert product is not None
+        product.status = ProductStatus.PUBLISHED
+        session.commit()
+
+    (line,) = run_files(client, seed.duplicate_run_id)
+    assert line["can_allow_orphan"] is False
+    assert line["requires_archive_confirmation"] is False
+    assert f"{seed.sku_code} is PUBLISHED" in line["reason"]
+
+    response = allow_orphan(client, seed.duplicate_run_id, confirm_archived=True)
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "PHOTO_ON_LIVE_PRODUCT"
+    kept = next(photo for photo in photo_rows() if photo.id == seed.photo_id)
+    assert kept.status is PhotoStatus.INGESTED
+    assert kept.product_id == seed.product_id
+
+
+def test_allow_orphan_needs_confirmation_for_an_archived_product(client, inbox: Path) -> None:
+    seed = seed_duplicate(client, inbox)
+    archived = client.post(f"/api/v1/products/{seed.product_id}/archive")
+    assert archived.status_code == 200, archived.text
+
+    (line,) = run_files(client, seed.duplicate_run_id)
+    assert line["can_allow_orphan"] is True
+    assert line["requires_archive_confirmation"] is True
+    assert "ARCHIVED" in line["reason"]
+
+    refused = allow_orphan(client, seed.duplicate_run_id)
+    assert refused.status_code == 409
+    assert refused.json()["error"]["code"] == "ARCHIVED_CONFIRM_REQUIRED"
+    kept = next(photo for photo in photo_rows() if photo.id == seed.photo_id)
+    assert kept.status is PhotoStatus.INGESTED
+
+    confirmed = allow_orphan(client, seed.duplicate_run_id, confirm_archived=True)
+
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["previous_product_status"] == "ARCHIVED"
+    assert confirmed.json()["photo"]["status"] == "ORPHAN"
+    assert confirmed.json()["orphan_count"] == 1
+    # The archived product keeps its row; it just lost the photo.
+    assert client.get(f"/api/v1/products/{seed.product_id}").json()["status"] == "ARCHIVED"
+
+
+def test_allow_orphan_refuses_the_qr_label_shot(client, inbox: Path) -> None:
+    seed = seed_duplicate(client, inbox)
+    (inbox / "PXL_LABEL.jpg").write_bytes(seed.label_payload)
+    body = scan(client)
+    assert body["counts"]["duplicates_skipped"] == 1
+
+    (line,) = run_files(client, body["run_id"])
+    assert line["matched_photo_status"] == "EXCLUDED"
+    assert "QR label" in line["reason"]
+    assert line["can_allow_orphan"] is False
+    assert line["matched_slot"] is None
+
+    response = allow_orphan(client, body["run_id"])
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "CANNOT_ORPHAN_LABEL_PHOTO"
+    assert next(p for p in photo_rows() if p.id == seed.photo_id).status is PhotoStatus.INGESTED
+
+
+def test_allow_orphan_reports_missing_bytes(client, inbox: Path) -> None:
+    seed = seed_duplicate(client, inbox)
+    paths = get_data_paths()
+    stored = next(photo for photo in photo_rows() if photo.id == seed.photo_id)
+    (paths.processed / stored.stored_path).unlink()
+
+    (line,) = run_files(client, seed.duplicate_run_id)
+    assert line["source"] == "missing"
+    assert line["can_allow_orphan"] is False
+    assert "no archive copy" in line["reason"]
+
+    response = allow_orphan(client, seed.duplicate_run_id)
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "PHOTO_BYTES_MISSING"
+    kept = next(photo for photo in photo_rows() if photo.id == seed.photo_id)
+    assert kept.status is PhotoStatus.INGESTED
+    assert kept.product_id == seed.product_id
+
+
+def test_allow_orphan_rebuilds_from_a_queued_inbox_original(client, inbox: Path) -> None:
+    seed = seed_duplicate(client, inbox)
+    paths = get_data_paths()
+    stored = next(photo for photo in photo_rows() if photo.id == seed.photo_id)
+    (paths.processed / stored.stored_path).unlink()
+    requeued = inbox / "IMG_0002.jpg"
+    requeued.write_bytes(seed.payload)
+
+    (line,) = run_files(client, seed.duplicate_run_id)
+    assert line["source"] == "inbox"
+    assert line["can_allow_orphan"] is True
+
+    response = allow_orphan(client, seed.duplicate_run_id)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["sourced_from"] == "inbox"
+    moved = paths.processed / response.json()["photo"]["stored_path"]
+    assert moved.is_file()
+    assert moved.stat().st_size > 0
+    assert image_service.thumbnail_file(paths, seed.photo_id).is_file()
+
+    # Those bytes now live in the archive, so the queued duplicate is spare and drains.
+    body = scan(client)
+    assert body["counts"]["duplicates_skipped"] == 1
+    assert body["details"][0]["inbox_removed"] is True
+    assert list(inbox.iterdir()) == []
+
+
+def test_a_re_drop_after_allow_orphan_still_dedupes(client, inbox: Path) -> None:
+    seed = seed_duplicate(client, inbox)
+    assert allow_orphan(client, seed.duplicate_run_id).status_code == 200
+    rows_before = len(photo_rows())
+
+    (inbox / "PXL_AGAIN.jpg").write_bytes(seed.payload)
+    body = scan(client)
+
+    assert body["counts"]["duplicates_skipped"] == 1
+    assert body["counts"]["photos_orphaned"] == 0
+    assert body["counts"]["photos_linked"] == 0
+    assert len(photo_rows()) == rows_before
+    assert list(inbox.iterdir()) == []
+
+    (line,) = run_files(client, body["run_id"])
+    assert line["matched_photo_id"] == seed.photo_id
+    assert line["matched_photo_status"] == "ORPHAN"
+    assert line["matched_label"] == "Orphan Tray"
+    assert line["already_orphaned"] is True
+    assert line["can_allow_orphan"] is False
+    assert line["source"] == "archive"
+
+
+def test_allow_orphan_sends_an_approved_product_back_to_draft(client, inbox: Path) -> None:
+    seed = seed_duplicate(client, inbox)
+    patched = client.patch(f"/api/v1/products/{seed.product_id}", json=APPROVABLE)
+    assert patched.status_code == 200, patched.text
+    approved = client.post(f"/api/v1/products/{seed.product_id}/approve")
+    assert approved.status_code == 200, approved.text
+
+    response = allow_orphan(client, seed.duplicate_run_id)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["previous_product_status"] == "APPROVED"
+    assert response.json()["product_unapproved"] is True
+    assert response.json()["product_photo_count"] == 0
+    assert client.get(f"/api/v1/products/{seed.product_id}").json()["status"] == "DRAFT"
+
+
+def test_allow_orphan_detaches_an_excluded_photo_without_disturbing_the_rest(
+    client, inbox: Path
+) -> None:
+    seed = seed_duplicate(client, inbox, extra_shots=1)
+    excluded = client.post(f"/api/v1/products/{seed.product_id}/photos/{seed.photo_id}/exclude")
+    assert excluded.status_code == 200, excluded.text
+    before = client.get(f"/api/v1/products/{seed.product_id}").json()
+    active_before = [
+        (photo["id"], photo["sort_index"], photo["is_primary"]) for photo in before["photos"]
+    ]
+    label_ids = [photo["id"] for photo in before["excluded_photos"] if photo["is_qr_boundary"]]
+    assert len(active_before) == 1
+    assert len(before["excluded_photos"]) == 2  # the label shot and the excluded photo
+
+    (line,) = run_files(client, seed.duplicate_run_id)
+    assert line["matched_photo_status"] == "EXCLUDED"
+    assert line["matched_label"] == f"{seed.sku_code} · EXCLUDED · DRAFT"
+    # An excluded photo holds no listing slot, so the dialog must not promise one.
+    assert line["matched_slot"] is None
+    assert line["can_allow_orphan"] is True
+    assert line["reason"] is None
+
+    response = allow_orphan(client, seed.duplicate_run_id)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["previous_photo_status"] == "EXCLUDED"
+    assert body["photo"]["status"] == "ORPHAN"
+    assert body["photo"]["product_id"] is None
+    assert body["photo"]["stored_path"].startswith("_unassigned/")
+    assert body["product_photo_count"] == 1
+    assert body["product_unapproved"] is False
+    assert body["orphan_count"] == 1
+
+    after = client.get(f"/api/v1/products/{seed.product_id}").json()
+    assert [
+        (photo["id"], photo["sort_index"], photo["is_primary"]) for photo in after["photos"]
+    ] == active_before
+    assert [photo["id"] for photo in after["excluded_photos"]] == label_ids
+    assert after["status"] == "DRAFT"
+    assert client.get("/api/v1/ingest/orphans").json()["total"] == 1
+
+
+def test_a_run_written_without_match_keys_still_resolves(client, inbox: Path) -> None:
+    """Runs like #58/#59 predate the match keys; the filename they stored must suffice."""
+    seed = seed_duplicate(client, inbox, replay_name="IMG_0002.jpg")
+    with get_session_factory()() as session:
+        run = session.get(IngestionRun, seed.duplicate_run_id)
+        assert run is not None and run.details is not None
+        legacy = dict(run.details["items"][0])
+        for key in (
+            "sha256",
+            "matched_photo_id",
+            "matched_product_id",
+            "matched_sku_code",
+            "matched_photo_status",
+            "matched_product_status",
+            "matched_file_present",
+        ):
+            legacy.pop(key, None)
+        assert legacy["action"] == "duplicate"
+        run.details = {"items": [legacy]}
+        session.commit()
+
+    stored = next(photo for photo in photo_rows() if photo.id == seed.photo_id)
+    (line,) = run_files(client, seed.duplicate_run_id)
+    # The trail has no SHA-256 to show, so the response reports the matched row's.
+    assert line["sha256"] == stored.sha256
+    assert line["matched_photo_id"] == seed.photo_id
+    assert line["matched_label"] == f"{seed.sku_code} · INGESTED · DRAFT"
+    assert line["matched_slot"] == "photo 1 of 1"
+    assert line["can_allow_orphan"] is True
+
+    response = allow_orphan(client, seed.duplicate_run_id)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["photo"]["id"] == seed.photo_id
+    assert response.json()["photo"]["status"] == "ORPHAN"
+    assert response.json()["orphan_count"] == 1
 

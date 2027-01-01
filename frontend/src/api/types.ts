@@ -382,6 +382,71 @@ export interface OrphanDeleteResponse {
   remaining_count: number;
 }
 
+/**
+ * One audit line of a run with its duplicate matched against `photos` live
+ * (`GET /api/v1/ingest/runs/{id}/files`).
+ *
+ * The stored trail never names the row a duplicate collided with (older runs carry only the
+ * inbox filename), so every `matched_*` field is computed by the server at read time. The
+ * `can_allow_orphan` / `requires_archive_confirmation` / `reason` trio is what the Files view
+ * uses to render — and disable — the "Allow to orphans" button.
+ */
+export interface IngestionRunFile {
+  index: number;
+  file: string;
+  action: string;
+  message: string | null;
+  captured_at: string | null;
+  captured_at_source: CapturedAtSource | null;
+  qr_code: string | null;
+  photo_id: number | null;
+  product_id: number | null;
+  sort_index: number | null;
+  status: PhotoStatus | null;
+
+  sha256: string | null;
+  matched_photo_id: number | null;
+  matched_thumbnail_url: string | null;
+  matched_image_url: string | null;
+  matched_product_id: number | null;
+  matched_sku_code: string | null;
+  matched_photo_status: PhotoStatus | null;
+  matched_product_status: ProductStatus | null;
+  /** `SKU-0075 · EXCLUDED · DRAFT` — what the duplicate collides with, at a glance. */
+  matched_label: string | null;
+  /** `photo 3 of 4` while it is still one of the product's listing photos. */
+  matched_slot: string | null;
+  /** Where a move would take the bytes from. */
+  source: "archive" | "inbox" | "missing" | null;
+  already_orphaned: boolean;
+  can_allow_orphan: boolean;
+  requires_archive_confirmation: boolean;
+  reason: string | null;
+}
+
+export interface IngestionRunFilesResponse {
+  run_id: number;
+  items: IngestionRunFile[];
+}
+
+/** Result of parking a duplicate in the orphan tray (`POST .../allow-orphan`). */
+export interface AllowOrphanResponse {
+  run_id: number;
+  file_index: number;
+  file: string;
+  photo: Photo;
+  previous_photo_status: PhotoStatus;
+  previous_product_id: number | null;
+  previous_sku_code: string | null;
+  previous_product_status: ProductStatus | null;
+  detached: boolean;
+  already_orphaned: boolean;
+  sourced_from: string;
+  product_photo_count: number;
+  product_unapproved: boolean;
+  orphan_count: number;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Review queue (Step 5) — mirrors app/schemas/product.py                      */
 /* ------------------------------------------------------------------------- */

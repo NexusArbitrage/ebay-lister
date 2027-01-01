@@ -23,11 +23,11 @@ manual click can all fire at once, and only one of them may touch the inbox.
 from __future__ import annotations
 
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -49,7 +49,7 @@ from app.models.ingestion import IngestionRun
 from app.models.photo import Photo
 from app.models.product import Product
 from app.models.sku import Sku
-from app.services import image_service
+from app.services import image_service, listing_service
 from app.services.image_service import ImageValidationError
 from app.services.qr_service import decode_qr_from_file
 
@@ -65,6 +65,15 @@ IGNORED_FRAGMENTS = (".syncthing", ".!sync", "~syncthing~")
 
 #: Only one scan may run per process (thread-based single-flight).
 _SCAN_LOCK = threading.Lock()
+
+#: Product states whose photos belong to something eBay or Vinted may already hold. Derived from
+#: ``listing_service.LOCKED_PHOTO_STATUSES`` minus ``ARCHIVED``: a retired product may still hand
+#: a photo to the orphan tray, but only after an explicit confirmation.
+LIVE_PRODUCT_STATUSES: Final = tuple(
+    status
+    for status in listing_service.LOCKED_PHOTO_STATUSES
+    if status is not ProductStatus.ARCHIVED
+)
 
 
 class ScanInProgressError(ConflictError):
@@ -170,6 +179,90 @@ class OrphanDeletion:
     remaining_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class DuplicateMatch:
+    """The live resolution of one ``duplicate`` audit entry.
+
+    A duplicate line names the inbox file, never the row it collided with (runs written before
+    :func:`_matched_fields` existed carry nothing but the filename), so the match is computed
+    when it is needed: for the ``GET .../files`` listing the page renders and for the
+    ``allow-orphan`` action behind the button.
+    """
+
+    file_index: int
+    file: str
+    message: str | None = None
+    #: ``None`` when the matched row is gone or ambiguous — see ``blocker``.
+    photo: Photo | None = None
+    product: Product | None = None
+    sku_code: str | None = None
+    #: Hard stop code (``PHOTO_ON_LIVE_PRODUCT``, …) or ``None`` when a move is allowed.
+    blocker: str | None = None
+    blocker_message: str | None = None
+    blocker_details: dict[str, Any] = field(default_factory=dict)
+    #: The photo already sits in the tray: the action is a successful no-op.
+    already_orphaned: bool = False
+    #: The matched product is ``ARCHIVED``: the move needs ``confirm_archived``.
+    requires_archive_confirmation: bool = False
+    #: ``archive`` | ``inbox`` | ``missing`` — where a move would take the bytes from.
+    source: str | None = None
+    #: The inbox original whose SHA-256 still matches ``photos.sha256`` (``source == "inbox"``).
+    inbox_path: Path | None = None
+
+    @property
+    def can_allow_orphan(self) -> bool:
+        """True when the button may act (an ``ARCHIVED`` match still asks to confirm)."""
+        return self.blocker is None and not self.already_orphaned
+
+    @property
+    def reason(self) -> str | None:
+        """One line for the UI: why the photo cannot move, or what the click will do."""
+        if self.blocker_message:
+            return self.blocker_message
+        if self.already_orphaned:
+            return "Already in the Orphan Tray."
+        if self.requires_archive_confirmation and self.sku_code:
+            return f"{self.sku_code} is ARCHIVED — confirm to detach the photo from it."
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class RunFileResolution:
+    """One audit entry of a run plus its duplicate match, ready for the API to serialise."""
+
+    index: int
+    entry: dict[str, Any]
+    match: DuplicateMatch | None = None
+    #: ``SKU-0075 · EXCLUDED · DRAFT`` — what the duplicate collides with, at a glance.
+    label: str | None = None
+    #: ``photo 3 of 4`` while it is still one of the product's listing photos, else ``None``.
+    slot: str | None = None
+
+
+@dataclass(slots=True)
+class AllowOrphanResult:
+    """Outcome of :func:`allow_duplicate_to_orphans`."""
+
+    run_id: int
+    file_index: int
+    file: str
+    photo: Photo
+    #: The photo's status before the move (``INGESTED``, ``EXCLUDED``, ``ORPHAN``, …).
+    previous_photo_status: str
+    previous_product_id: int | None
+    previous_sku_code: str | None
+    previous_product_status: str | None
+    #: False only for the already-orphaned no-op and for a photo that had no product.
+    detached: bool
+    already_orphaned: bool
+    #: ``archive`` | ``inbox`` — where the bytes that now live in ``_unassigned`` came from.
+    sourced_from: str
+    #: Active photos left on the product (0 when there was none).
+    product_photo_count: int
+    product_unapproved: bool
+    orphan_count: int
+
+
 # --------------------------------------------------------------------------- #
 # Inbox discovery
 # --------------------------------------------------------------------------- #
@@ -238,6 +331,29 @@ def _scan_candidates(paths: DataPaths, settings: Settings) -> list[Candidate]:
     return candidates
 
 
+def _matched_fields(photo: Photo, paths: DataPaths | None) -> dict[str, Any]:
+    """What a ``duplicate`` entry collided with, so the trail explains itself later.
+
+    A duplicate line used to say only "SHA-256 already ingested", which left nobody able to
+    tell *which* photo it matched without re-hashing the inbox file. Recording the row, its
+    product and the statuses makes the entry self-describing. Extra JSON keys are backwards
+    compatible (``IngestionDetailItem`` allows extras) and runs written before this simply lack
+    them — :func:`list_run_files` resolves those live instead.
+    """
+    product = photo.product if photo.product_id is not None else None
+    fields: dict[str, Any] = {
+        "sha256": photo.sha256,
+        "matched_photo_id": photo.id,
+        "matched_product_id": photo.product_id,
+        "matched_sku_code": product.sku_code if product is not None else None,
+        "matched_photo_status": photo.status.value,
+        "matched_product_status": product.status.value if product is not None else None,
+    }
+    if paths is not None:
+        fields["matched_file_present"] = _archive_copy_exists(paths, photo)
+    return fields
+
+
 def _add_detail(
     details: list[dict[str, Any]],
     candidate: Candidate,
@@ -246,8 +362,14 @@ def _add_detail(
     message: str | None = None,
     photo: Photo | None = None,
     inbox_removed: bool | None = None,
+    matched_photo: Photo | None = None,
+    paths: DataPaths | None = None,
 ) -> None:
-    """Append one audit entry, capped at :data:`DETAIL_LIMIT`."""
+    """Append one audit entry, capped at :data:`DETAIL_LIMIT`.
+
+    ``photo`` describes what was *created* (ingested/orphan); ``matched_photo`` describes what a
+    *duplicate* collided with.
+    """
     if len(details) >= DETAIL_LIMIT:
         return
     entry: dict[str, Any] = {
@@ -272,6 +394,8 @@ def _add_detail(
                 "is_primary": photo.is_primary,
             }
         )
+    if matched_photo is not None:
+        entry.update(_matched_fields(matched_photo, paths))
     details.append(entry)
 
 
@@ -388,6 +512,8 @@ def _plan(
                 "duplicate",
                 message="SHA-256 already ingested",
                 inbox_removed=consumable,
+                matched_photo=existing,
+                paths=paths,
             )
             if consumable:
                 redundant.append(candidate.path)
@@ -980,6 +1106,408 @@ def remove_deleted_orphan_files(
                 "Could not remove local files for deleted photo %s", entry.photo_id, exc_info=True
             )
     return failed
+
+
+# --------------------------------------------------------------------------- #
+# Duplicate entries → the photo they collided with, and the way out
+# --------------------------------------------------------------------------- #
+def _run_items(run: IngestionRun) -> list[Any]:
+    """The raw per-file audit trail stored on a run (``[]`` when there is none)."""
+    details = run.details
+    if not isinstance(details, dict):
+        return []
+    items = details.get("items")
+    return list(items) if isinstance(items, list) else []
+
+
+def _run_file_entry(run: IngestionRun, file_index: int) -> dict[str, Any]:
+    """The audit entry at ``file_index``, or a ``404`` when the run has no such line."""
+    items = _run_items(run)
+    entry = items[file_index] if 0 <= file_index < len(items) else None
+    if not isinstance(entry, dict):
+        raise NotFoundError(
+            f"Ingestion run {run.id} has no file entry at index {file_index}.",
+            code="INGEST_FILE_ENTRY_NOT_FOUND",
+            details={"run_id": run.id, "file_index": file_index, "entries": len(items)},
+        )
+    return entry
+
+
+def _find_duplicate_photo(
+    db: Session, entry: Mapping[str, Any]
+) -> tuple[Photo | None, str | None, str | None, dict[str, Any]]:
+    """The row a ``duplicate`` entry collided with, plus a blocker when it cannot be found.
+
+    Prefers what the scan recorded (``matched_photo_id``, then ``sha256``). Runs written before
+    those keys existed name only the inbox file, so the last resort is ``photos.filename``,
+    narrowed by ``original_path``: a tie or a miss is reported, never guessed — re-homing the
+    wrong photo would silently strip a real listing photo from its product.
+    """
+    matched_id = entry.get("matched_photo_id")
+    if isinstance(matched_id, int):
+        photo = db.get(Photo, matched_id)
+        if photo is not None:
+            return photo, None, None, {}
+        return (
+            None,
+            "DUPLICATE_MATCH_GONE",
+            f"Photo {matched_id}, recorded as the match, no longer exists (its draft was "
+            "deleted); drop the file in the inbox again to ingest it anew.",
+            {"matched_photo_id": matched_id},
+        )
+
+    sha256 = entry.get("sha256")
+    if isinstance(sha256, str) and sha256:
+        photo = db.scalar(select(Photo).where(Photo.sha256 == sha256))
+        if photo is not None:
+            return photo, None, None, {}
+        return (
+            None,
+            "DUPLICATE_MATCH_GONE",
+            "The photo with this SHA-256 no longer exists (its draft was deleted); drop the "
+            "file in the inbox again to ingest it anew.",
+            {"sha256": sha256},
+        )
+
+    name = entry.get("file")
+    if isinstance(name, str) and name:
+        rows = list(db.scalars(select(Photo).where(Photo.filename == name).order_by(Photo.id)))
+        narrowed = [row for row in rows if Path(row.original_path).name == name]
+        candidates = narrowed or rows
+        if len(candidates) == 1:
+            return candidates[0], None, None, {}
+        if len(candidates) > 1:
+            return (
+                None,
+                "DUPLICATE_MATCH_AMBIGUOUS",
+                f"{name} matches {len(candidates)} photos and this run did not record which "
+                "one; drop the file in the inbox again so the next scan records its SHA-256.",
+                {"photo_ids": [row.id for row in candidates]},
+            )
+    return (
+        None,
+        "DUPLICATE_MATCH_GONE",
+        f"No photo matching {name or 'this file'} exists any more; it may have been deleted "
+        "with its draft. Drop the file in the inbox again to ingest it anew.",
+        {},
+    )
+
+
+def _duplicate_bytes(
+    entry: Mapping[str, Any], photo: Photo, *, paths: DataPaths
+) -> tuple[str, Path | None]:
+    """Where the bytes that would move live: archive copy first, then a queued inbox original.
+
+    The inbox is only ever used when its SHA-256 still matches ``photos.sha256``: the file that
+    triggered the duplicate may have been unlinked (``inbox_removed``) or re-shot under the same
+    name with different pixels, and neither may stand in for the archived photo. Only direct
+    children of the inbox are considered, so no stored value can point outside it.
+    """
+    if _archive_copy_exists(paths, photo):
+        return "archive", None
+    names: list[str] = []
+    for raw in (entry.get("file"), photo.filename, Path(photo.original_path).name):
+        if isinstance(raw, str) and raw and Path(raw).name == raw and raw not in names:
+            names.append(raw)
+    for name in names:
+        candidate = paths.inbox / name
+        if not candidate.is_file():
+            continue
+        try:
+            if image_service.compute_sha256(candidate) == photo.sha256:
+                return "inbox", candidate
+        except OSError as exc:
+            logger.warning("Could not hash inbox file %s: %s", candidate, exc)
+    return "missing", None
+
+
+def _resolve_duplicate(
+    db: Session, run: IngestionRun, file_index: int, *, paths: DataPaths
+) -> DuplicateMatch:
+    """Resolve one duplicate audit entry into the photo it collided with. Read-only.
+
+    A non-duplicate line is a ``409`` (only a duplicate has a row to re-home); everything else
+    comes back as a match carrying the blocker that would stop the move, or ``None``.
+    """
+    entry = _run_file_entry(run, file_index)
+    raw_file = entry.get("file")
+    raw_message = entry.get("message")
+    name = raw_file if isinstance(raw_file, str) else ""
+    message = raw_message if isinstance(raw_message, str) else None
+    if entry.get("action") != "duplicate":
+        raise ConflictError(
+            f"{name or f'Entry {file_index}'} in run {run.id} was not skipped as a duplicate.",
+            code="FILE_NOT_A_DUPLICATE",
+            details={"run_id": run.id, "file_index": file_index, "action": entry.get("action")},
+        )
+
+    photo, blocker, blocker_message, blocker_details = _find_duplicate_photo(db, entry)
+    if photo is None:
+        return DuplicateMatch(
+            file_index=file_index,
+            file=name,
+            message=message,
+            blocker=blocker,
+            blocker_message=blocker_message,
+            blocker_details=blocker_details,
+        )
+
+    product = photo.product if photo.product_id is not None else None
+    sku_code = product.sku_code if product is not None else None
+    already_orphaned = _is_orphan(photo)
+    source, inbox_path = _duplicate_bytes(entry, photo, paths=paths)
+
+    if not already_orphaned:
+        if photo.is_qr_boundary:
+            blocker = "CANNOT_ORPHAN_LABEL_PHOTO"
+            blocker_message = (
+                f"Photo {photo.id} is the QR label shot that starts "
+                f"{sku_code or 'a product'}; it is a grouping marker, never a listing photo."
+            )
+        elif product is not None and product.status in LIVE_PRODUCT_STATUSES:
+            blocker = "PHOTO_ON_LIVE_PRODUCT"
+            blocker_message = (
+                f"{sku_code or f'Product #{product.id}'} is {product.status.value}; its photo is "
+                "part of a listing eBay or Vinted may already hold."
+            )
+        elif source == "missing":
+            blocker = "PHOTO_BYTES_MISSING"
+            blocker_message = (
+                f"Photo {photo.id} has no archive copy under processed/ and no matching original "
+                "in the inbox, so there are no bytes to park."
+            )
+
+    return DuplicateMatch(
+        file_index=file_index,
+        file=name or photo.filename,
+        message=message,
+        photo=photo,
+        product=product,
+        sku_code=sku_code,
+        blocker=blocker,
+        blocker_message=blocker_message,
+        blocker_details={"photo_id": photo.id, "product_id": photo.product_id} if blocker else {},
+        already_orphaned=already_orphaned,
+        requires_archive_confirmation=(
+            blocker is None
+            and not already_orphaned
+            and product is not None
+            and product.status is ProductStatus.ARCHIVED
+        ),
+        source=source,
+        inbox_path=inbox_path,
+    )
+
+
+def _match_label(photo: Photo, product: Product | None, sku_code: str | None) -> str:
+    """``SKU-0075 · EXCLUDED · DRAFT`` — what a duplicate collides with, at a glance."""
+    if _is_orphan(photo):
+        return "Orphan Tray"
+    where = sku_code or (f"product #{product.id}" if product is not None else "no product")
+    parts = [where, photo.status.value]
+    if product is not None:
+        parts.append(product.status.value)
+    return " · ".join(parts)
+
+
+def _slot_label(db: Session, product: Product | None, photo: Photo) -> str | None:
+    """``photo 3 of 4`` while the photo is one of the product's listing photos.
+
+    An ``EXCLUDED`` photo and the QR label shot are not part of the listing order, so they have
+    no slot to lose: promising "photo 3 of 4" for one would be a lie in the confirmation dialog.
+    """
+    if product is None or photo.product_id != product.id:
+        return None
+    if photo.is_qr_boundary or photo.status not in listing_service.ACTIVE_PHOTO_STATUSES:
+        return None
+    ordered = listing_service.active_photos(db, product)
+    for position, candidate in enumerate(ordered, start=1):
+        if candidate.id == photo.id:
+            return f"photo {position} of {len(ordered)}"
+    return None
+
+
+def list_run_files(
+    db: Session, run_id: int, *, paths: DataPaths | None = None
+) -> list[RunFileResolution]:
+    """Every audit entry of a run, with duplicate matches resolved against the database.
+
+    The stored trail is immutable, so this is what makes an old run actionable: each
+    ``duplicate`` line gains the photo it collided with, the SKU/product it currently sits on,
+    its slot, and either ``can_allow_orphan`` or the ``reason`` the button stays disabled.
+    """
+    resolved = paths or get_data_paths()
+    run = get_run(db, run_id)
+    resolutions: list[RunFileResolution] = []
+    for index, raw in enumerate(_run_items(run)):
+        entry = dict(raw) if isinstance(raw, dict) else {}
+        match = (
+            _resolve_duplicate(db, run, index, paths=resolved)
+            if entry.get("action") == "duplicate"
+            else None
+        )
+        photo = match.photo if match is not None else None
+        resolutions.append(
+            RunFileResolution(
+                index=index,
+                entry=entry,
+                match=match,
+                label=(
+                    _match_label(photo, match.product, match.sku_code)
+                    if match is not None and photo is not None
+                    else None
+                ),
+                slot=(
+                    _slot_label(db, match.product, photo)
+                    if match is not None and photo is not None
+                    else None
+                ),
+            )
+        )
+    return resolutions
+
+
+def allow_duplicate_to_orphans(
+    db: Session,
+    run_id: int,
+    file_index: int,
+    *,
+    confirm_archived: bool = False,
+    paths: DataPaths | None = None,
+) -> AllowOrphanResult:
+    """Re-home the photo a duplicate entry collided with into the orphan tray.
+
+    "Allow to orphans" cannot create a second row: ``photos.sha256`` is UNIQUE and holds the
+    ingestion dedup key, and the archive JPEG is a re-encode whose own hash is not that key. So
+    the *existing* row is detached from its product, flipped to ``ORPHAN`` and its archive copy
+    moved to ``processed/_unassigned`` — the state a photo that never saw a label ends up in,
+    and the only state the tray can assign from. Thumbnail, vision copy, ``revision`` (hence
+    ``media_version``) and the SHA-256 all stay, so cached media URLs keep working and a re-drop
+    of the same file still dedupes — against an orphan now.
+
+    The order is deliberate: every guard runs, and the row is detached and flushed, *before* a
+    byte moves, so a refusal leaves both the database and ``data/processed`` untouched. The
+    caller owns the transaction and must commit before responding, after which
+    :func:`list_run_files` reports ``already_orphaned`` for the same entry.
+
+    An ``EXCLUDED`` photo is handled like any other: it never took part in the listing order, so
+    detaching it leaves the product's sequence and primary photo exactly as they were.
+    """
+    resolved = paths or get_data_paths()
+    run = get_run(db, run_id)
+    match = _resolve_duplicate(db, run, file_index, paths=resolved)
+    photo = match.photo
+
+    if match.blocker is not None or photo is None:
+        raise ConflictError(
+            match.blocker_message or "The matched photo cannot be moved to the orphan tray.",
+            code=match.blocker or "PHOTO_NOT_ALLOWED_TO_ORPHAN",
+            details=match.blocker_details,
+        )
+    if match.already_orphaned:
+        return AllowOrphanResult(
+            run_id=run.id,
+            file_index=file_index,
+            file=match.file,
+            photo=photo,
+            previous_photo_status=photo.status.value,
+            previous_product_id=None,
+            previous_sku_code=None,
+            previous_product_status=None,
+            detached=False,
+            already_orphaned=True,
+            sourced_from=match.source or "missing",
+            product_photo_count=0,
+            product_unapproved=False,
+            orphan_count=orphan_count(db),
+        )
+
+    product = match.product
+    if match.requires_archive_confirmation and not confirm_archived:
+        assert product is not None
+        raise ConflictError(
+            f"{match.sku_code or f'Product #{product.id}'} is ARCHIVED; confirm that its photo "
+            "should leave the archived product.",
+            code="ARCHIVED_CONFIRM_REQUIRED",
+            details={"photo_id": photo.id, "product_id": product.id, "sku_code": match.sku_code},
+        )
+
+    # Refuse before touching either side: the move must never replace another orphan's file.
+    destination_rel = image_service.unassigned_relpath(photo)
+    destination = resolved.processed / destination_rel
+    current = image_service.processed_file(resolved, photo.stored_path)
+    if destination.exists() and current.resolve() != destination.resolve():
+        raise ConflictError(
+            f"processed/{destination_rel} already holds a different photo; nothing was moved.",
+            code="ORPHAN_FILE_COLLISION",
+            details={"photo_id": photo.id, "destination": destination_rel},
+        )
+
+    previous_photo_status = photo.status.value
+    previous_product_id = photo.product_id
+    previous_sku_code = match.sku_code
+    previous_product_status = product.status.value if product is not None else None
+    # No archive copy but the original is still queued: rebuild it from those verified bytes.
+    if match.source == "inbox" and match.inbox_path is not None:
+        try:
+            image_service.process_and_store_photo(
+                photo, match.inbox_path, move_source=False, paths=resolved
+            )
+        except ImageValidationError as exc:
+            raise ConflictError(
+                f"The queued inbox copy of photo {photo.id} could not be read: {exc}",
+                code="PHOTO_BYTES_UNREADABLE",
+                details={"photo_id": photo.id, "inbox_file": match.inbox_path.name},
+            ) from exc
+
+    photo.product_id = None
+    photo.status = PhotoStatus.ORPHAN
+    photo.sort_index = 0
+    photo.is_primary = False
+    photo.updated_at = utcnow()
+    db.flush()
+
+    detachment = (
+        listing_service.resequence_after_photo_detached(db, product)
+        if product is not None
+        else None
+    )
+
+    try:
+        stored_path = image_service.move_photo_to_unassigned(photo, paths=resolved)
+    except FileExistsError as exc:  # pragma: no cover - the pre-check above covers this
+        raise ConflictError(
+            f"processed/{destination_rel} already holds a different photo; nothing was moved.",
+            code="ORPHAN_FILE_COLLISION",
+            details={"photo_id": photo.id, "destination": destination_rel},
+        ) from exc
+    db.flush()
+
+    logger.info(
+        "Allowed duplicate photo %s to the orphan tray: %s %s -> %s (bytes from %s)",
+        photo.id,
+        previous_sku_code or "no product",
+        previous_photo_status,
+        stored_path,
+        match.source,
+    )
+    return AllowOrphanResult(
+        run_id=run.id,
+        file_index=file_index,
+        file=match.file,
+        photo=photo,
+        previous_photo_status=previous_photo_status,
+        previous_product_id=previous_product_id,
+        previous_sku_code=previous_sku_code,
+        previous_product_status=previous_product_status,
+        detached=previous_product_id is not None,
+        already_orphaned=False,
+        sourced_from=match.source or "archive",
+        product_photo_count=detachment.photo_count if detachment is not None else 0,
+        product_unapproved=detachment.unapproved if detachment is not None else False,
+        orphan_count=orphan_count(db),
+    )
+
 
 
 # --------------------------------------------------------------------------- #

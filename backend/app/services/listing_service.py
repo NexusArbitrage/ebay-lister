@@ -176,6 +176,17 @@ class PhotoMutation:
 
 
 @dataclass(frozen=True, slots=True)
+class PhotoDetachment:
+    """Outcome of a photo leaving the set (ingestion re-homing a duplicate to the tray)."""
+
+    #: Active (``INGESTED``/``UPLOADED``) photos left on the product after the detach.
+    photo_count: int
+    #: The product's primary image now — index 0 of what is left, ``None`` when nothing is.
+    primary: Photo | None = None
+    unapproved: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class PhotoDeletion:
     """Outcome of a delete: the row is gone, so only its id and the status fallout remain."""
 
@@ -814,6 +825,29 @@ def delete_photo(db: Session, product_id: int, photo_id: int) -> PhotoDeletion:
     except Exception:  # pragma: no cover - file cleanup is best effort
         image_service.logger.warning("Could not remove local files for photo %s", photo_id)
     return PhotoDeletion(photo_id=photo_id, unapproved=unapproved)
+
+
+def resequence_after_photo_detached(db: Session, product: Product) -> PhotoDetachment:
+    """Tidy a product after one of its photos was re-homed elsewhere (ingestion's allow-orphan).
+
+    The caller owns the detach — it has already cleared ``photo.product_id`` / ``photo.status``
+    and flushed, so the photo is invisible to :func:`active_photos` by the time this runs. What
+    is left is put back in order (``sort_index`` 0..n-1, index 0 the one primary) and an
+    ``APPROVED`` product that just lost its last active photo drops back to ``DRAFT``, exactly
+    as :func:`exclude_photo` and :func:`delete_photo` do.
+
+    An ``EXCLUDED`` photo never took part in the ordering, so detaching one changes neither the
+    sequence nor the primary: the same rows come back untouched and no status transition fires
+    as long as another active photo remains.
+    """
+    db.flush()
+    ordered = _resequence_active(db, product)
+    unapproved = _auto_unapprove_without_photos(db, product) is not None
+    return PhotoDetachment(
+        photo_count=len(ordered),
+        primary=ordered[0] if ordered else None,
+        unapproved=unapproved,
+    )
 
 
 def delete_draft(db: Session, product_id: int) -> DraftDeletion:

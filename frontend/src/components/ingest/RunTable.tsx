@@ -1,6 +1,7 @@
 import { Fragment } from "react";
 
-import type { IngestionDetailItem, IngestionRun, IngestionStatus } from "../../api/types";
+import { absoluteMediaUrl } from "../../api/endpoints";
+import type { IngestionRun, IngestionRunFile, IngestionStatus } from "../../api/types";
 
 interface RunTableProps {
   runs: IngestionRun[];
@@ -10,15 +11,23 @@ interface RunTableProps {
   busy: boolean;
   expandedRunId: number | null;
   detail: IngestionRun | null;
+  /** The expanded run's audit trail, duplicates matched against the database. */
+  files: IngestionRunFile[];
   detailLoading: boolean;
   onToggle: (runId: number) => void;
   onPageChange: (page: number) => void;
+  /** Ask to park a duplicate's photo in the Orphan Tray (the page confirms first). */
+  onAllowOrphan: (file: IngestionRunFile) => void;
 }
 
 const BUTTON_CLASS =
   "rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 " +
   "transition-colors hover:border-slate-400 hover:bg-slate-50 disabled:cursor-not-allowed " +
   "disabled:opacity-40";
+
+const ALLOW_BUTTON_CLASS =
+  "rounded-md bg-brand-600 px-2.5 py-1 text-xs font-medium text-white transition-colors " +
+  "hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-40";
 
 const STATUS_BADGE: Record<IngestionStatus, string> = {
   RUNNING: "bg-brand-50 text-brand-700",
@@ -42,28 +51,72 @@ function formatTimestamp(value: string | null): string {
   return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
 }
 
-function DetailRow({ item }: { item: IngestionDetailItem }) {
-  const tone = ACTION_BADGE[item.action] ?? "bg-slate-100 text-slate-600";
+function FileRow({
+  file,
+  busy,
+  onAllowOrphan,
+}: {
+  file: IngestionRunFile;
+  busy: boolean;
+  onAllowOrphan: (file: IngestionRunFile) => void;
+}) {
+  const tone = ACTION_BADGE[file.action] ?? "bg-slate-100 text-slate-600";
   const facts: string[] = [];
-  if (item.qr_code) facts.push(`QR ${item.qr_code}`);
-  if (item.product_id !== undefined && item.product_id !== null) {
-    facts.push(`product #${item.product_id}`);
-  }
-  if (item.sort_index !== undefined && item.sort_index !== null) {
-    facts.push(`slot ${item.sort_index}`);
-  }
-  if (item.captured_at) facts.push(`shot ${formatTimestamp(item.captured_at)}`);
-  if (item.captured_at_source) facts.push(`time from ${item.captured_at_source}`);
+  if (file.qr_code) facts.push(`QR ${file.qr_code}`);
+  if (file.photo_id !== null) facts.push(`photo #${file.photo_id}`);
+  if (file.product_id !== null) facts.push(`product #${file.product_id}`);
+  if (file.sort_index !== null) facts.push(`slot ${file.sort_index}`);
+  if (file.status) facts.push(file.status);
+  if (file.captured_at) facts.push(`shot ${formatTimestamp(file.captured_at)}`);
+  if (file.captured_at_source) facts.push(`time from ${file.captured_at_source}`);
+
+  // A duplicate line names what it collided with: SKU, photo state, slot and where the bytes
+  // that would move are sitting right now.
+  const matched: string[] = [];
+  if (file.matched_label) matched.push(file.matched_label);
+  if (file.matched_slot) matched.push(file.matched_slot);
+  if (file.matched_photo_id !== null) matched.push(`photo #${file.matched_photo_id}`);
+  if (file.source === "inbox") matched.push("bytes from the queued inbox original");
+
+  const canAct = file.action === "duplicate" && file.matched_photo_id !== null;
 
   return (
-    <li className="flex flex-wrap items-baseline gap-x-2 gap-y-1 px-4 py-1.5">
+    <li className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2">
+      {file.matched_thumbnail_url ? (
+        <img
+          src={absoluteMediaUrl(file.matched_thumbnail_url)}
+          alt=""
+          className="h-10 w-10 shrink-0 rounded-md border border-slate-200 object-cover"
+        />
+      ) : null}
       <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${tone}`}>
-        {item.action}
+        {file.action}
       </span>
-      <span className="font-mono text-xs text-slate-700">{item.file}</span>
-      {item.message ? <span className="text-xs text-slate-500">{item.message}</span> : null}
+      <span className="font-mono text-xs text-slate-700">{file.file}</span>
+      {file.message ? <span className="text-xs text-slate-500">{file.message}</span> : null}
       {facts.length > 0 ? (
         <span className="text-xs text-slate-400">{facts.join(" · ")}</span>
+      ) : null}
+      {matched.length > 0 ? (
+        <span className="text-xs font-medium text-slate-700">{matched.join(" · ")}</span>
+      ) : null}
+      {canAct ? (
+        <span className="ml-auto flex items-center gap-2">
+          {file.reason ? <span className="text-xs text-slate-400">{file.reason}</span> : null}
+          <button
+            type="button"
+            className={ALLOW_BUTTON_CLASS}
+            disabled={busy || !file.can_allow_orphan}
+            title={
+              file.can_allow_orphan
+                ? "Park the already-ingested photo in the Orphan Tray"
+                : (file.reason ?? undefined)
+            }
+            onClick={() => onAllowOrphan(file)}
+          >
+            {file.already_orphaned ? "In the Orphan Tray" : "Allow to orphans"}
+          </button>
+        </span>
       ) : null}
     </li>
   );
@@ -77,9 +130,11 @@ export function RunTable({
   busy,
   expandedRunId,
   detail,
+  files,
   detailLoading,
   onToggle,
   onPageChange,
+  onAllowOrphan,
 }: RunTableProps) {
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
 
@@ -169,10 +224,15 @@ export function RunTable({
                                 {detail.last_error}
                               </p>
                             ) : null}
-                            {detail.details && detail.details.items.length > 0 ? (
-                              <ul className="max-h-64 divide-y divide-slate-100 overflow-y-auto">
-                                {detail.details.items.map((item, index) => (
-                                  <DetailRow key={`${item.file}-${index}`} item={item} />
+                            {files.length > 0 ? (
+                              <ul className="max-h-80 divide-y divide-slate-100 overflow-y-auto">
+                                {files.map((file) => (
+                                  <FileRow
+                                    key={`${file.index}-${file.file}`}
+                                    file={file}
+                                    busy={busy}
+                                    onAllowOrphan={onAllowOrphan}
+                                  />
                                 ))}
                               </ul>
                             ) : (
