@@ -52,6 +52,7 @@ import type {
   PostagePresetAssignPayload,
   ProductActionResponse,
   ProductCategoryResponse,
+  ProductDeleteResponse,
   ProductDetail,
   ProductPage,
   ProductPhotosResponse,
@@ -447,6 +448,15 @@ export const productApi = {
 
   archive: (productId: number): Promise<ProductActionResponse> =>
     request<ProductActionResponse>(`/products/${productId}/archive`, { method: "POST" }),
+
+  /**
+   * Hard-delete a DRAFT: its rows, its local photo files, and the SKU it was holding.
+   *
+   * The SKU goes back to GENERATED so the printed label can be scanned again. Refused with a
+   * 409 unless the product is a DRAFT that eBay and Vinted have not seen.
+   */
+  deleteDraft: (productId: number): Promise<ProductDeleteResponse> =>
+    request<ProductDeleteResponse>(`/products/${productId}`, { method: "DELETE" }),
 
   history: (productId: number): Promise<StatusHistoryEntry[]> =>
     request<StatusHistoryEntry[]>(`/products/${productId}/history`),

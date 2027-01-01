@@ -486,6 +486,27 @@ class PhotoDeleteResponse(ProductPhotosResponse):
     )
 
 
+class ProductDeleteResponse(BaseModel):
+    """What deleting a draft removed, and the label it set free."""
+
+    product_id: int = Field(description="The product row that no longer exists")
+    sku_code: str = Field(description="The SKU label the draft was holding")
+    sku_freed: bool = Field(
+        description="True when the SKU is back to GENERATED and can be scanned again"
+    )
+    deleted_photos: int = Field(description="Photo rows removed, label shot included")
+    photos_cleaned: int = Field(
+        description=(
+            "Photos whose archive copy, thumbnail and vision copy were unlinked from disk "
+            "(best effort, after the commit)"
+        )
+    )
+    vinted_listings_deleted: int = Field(
+        default=0,
+        description="Purely local Vinted drafts deleted with the product (never pushed anywhere)",
+    )
+
+
 class StatusHistoryRead(BaseModel):
     """One ``product_status_history`` row."""
 

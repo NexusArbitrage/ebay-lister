@@ -10,10 +10,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from app.db.enums import ProductStatus
-from app.models.ebay import EbayCategory
+import pytest
+from app.core.paths import get_data_paths
+from app.db.enums import OfferStatus, ProductStatus, SkuStatus, VintedListingStatus
+from app.models.ebay import EbayCategory, ProductListing
 from app.models.product import Product
-from app.services import approval_service, listing_rules
+from app.models.sku import Sku
+from app.models.vinted import VintedListing
+from app.services import approval_service, image_service, listing_rules
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ai_factory import seed_product
@@ -934,6 +939,9 @@ def test_openapi_lists_the_step_5_routes(client) -> None:
     ):
         assert f"/api/v1{suffix}" in paths, suffix
 
+    # One product id carries read, edit and the two removals (soft archive, hard draft delete).
+    assert "delete" in paths["/api/v1/products/{product_id}"]
+
 
 # --------------------------------------------------------------------------- #
 # Session B: chip swap (POST /products/{id}/category)
@@ -1039,3 +1047,191 @@ def test_category_swap_validates_payload_and_product(client, inbox: Path) -> Non
         CATEGORY_ROUTE.format(product_id=999_999), json={"category_id": "15690"}
     )
     assert missing.status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# Session C: draft removal (DELETE /products/{id})
+# --------------------------------------------------------------------------- #
+def _draft_files(client, product_id: int) -> list[Path]:
+    """The local files a draft owns: archive copy, thumbnail and vision copy per photo."""
+    paths = get_data_paths()
+    payload = detail(client, product_id)
+    files: list[Path] = []
+    for photo in [*payload["photos"], *payload["excluded_photos"]]:
+        files.append(image_service.processed_file(paths, photo["stored_path"]))
+        files.append(image_service.thumbnail_file(paths, photo["id"]))
+        files.append(image_service.ai_file(paths, photo["id"]))
+    return files
+
+
+def _sku_state(db: Session, code: str) -> Sku:
+    """The stored SKU row, re-read from the database after an API call committed."""
+    db.expire_all()
+    sku = db.scalar(select(Sku).where(Sku.code == code))
+    assert sku is not None
+    return sku
+
+
+def test_deleting_a_draft_removes_its_rows_files_and_frees_the_sku(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """The whole point of the action: the draft goes, its label and its files go with it."""
+    seeded = make_product(client, inbox)
+    present = [path for path in _draft_files(client, seeded.product_id) if path.exists()]
+    assert len(present) >= 4, "ingestion should have written both photos and their thumbnails"
+
+    response = client.delete(f"{PRODUCTS}/{seeded.product_id}")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["product_id"] == seeded.product_id
+    assert body["sku_code"] == seeded.sku_code
+    assert body["sku_freed"] is True
+    assert body["deleted_photos"] == 2  # the listing shot plus the excluded QR label
+    assert body["photos_cleaned"] == 2
+    assert body["vinted_listings_deleted"] == 0
+    assert [path for path in present if path.exists()] == []
+
+    assert client.get(f"{PRODUCTS}/{seeded.product_id}").status_code == 404
+    assert client.get(PRODUCTS).json()["total"] == 0
+    assert client.get(QUEUE).json()["items"] == []
+
+    sku = _sku_state(db_session, seeded.sku_code)
+    assert sku.status is SkuStatus.GENERATED
+    assert sku.assigned_at is None
+
+
+def test_a_freed_sku_can_be_scanned_again(client, inbox: Path, db_session: Session) -> None:
+    """The label is a physical sticker, so resetting the SKU is what makes it reusable."""
+    seeded = make_product(client, inbox)
+    assert client.delete(f"{PRODUCTS}/{seeded.product_id}").status_code == 200
+
+    write_photo(
+        inbox / "rescan-label.jpg",
+        qr_code=seeded.sku_code,
+        captured_at="2026:08:13 09:00:00",
+        tint=41,
+    )
+    write_photo(inbox / "rescan-shot.jpg", captured_at="2026:08:13 09:00:30", tint=42)
+
+    scan = client.post("/api/v1/ingest/scan", json=None)
+
+    assert scan.status_code == 200, scan.text
+    assert scan.json()["counts"]["products_created"] == 1
+    listed = client.get(PRODUCTS).json()
+    assert listed["total"] == 1
+    again = listed["items"][0]
+    assert again["sku_code"] == seeded.sku_code
+    assert again["status"] == "DRAFT"
+    assert again["active_photo_count"] == 1
+
+    sku = _sku_state(db_session, seeded.sku_code)
+    assert sku.status is SkuStatus.ASSIGNED
+    assert sku.assigned_at is not None
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        ProductStatus.APPROVED,
+        ProductStatus.PUBLISHING,
+        ProductStatus.PUBLISH_FAILED,
+        ProductStatus.PUBLISHED,
+        ProductStatus.SOLD,
+        ProductStatus.ENDED,
+        ProductStatus.ARCHIVED,
+    ],
+)
+def test_only_a_draft_can_be_deleted(
+    client, inbox: Path, db_session: Session, status: ProductStatus
+) -> None:
+    """Every other status is a promise to a marketplace or a record of what happened."""
+    seeded = make_product(client, inbox)
+    _set_status(db_session, seeded.product_id, status)
+
+    response = client.delete(f"{PRODUCTS}/{seeded.product_id}")
+
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert error["code"] == "INVALID_STATUS_TRANSITION"
+    assert error["details"]["status"] == status.value
+    assert error["details"]["expected"] == "DRAFT"
+    assert detail(client, seeded.product_id)["status"] == status.value
+    assert _sku_state(db_session, seeded.sku_code).status is SkuStatus.ASSIGNED
+
+
+def test_a_draft_with_an_ebay_trail_cannot_be_deleted(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """An offer id or a mirrored listing row both mean eBay already has the item."""
+    offered = make_product(client, inbox)
+    listed = make_product(client, inbox)
+
+    product = db_session.get(Product, offered.product_id)
+    assert product is not None
+    product.ebay_offer_id = "OFFER-1"
+    db_session.add(
+        ProductListing(
+            product_id=listed.product_id,
+            marketplace_id="EBAY_GB",
+            ebay_offer_id="OFFER-2",
+            offer_status=OfferStatus.CREATED,
+            quantity=1,
+        )
+    )
+    db_session.commit()
+
+    for seeded in (offered, listed):
+        response = client.delete(f"{PRODUCTS}/{seeded.product_id}")
+
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "DRAFT_HAS_EBAY_PRESENCE"
+        assert detail(client, seeded.product_id)["status"] == "DRAFT"
+        assert _sku_state(db_session, seeded.sku_code).status is SkuStatus.ASSIGNED
+
+
+def test_a_local_vinted_draft_goes_with_the_draft_but_a_pushed_one_blocks_it(
+    client, inbox: Path, db_session: Session
+) -> None:
+    """Local-only rows are not left orphaned; a pushed one lives outside the database."""
+    local = make_product(client, inbox)
+    pushed = make_product(client, inbox)
+
+    keep = VintedListing(
+        product_id=local.product_id,
+        sku_code=local.sku_code,
+        status=VintedListingStatus.LOCAL,
+    )
+    sent = VintedListing(
+        product_id=pushed.product_id,
+        sku_code=pushed.sku_code,
+        status=VintedListingStatus.PENDING,
+        dotb_item_id="dotb-1",
+    )
+    db_session.add_all([keep, sent])
+    db_session.commit()
+    keep_id, sent_id = keep.id, sent.id
+
+    blocked = client.delete(f"{PRODUCTS}/{pushed.product_id}")
+
+    assert blocked.status_code == 409, blocked.text
+    error = blocked.json()["error"]
+    assert error["code"] == "DRAFT_HAS_VINTED_PRESENCE"
+    assert error["details"]["listing_ids"] == [sent_id]
+    assert detail(client, pushed.product_id)["status"] == "DRAFT"
+
+    deleted = client.delete(f"{PRODUCTS}/{local.product_id}")
+
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["vinted_listings_deleted"] == 1
+    db_session.expire_all()
+    assert db_session.get(VintedListing, keep_id) is None
+    assert db_session.get(VintedListing, sent_id) is not None
+
+
+def test_deleting_an_unknown_draft_is_a_404(client, inbox: Path) -> None:
+    assert client.delete(f"{PRODUCTS}/999999").status_code == 404
+
+    seeded = make_product(client, inbox)
+    assert client.delete(f"{PRODUCTS}/{seeded.product_id}").status_code == 200
+    assert client.delete(f"{PRODUCTS}/{seeded.product_id}").status_code == 404

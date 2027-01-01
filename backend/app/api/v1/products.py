@@ -1,8 +1,8 @@
 """Product endpoints — the review queue's read/write surface (Module 4, PLAN.md §4.4).
 
 This router is the human half of the pipeline: list what needs attention, edit a draft,
-curate its photos, then approve, unapprove or archive it. It is entirely local — no eBay,
-R2 or Gemini call happens here (generation lives in :mod:`app.api.v1.ai`).
+curate its photos, then approve, unapprove, archive or delete it. It is entirely local — no
+eBay, R2 or Gemini call happens here (generation lives in :mod:`app.api.v1.ai`).
 
 Every endpoint commits its own transaction. The services mutate ORM objects and rely on
 ``autoflush=False``, so a response that needs a *fresh* read always commits first and then
@@ -35,6 +35,7 @@ from app.schemas.product import (
     ProductActionResponse,
     ProductCategoryRequest,
     ProductCategoryResponse,
+    ProductDeleteResponse,
     ProductDetail,
     ProductListItem,
     ProductPage,
@@ -641,3 +642,40 @@ def get_product_history(product_id: int, db: DbSession) -> list[StatusHistoryRea
         StatusHistoryRead.model_validate(entry)
         for entry in approval_service.get_product_history(db, product_id)
     ]
+
+
+# --------------------------------------------------------------------------- #
+# Draft removal
+# --------------------------------------------------------------------------- #
+@router.delete(
+    "/products/{product_id}",
+    response_model=ProductDeleteResponse,
+    summary="Delete a DRAFT product and free its SKU",
+    responses={
+        404: {"description": "No such product"},
+        409: {
+            "description": (
+                "Not a DRAFT, or eBay/Vinted already holds the item (pushed Vinted draft)"
+            )
+        },
+    },
+)
+def delete_product(product_id: int, db: DbSession) -> ProductDeleteResponse:
+    """Hard-delete a draft: rows, local photo files, and the SKU it was holding.
+
+    Only ``DRAFT`` may go — an approved or published item is sent back to review or archived
+    instead. The SKU returns to ``GENERATED`` so the printed label can be scanned again, and
+    the archive copy, thumbnail and vision copy of every photo are unlinked *after* the commit
+    succeeds. Purely local Vinted drafts go with the product; a pushed one is a ``409``.
+    """
+    deletion = listing_service.delete_draft(db, product_id)
+    db.commit()
+    failed = listing_service.remove_deleted_draft_files(deletion.files)
+    return ProductDeleteResponse(
+        product_id=deletion.product_id,
+        sku_code=deletion.sku_code,
+        sku_freed=deletion.sku_freed,
+        deleted_photos=len(deletion.files),
+        photos_cleaned=len(deletion.files) - failed,
+        vinted_listings_deleted=deletion.vinted_listings_deleted,
+    )

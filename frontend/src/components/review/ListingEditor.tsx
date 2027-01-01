@@ -59,6 +59,8 @@ interface ListingEditorProps {
   onApprove: () => void;
   onUnapprove: () => void;
   onArchive: () => void;
+  /** Ask for confirmation, then hard-delete the draft and free its SKU (DRAFT only). */
+  onDelete: () => void;
   onGenerate: (force: boolean) => void;
   onApplyGeneration: (generationId: number) => void;
   /** Swap to an AI-suggested runner-up category (POST /products/{id}/category). */
@@ -96,6 +98,7 @@ export function ListingEditor({
   onApprove,
   onUnapprove,
   onArchive,
+  onDelete,
   onGenerate,
   onApplyGeneration,
   onSelectCandidate,
@@ -208,6 +211,17 @@ export function ListingEditor({
           >
             Archive
           </button>
+          {product.status === "DRAFT" ? (
+            <button
+              type="button"
+              onClick={onDelete}
+              disabled={busy || saving}
+              title="Delete the draft for good and free its SKU"
+              className="rounded-lg bg-rose-600 px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-rose-700 disabled:opacity-50"
+            >
+              Delete draft
+            </button>
+          ) : null}
         </div>
       </div>
 

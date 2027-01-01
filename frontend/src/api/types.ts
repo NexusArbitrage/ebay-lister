@@ -663,6 +663,23 @@ export interface ProductActionResponse {
   history: StatusHistoryEntry;
 }
 
+/**
+ * `DELETE /products/{id}` — a draft hard-deleted and its label set free.
+ *
+ * `photos_cleaned` counts the photos whose archive copy, thumbnail and vision copy were
+ * unlinked from disk after the commit (best effort); `vinted_listings_deleted` counts the
+ * purely local Vinted drafts that went with the product.
+ */
+export interface ProductDeleteResponse {
+  product_id: number;
+  sku_code: string;
+  /** True when the SKU is back to GENERATED, so the printed label can be scanned again. */
+  sku_freed: boolean;
+  deleted_photos: number;
+  photos_cleaned: number;
+  vinted_listings_deleted: number;
+}
+
 export interface ReviewQueueCounts {
   draft_count: number;
   draft_missing_ai_count: number;

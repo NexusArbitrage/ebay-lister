@@ -42,6 +42,7 @@ import { EmptyState } from "../components/EmptyState";
 import { PageHeader } from "../components/PageHeader";
 import { useStorageBins } from "../hooks/useStorageBins";
 import { ListingEditor } from "../components/review/ListingEditor";
+import { DeleteDraftDialog } from "../components/review/DeleteDraftDialog";
 import { PhotoCarousel } from "../components/review/PhotoCarousel";
 import {
   BatchActionBar,
@@ -197,6 +198,10 @@ export function ReviewQueuePage() {
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
+  /** Delete-draft confirmation: open state, in-flight flag and the server's refusal message. */
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [notesSaving, setNotesSaving] = useState(false);
   /** Product id whose notes-only save just succeeded (drives the subtle "Saved" hint). */
   const [notesSavedFor, setNotesSavedFor] = useState<number | null>(null);
@@ -364,6 +369,13 @@ export function ReviewQueuePage() {
     };
   }, [selectedId, detailVersion]);
 
+  // The confirmation names one SKU, so stepping to another draft closes it: otherwise `j` with
+  // the dialog open would leave the button pointing at a draft the operator is no longer reading.
+  useEffect(() => {
+    setDeleteOpen(false);
+    setDeleteError(null);
+  }, [selectedId]);
+
   const onFormChange = (patch: Partial<ListingForm>) => {
     if (patch.notes !== undefined) setNotesSavedFor(null);
     setForm((current) => (current ? { ...current, ...patch } : current));
@@ -505,6 +517,37 @@ export function ReviewQueuePage() {
     },
     [detail, dirty, refreshList, reloadDetail, save],
   );
+
+  /**
+   * Delete the open draft for good.
+   *
+   * The rows, the local photo files and the SKU all go, so this is only ever reached from the
+   * confirmation dialog and only offered while the draft is in DRAFT. The list reload is what
+   * clears the selection: the deleted id is gone from `items`, so the selection effect moves to
+   * the next draft (or to nothing), and no request is ever made for the deleted product.
+   */
+  const deleteDraft = useCallback(async () => {
+    if (!detail) return;
+    setDeleting(true);
+    setDeleteError(null);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await productApi.deleteDraft(detail.id);
+      setDeleteOpen(false);
+      setNotice(
+        result.sku_freed
+          ? `${result.sku_code} deleted — ${result.deleted_photos} photo(s) removed and the SKU is free again.`
+          : `${result.sku_code} deleted — ${result.deleted_photos} photo(s) removed.`,
+      );
+      await refreshList();
+      refreshBins();
+    } catch (caught) {
+      setDeleteError(describeError(caught));
+    } finally {
+      setDeleting(false);
+    }
+  }, [detail, refreshBins, refreshList]);
 
   const generate = useCallback(
     async (force: boolean) => {
@@ -1086,6 +1129,8 @@ export function ReviewQueuePage() {
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      // A modal owns the keyboard: approving behind the delete confirmation is never intended.
+      if (deleteOpen) return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -1112,7 +1157,7 @@ export function ReviewQueuePage() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [approve, items, selectedId]);
+  }, [approve, deleteOpen, items, selectedId]);
 
 
   const headerActions = (
@@ -1270,6 +1315,10 @@ export function ReviewQueuePage() {
                 onArchive={() => {
                   void transition("archive");
                 }}
+                onDelete={() => {
+                  setDeleteError(null);
+                  setDeleteOpen(true);
+                }}
                 onGenerate={(force) => {
                   void generate(force);
                 }}
@@ -1315,6 +1364,24 @@ export function ReviewQueuePage() {
           }}
           onStopAfterCurrent={stopAfterCurrentBatch}
           onClear={clearSelection}
+        />
+      ) : null}
+
+      {deleteOpen && detail !== null ? (
+        <DeleteDraftDialog
+          skuCode={detail.sku_code}
+          photoCount={detail.photo_count}
+          listingPhotoCount={detail.active_photo_count}
+          busy={deleting}
+          error={deleteError}
+          onCancel={() => {
+            if (deleting) return;
+            setDeleteOpen(false);
+            setDeleteError(null);
+          }}
+          onConfirm={() => {
+            void deleteDraft();
+          }}
         />
       ) : null}
     </>

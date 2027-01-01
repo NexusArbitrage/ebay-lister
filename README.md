@@ -182,6 +182,7 @@ data/
 | POST | `/api/v1/products/{product_id}/approve` | validate §4.4 rules → `APPROVED` (`422` with `details.fields`) |
 | POST | `/api/v1/products/{product_id}/unapprove` | `APPROVED` → `DRAFT` |
 | POST | `/api/v1/products/{product_id}/archive` | soft delete + `archived_at` |
+| DELETE | `/api/v1/products/{product_id}` | hard delete a **DRAFT** only: the product row (photos, AI generations, status history and dispatch rows cascade), the local archive copy + thumbnail + vision copy of every photo, and the SKU back to `GENERATED` with `assigned_at` cleared so the printed label can be scanned again; purely local `vinted_listings` rows (nothing in Dotb, nothing on Vinted) are deleted with it. `409 INVALID_STATUS_TRANSITION` for any other status (unapprove or archive instead), `409 DRAFT_HAS_EBAY_PRESENCE` (offer/listing id, `product_listings` or `publish_items` row), `409 DRAFT_HAS_VINTED_PRESENCE` (row with `dotb_item_id`/`vinted_id`/`schedule_id`); returns `{product_id, sku_code, sku_freed, deleted_photos, photos_cleaned, vinted_listings_deleted}` |
 | GET | `/api/v1/products/{product_id}/history` | `product_status_history`, oldest first |
 | GET | `/api/v1/review-queue` | FIFO drafts + badge counts (`draft_count`, `draft_missing_ai_count`, `approved_count`) |
 

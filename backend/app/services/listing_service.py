@@ -15,6 +15,10 @@ Three responsibilities live here, and nowhere else:
   :func:`rotate_photo` / :func:`crop_photo` rewrite the archived pixels in place. All active
   photos are kept freshly sequenced (``sort_index`` 0..n-1, ``is_primary`` iff index 0) so the
   review queue, the AI provider and the eBay mapper all read the same order.
+* **Draft removal** — :func:`delete_draft` hard-deletes a ``DRAFT`` that will never be listed
+  and hands its SKU back to ``GENERATED``, so the printed label can be scanned again. It is the
+  only place a product row is ever removed; anything eBay or Vinted already knows about is
+  refused, because that history has to outlive the draft.
 
 Nothing here touches R2, eBay or Gemini: Step 5 is entirely local.
 """
@@ -22,6 +26,7 @@ Nothing here touches R2, eBay or Gemini: Step 5 is entirely local.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal, cast
 
@@ -31,12 +36,16 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import ConflictError, NotFoundError, ValidationAppError
-from app.core.paths import get_data_paths
+from app.core.paths import DataPaths, get_data_paths
 from app.db.base import utcnow
-from app.db.enums import PhotoStatus, ProductStatus
+from app.db.enums import PhotoStatus, ProductStatus, SkuStatus
 from app.models.ai import AiGeneration
+from app.models.ebay import ProductListing
 from app.models.photo import Photo
 from app.models.product import Product, ProductStatusHistory
+from app.models.publish import PublishItem
+from app.models.sku import Sku
+from app.models.vinted import VintedListing
 from app.schemas.product import ProductUpdate
 from app.services import image_service, listing_rules, pricing, settings_service
 from app.services.ebay import metadata, taxonomy
@@ -76,6 +85,11 @@ EDITABLE_NOTES_STATUSES: Final = (
     ProductStatus.APPROVED,
     ProductStatus.PUBLISH_FAILED,
 )
+
+#: Statuses a product may be hard-deleted from. Only ``DRAFT``: every other status is either a
+#: promise to eBay/Vinted (``APPROVED`` onwards) or a record of something that already
+#: happened (``PUBLISHED``/``SOLD``/``ENDED``/``ARCHIVED``), and neither may vanish.
+DELETABLE_STATUSES: Final = (ProductStatus.DRAFT,)
 
 SortKey = Literal["oldest", "newest", "updated", "title", "price"]
 
@@ -160,6 +174,31 @@ class PhotoDeletion:
 
     photo_id: int
     unapproved: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class DraftPhotoFile:
+    """The disk locations of a deleted draft's photo, snapshotted before the row goes away.
+
+    Mirrors ``ingest_service.DeletedPhotoFile``: only primitives, so the unlink can run after
+    the delete committed and the ORM row is gone.
+    """
+
+    photo_id: int
+    stored_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class DraftDeletion:
+    """Outcome of deleting a draft: what it freed, and the files to tidy up after the commit."""
+
+    product_id: int
+    sku_code: str
+    #: True when the SKU went back to ``GENERATED`` and its label can be scanned again.
+    sku_freed: bool
+    files: list[DraftPhotoFile]
+    #: Purely local ``vinted_listings`` drafts deleted with the product (never pushed anywhere).
+    vinted_listings_deleted: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -744,6 +783,139 @@ def delete_photo(db: Session, product_id: int, photo_id: int) -> PhotoDeletion:
     except Exception:  # pragma: no cover - file cleanup is best effort
         image_service.logger.warning("Could not remove local files for photo %s", photo_id)
     return PhotoDeletion(photo_id=photo_id, unapproved=unapproved)
+
+
+def delete_draft(db: Session, product_id: int) -> DraftDeletion:
+    """Hard-delete a ``DRAFT`` product: its rows, its local files, and the SKU it was holding.
+
+    Only a draft may go. ``APPROVED`` and everything after it is either a promise to eBay/Vinted
+    or the record of something that already happened, so those are ``409`` (send an approved
+    item back to review first). Three independent guards keep the delete local:
+
+    * eBay — a listing id, an offer id, a ``product_listings`` row or a ``publish_items`` row
+      means eBay (or its audit trail) has seen this item;
+    * Vinted — a ``vinted_listings`` row with ``dotb_item_id``, ``vinted_id`` or ``schedule_id``
+      set lives outside this database, so the draft cannot be dropped from under it.
+
+    A ``vinted_listings`` row that is still purely local (nothing in Dotb, nothing on Vinted) is
+    deleted with the product rather than left behind as an orphan with ``product_id = NULL``.
+    The SKU goes back to ``GENERATED`` with ``assigned_at`` cleared: the label is a physical
+    sticker, so the code has to become scannable again instead of being retired.
+
+    The caller owns the transaction and the file cleanup: nothing is unlinked here, so a
+    rolled-back delete leaves every file in place (see :func:`remove_deleted_draft_files`).
+    """
+    product = get_product(db, product_id)
+    if product.status not in DELETABLE_STATUSES:
+        raise ConflictError(
+            f"Product {product.id} is {product.status.value}; only a DRAFT can be deleted.",
+            code="INVALID_STATUS_TRANSITION",
+            details={
+                "product_id": product.id,
+                "status": product.status.value,
+                "expected": ProductStatus.DRAFT.value,
+            },
+        )
+    _ensure_draft_is_local(db, product)
+    local_vinted = _local_vinted_drafts(db, product)
+
+    sku_code = product.sku_code
+    files = [
+        DraftPhotoFile(photo_id=photo.id, stored_path=photo.stored_path)
+        for photo in db.scalars(
+            select(Photo).where(Photo.product_id == product.id).order_by(Photo.id)
+        )
+    ]
+
+    # Free the label first: the SKU row outlives the product it was bound to.
+    sku = db.get(Sku, product.sku_id)
+    sku_freed = sku is not None
+    if sku is not None:
+        sku.status = SkuStatus.GENERATED
+        sku.assigned_at = None
+
+    for row in local_vinted:
+        db.delete(row)
+    db.delete(product)
+    db.flush()
+    return DraftDeletion(
+        product_id=product_id,
+        sku_code=sku_code,
+        sku_freed=sku_freed,
+        files=files,
+        vinted_listings_deleted=len(local_vinted),
+    )
+
+
+def remove_deleted_draft_files(
+    files: Sequence[DraftPhotoFile], *, paths: DataPaths | None = None
+) -> int:
+    """Best-effort unlink of a deleted draft's photos; returns the failure count.
+
+    Only ever called *after* the transaction committed: a rolled-back delete keeps its archive
+    copies, thumbnails and vision copies on disk. R2 objects are never touched — a draft has
+    normally uploaded nothing, and the bucket is not mutated from here.
+    """
+    resolved = paths or get_data_paths()
+    failed = 0
+    for entry in files:
+        try:
+            image_service.remove_photo_artifacts(
+                resolved, photo_id=entry.photo_id, stored_path=entry.stored_path
+            )
+        except Exception:  # noqa: BLE001 - cleanup must never fail the request
+            failed += 1
+            image_service.logger.warning(
+                "Could not remove local files for deleted draft photo %s",
+                entry.photo_id,
+                exc_info=True,
+            )
+    return failed
+
+
+def _ensure_draft_is_local(db: Session, product: Product) -> None:
+    """Refuse a draft eBay already holds — the listing or its publish trail must survive."""
+    listing_rows = _count_rows(db, ProductListing, product.id)
+    publish_rows = _count_rows(db, PublishItem, product.id)
+    if product.ebay_listing_id or product.ebay_offer_id or listing_rows or publish_rows:
+        raise ConflictError(
+            "eBay already holds this item, so the draft cannot be deleted — archive it instead.",
+            code="DRAFT_HAS_EBAY_PRESENCE",
+            details={
+                "product_id": product.id,
+                "ebay_listing_id": product.ebay_listing_id,
+                "ebay_offer_id": product.ebay_offer_id,
+                "listing_rows": listing_rows,
+                "publish_items": publish_rows,
+            },
+        )
+
+
+def _local_vinted_drafts(db: Session, product: Product) -> list[VintedListing]:
+    """The product's Vinted drafts that exist only here; a pushed one is a ``409``."""
+    rows = list(
+        db.scalars(
+            select(VintedListing)
+            .where(VintedListing.product_id == product.id)
+            .order_by(VintedListing.id)
+        )
+    )
+    pushed = [
+        row for row in rows if row.dotb_item_id or row.vinted_id is not None or row.schedule_id
+    ]
+    if pushed:
+        raise ConflictError(
+            "A Vinted listing for this draft has already been pushed — delete that listing first.",
+            code="DRAFT_HAS_VINTED_PRESENCE",
+            details={"product_id": product.id, "listing_ids": [row.id for row in pushed]},
+        )
+    return rows
+
+
+def _count_rows(db: Session, model: type[Any], product_id: int) -> int:
+    """How many ``model`` rows point at this product (one cheap ``COUNT``)."""
+    column = model.product_id
+    return db.scalar(select(func.count()).select_from(model).where(column == product_id)) or 0
 
 
 def rotate_photo(db: Session, product_id: int, photo_id: int, degrees: int) -> Photo:
