@@ -4,8 +4,8 @@
  * This is a *reprint*: unlike the batch form above it mints nothing, caches nothing and never
  * touches a batch's `pdf_path`. The PDF is built from exactly the codes in the list, in list
  * order, with each code repeated for its copies — so two copies of `SKU-0007` land in adjacent
- * cells. The list is filled either by the search box here or by the directory's "Add to print"
- * button (the page owns the list so both can reach it).
+ * cells. The list is filled either by the search box here or by the directory's "Add to print
+ * list" button (the page owns the list so both can reach it).
  */
 
 import { useEffect, useState } from "react";

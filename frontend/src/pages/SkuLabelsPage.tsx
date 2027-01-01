@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError } from "../api/client";
 import { skuApi } from "../api/endpoints";
@@ -53,6 +53,8 @@ export function SkuLabelsPage() {
   const [skuPage, setSkuPage] = useState(1);
   /** The on-demand print list: owned here so the directory can append to it. */
   const [printItems, setPrintItems] = useState<PrintListItem[]>([]);
+  /** Scroll target for the "Add to print list" buttons at the bottom of the page. */
+  const printPanelRef = useRef<HTMLDivElement | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -199,11 +201,23 @@ export function SkuLabelsPage() {
   /**
    * Hand a directory row to the print list. A code already in the list is left alone (copies
    * are edited there), so a double click cannot silently double the print run.
+   *
+   * The row's button sits at the foot of the page while the panel is at the top, so the click
+   * answers twice over: a notice line, and the panel scrolled back into view.
    */
   const addToPrint = (code: string) => {
-    setPrintItems((current) =>
-      current.some((item) => item.code === code) ? current : [...current, { code, copies: 1 }],
+    const alreadyListed = printItems.some((item) => item.code === code);
+    if (!alreadyListed) {
+      setPrintItems((current) =>
+        current.some((item) => item.code === code) ? current : [...current, { code, copies: 1 }],
+      );
+    }
+    setNotice(
+      alreadyListed
+        ? `${code} is already in the print list — set its copies there.`
+        : `Added ${code} to the print list.`,
     );
+    printPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
   return (
@@ -229,6 +243,17 @@ export function SkuLabelsPage() {
           onCreate={createBatch}
         />
 
+        {/* On-demand reprinting sits above the batch history and the directory: it is the
+            everyday action, so it must be in view the moment the page opens. */}
+        <div ref={printPanelRef} className="scroll-mt-4">
+          <PrintLabelsPanel
+            layouts={layouts}
+            defaultLayout={defaultLayout}
+            items={printItems}
+            onItemsChange={setPrintItems}
+          />
+        </div>
+
         <section>
           <div className="mb-2 flex items-end justify-between gap-2">
             <h2 className="text-sm font-semibold text-slate-900">Generated batches</h2>
@@ -247,13 +272,6 @@ export function SkuLabelsPage() {
             }}
           />
         </section>
-
-        <PrintLabelsPanel
-          layouts={layouts}
-          defaultLayout={defaultLayout}
-          items={printItems}
-          onItemsChange={setPrintItems}
-        />
 
         <SkuDirectory
           skus={skus}

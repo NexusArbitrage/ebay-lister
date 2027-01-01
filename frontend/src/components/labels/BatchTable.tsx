@@ -41,16 +41,17 @@ export function BatchTable({
 
   return (
     <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-      <div className="overflow-x-auto">
+      {/* Bounded height: growing batch history must not push the directory off the page. */}
+      <div className="max-h-72 overflow-auto">
         <table className="min-w-full divide-y divide-slate-200 text-sm">
           <thead className="bg-slate-50 text-left text-xs uppercase tracking-wide text-slate-500">
             <tr>
-              <th className="px-4 py-2 font-medium">Batch</th>
-              <th className="px-4 py-2 font-medium">Codes</th>
-              <th className="px-4 py-2 font-medium">Layout</th>
-              <th className="px-4 py-2 font-medium">Created</th>
-              <th className="px-4 py-2 font-medium">Status</th>
-              <th className="px-4 py-2 text-right font-medium">Actions</th>
+              <th className="sticky top-0 bg-slate-50 px-4 py-2 font-medium">Batch</th>
+              <th className="sticky top-0 bg-slate-50 px-4 py-2 font-medium">Codes</th>
+              <th className="sticky top-0 bg-slate-50 px-4 py-2 font-medium">Layout</th>
+              <th className="sticky top-0 bg-slate-50 px-4 py-2 font-medium">Created</th>
+              <th className="sticky top-0 bg-slate-50 px-4 py-2 font-medium">Status</th>
+              <th className="sticky top-0 bg-slate-50 px-4 py-2 text-right font-medium">Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">

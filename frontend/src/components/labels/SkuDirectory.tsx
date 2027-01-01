@@ -132,7 +132,7 @@ export function SkuDirectory({
                         }
                         onClick={() => onAddToPrint(sku.code)}
                       >
-                        Add to print
+                        Add to print list
                       </button>
                       <a
                         className={BUTTON_CLASS}
