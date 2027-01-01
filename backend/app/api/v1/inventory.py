@@ -98,11 +98,12 @@ PageSizeQuery = Annotated[int, Query(ge=1, le=inventory_service.MAX_PAGE_SIZE)]
 # --------------------------------------------------------------------------- #
 # Response builders
 # --------------------------------------------------------------------------- #
-def _primary_photo_id(photos: list[Photo]) -> int | None:
+def _primary_photo(photos: list[Photo]) -> Photo | None:
+    """The photo whose thumbnail represents the row: the primary, else the first one."""
     for photo in photos:
         if photo.is_primary:
-            return photo.id
-    return photos[0].id if photos else None
+            return photo
+    return photos[0] if photos else None
 
 
 def _detail(db: DbSession, product_id: int, settings: Any) -> InventoryDetail:
@@ -113,12 +114,14 @@ def _detail(db: DbSession, product_id: int, settings: Any) -> InventoryDetail:
     margin = inventory_service.margin_breakdowns(db, [row])[0]
     ad = inventory_service.ad_reads(db, [row])[0]
     detail = listing_service.get_product_detail(db, product_id)
+    primary = _primary_photo(detail.photos)
     item = InventoryItemRead.from_row(
         row,
         margin=margin,
         ad=ad,
         photo_count=detail.active_photo_count,
-        primary_photo_id=_primary_photo_id(detail.photos),
+        primary_photo_id=primary.id if primary is not None else None,
+        primary_photo_version=primary.media_version if primary is not None else None,
     )
     return InventoryDetail(
         **item.model_dump(),
@@ -313,6 +316,7 @@ def list_inventory(
             ad=ad,
             photo_count=summary.active_photo_count,
             primary_photo_id=summary.primary_photo_id,
+            primary_photo_version=summary.primary_photo_version,
         )
         for row, margin, ad, summary in zip(
             page_rows.rows, page_rows.margins, ads, summaries, strict=True

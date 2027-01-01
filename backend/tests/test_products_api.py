@@ -334,8 +334,11 @@ def test_detail_returns_ordered_photos_and_the_latest_generation(client, inbox: 
     assert body["active_photo_count"] == 2
     assert [photo["is_primary"] for photo in body["photos"]] == [True, False]
     assert body["photos"][0]["sort_index"] < body["photos"][1]["sort_index"]
-    assert body["photos"][0]["thumbnail_url"].endswith(
-        f"/media/photos/{body['photos'][0]['id']}?size=thumb"
+    primary = body["photos"][0]
+    # The media URL carries the photo's content version (``{revision}-{sha256[:12]}``): photo
+    # ids are recycled once a draft is deleted, so the id alone cannot key the browser cache.
+    assert primary["thumbnail_url"].startswith(
+        f"/api/v1/media/photos/{primary['id']}?size=thumb&v={primary['revision']}-"
     )
     assert [photo["is_qr_boundary"] for photo in body["excluded_photos"]] == [True]
     assert body["latest_generation"]["status"] == "SUCCESS"

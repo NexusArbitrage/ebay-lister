@@ -14,6 +14,9 @@ from app.db.enums import CapturedAtSource, PhotoStatus, enum_type
 if TYPE_CHECKING:
     from app.models.product import Product
 
+#: Length of the SHA-256 prefix that identifies a photo's *content* in URLs and ETags.
+MEDIA_VERSION_HASH_LENGTH = 12
+
 
 class Photo(Base):
     """One ingested image.
@@ -81,6 +84,18 @@ class Photo(Base):
     )
 
     product: Mapped[Product | None] = relationship(back_populates="photos")
+
+    @property
+    def media_version(self) -> str:
+        """Opaque cache token for this photo's bytes: ``{revision}-{sha256[:12]}``.
+
+        ``revision`` alone cannot be the cache key: ``photos.id`` is a plain SQLite rowid
+        alias (no ``AUTOINCREMENT``), so hard-deleting a draft frees its ids and the next
+        ingest reuses them — at ``revision = 0``. Folding the content fingerprint into the
+        token keeps it unique to *this* photo, so a browser still holding the deleted
+        photo's URL or ``ETag`` can never be told ``304`` for its replacement.
+        """
+        return f"{self.revision}-{self.sha256[:MEDIA_VERSION_HASH_LENGTH]}"
 
     __table_args__ = (
         sa.UniqueConstraint("stored_path", name="uq_photos_stored_path"),

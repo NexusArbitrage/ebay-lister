@@ -237,6 +237,9 @@ class ProductListItem(BaseModel):
     photo_count: int = 0
     active_photo_count: int = 0
     primary_photo_id: int | None = None
+    #: Cache key of the primary photo's thumbnail (``{revision}-{sha256[:12]}``). Photo ids
+    #: are recycled after a draft is deleted, so the id alone cannot key the browser cache.
+    primary_photo_version: str | None = None
 
     ai_generated_at: UtcDatetime | None = None
     #: ``True`` when the seller left "Notes for AI" on the draft (the sidebar shows a pill;
@@ -253,6 +256,7 @@ class ProductListItem(BaseModel):
         photo_count: int = 0,
         active_photo_count: int = 0,
         primary_photo_id: int | None = None,
+        primary_photo_version: str | None = None,
     ) -> ProductListItem:
         """Build the row from the ORM product plus its aggregated photo counters."""
         return cls(
@@ -272,6 +276,7 @@ class ProductListItem(BaseModel):
             photo_count=photo_count,
             active_photo_count=active_photo_count,
             primary_photo_id=primary_photo_id,
+            primary_photo_version=primary_photo_version,
             ai_generated_at=product.ai_generated_at,
             has_notes=bool(str(product.notes or "").strip()),
             created_at=product.created_at,

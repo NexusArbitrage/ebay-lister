@@ -1259,6 +1259,9 @@ export function ReviewQueuePage() {
           ) : (
             <>
               <PhotoCarousel
+                // A fresh mount per product: selection, crop state and the main image must
+                // not survive a switch where the new product reuses a deleted photo's id.
+                key={detail.id}
                 photos={detail.photos}
                 excludedPhotos={detail.excluded_photos}
                 busy={busy}

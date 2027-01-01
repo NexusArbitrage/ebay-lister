@@ -169,7 +169,11 @@ export function InventoryTable({
                   <div className="flex items-center gap-2">
                     {item.primary_photo_id ? (
                       <img
-                        src={productApi.photoUrlById(item.primary_photo_id, "thumb")}
+                        src={productApi.photoUrlById(
+                          item.primary_photo_id,
+                          "thumb",
+                          item.primary_photo_version,
+                        )}
                         alt=""
                         className="h-10 w-10 shrink-0 rounded-md border border-slate-200 object-cover"
                         loading="lazy"

@@ -119,6 +119,8 @@ class ProductSummary:
     photo_count: int
     active_photo_count: int
     primary_photo_id: int | None
+    #: ``Photo.media_version`` of the primary photo — the cache key its media URL needs.
+    primary_photo_version: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,24 +395,33 @@ def summarise(db: Session, products: list[Product]) -> list[ProductSummary]:
             .group_by(Photo.product_id)
         ).all()
     )
-    primaries = dict(
-        db.execute(
-            select(Photo.product_id, Photo.id).where(
+    # The primary photo is fetched whole: the row carries the content version the media URL
+    # needs as its cache key (``Photo.media_version``), not just the id.
+    primaries = {
+        photo.product_id: photo
+        for photo in db.scalars(
+            select(Photo).where(
                 Photo.product_id.in_(ids),
                 Photo.is_primary.is_(True),
                 Photo.status.in_(ACTIVE_PHOTO_STATUSES),
             )
-        ).all()
-    )
-    return [
-        ProductSummary(
-            product=product,
-            photo_count=int(totals.get(product.id) or 0),
-            active_photo_count=int(actives.get(product.id) or 0),
-            primary_photo_id=primaries.get(product.id),
         )
-        for product in products
-    ]
+    }
+    summaries: list[ProductSummary] = []
+    for product in products:
+        primary = primaries.get(product.id)
+        summaries.append(
+            ProductSummary(
+                product=product,
+                photo_count=int(totals.get(product.id) or 0),
+                active_photo_count=int(actives.get(product.id) or 0),
+                primary_photo_id=primary.id if primary is not None else None,
+                primary_photo_version=(
+                    primary.media_version if primary is not None else None
+                ),
+            )
+        )
+    return summaries
 
 
 # --------------------------------------------------------------------------- #

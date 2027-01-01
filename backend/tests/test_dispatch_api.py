@@ -340,7 +340,9 @@ def test_a_vinted_sync_writes_the_pick_rows_that_the_queue_reads_free(
     assert item["dispatched_at"] is None
     assert item["stage"] == "OPEN"
     # Fulfillment is a local join off the mirror, 0 calls.
-    assert item["thumbnail_url"] == f"/api/v1/media/photos/{photo_id}?size=thumb"
+    # The thumbnail is the review editor's media URL, content version included (the seeded
+    # photo is ``"a" * 64`` at revision 0), so a recycled photo id cannot hit a stale cache.
+    assert item["thumbnail_url"] == f"/api/v1/media/photos/{photo_id}?size=thumb&v=0-{'a' * 12}"
     assert item["buyer_name"] == "Camille Martin"
     assert item["account_login"] == "seller-fr"
     assert item["shipping_deadline_date"] == "2026-12-15T09:30:00Z"

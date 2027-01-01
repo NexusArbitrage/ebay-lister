@@ -457,6 +457,11 @@ export interface ProductListItem {
   photo_count: number;
   active_photo_count: number;
   primary_photo_id: number | null;
+  /**
+   * Cache key of the primary photo's thumbnail (`{revision}-{sha256[:12]}`). Photo ids are
+   * recycled after a draft is deleted, so the id alone cannot key the browser cache.
+   */
+  primary_photo_version: string | null;
   ai_generated_at: string | null;
   /** `true` when the seller left "Notes for AI" on the draft (the full text is on the detail). */
   has_notes: boolean;
@@ -1401,6 +1406,11 @@ export interface InventoryItem {
 
   photo_count: number;
   primary_photo_id: number | null;
+  /**
+   * Cache key of the primary photo's thumbnail (`{revision}-{sha256[:12]}`). Photo ids are
+   * recycled after a draft is deleted, so the id alone cannot key the browser cache.
+   */
+  primary_photo_version: string | null;
 }
 
 /** The drawer's payload: the row plus its listing photos. */

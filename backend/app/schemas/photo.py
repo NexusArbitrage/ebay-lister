@@ -43,11 +43,13 @@ class PhotoRead(BaseModel):
     def from_photo(cls, photo: Photo) -> PhotoRead:
         """Build the response model, deriving the two media URLs.
 
-        Edited photos carry ``&v={revision}`` so a browser that cached the old bytes
-        requests the new URL after a rotate/crop. Untouched photos keep the short URL.
+        Both URLs carry ``&v={media_version}`` — ``{revision}-{sha256[:12]}`` — so a browser
+        that cached the old bytes requests a new URL after a rotate/crop *and* after a
+        recycled photo id: hard-deleting a draft frees its ids, so the next ingest can
+        re-create ``id`` at ``revision = 0`` with completely different pixels.
         """
         base = f"{MEDIA_PHOTOS_URL}/{photo.id}"
-        suffix = f"&v={photo.revision}" if photo.revision else ""
+        suffix = f"&v={photo.media_version}"
         return cls(
             id=photo.id,
             product_id=photo.product_id,

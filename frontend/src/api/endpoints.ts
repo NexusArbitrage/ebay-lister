@@ -518,9 +518,17 @@ export const productApi = {
   photoUrl: (photo: Photo, size: PhotoSize = "full"): string =>
     absoluteMediaUrl(size === "thumb" ? photo.thumbnail_url : photo.image_url),
 
-  /** Same URL, built from an id alone (queue rows only carry `primary_photo_id`). */
-  photoUrlById: (photoId: number, size: PhotoSize = "thumb"): string =>
-    absoluteMediaUrl(`${API_PREFIX_PATH}/media/photos/${photoId}?size=${size}`),
+  /**
+   * Same URL, built from an id alone (queue rows only carry `primary_photo_id`).
+   *
+   * `version` is the row's `primary_photo_version` — `{revision}-{sha256[:12]}`. Photo ids
+   * are recycled once a draft is deleted, so without the content version a reused id keeps
+   * the old `src`, and the browser paints the deleted photo's bytes from cache.
+   */
+  photoUrlById: (photoId: number, size: PhotoSize = "thumb", version?: string | null): string =>
+    absoluteMediaUrl(
+      `${API_PREFIX_PATH}/media/photos/${photoId}?size=${size}${version ? `&v=${version}` : ""}`,
+    ),
 };
 
 /** A run can legitimately take a while (3 bulk calls × chunks), so it gets a longer budget. */

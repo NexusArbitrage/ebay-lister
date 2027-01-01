@@ -221,7 +221,11 @@ export function QueueSidebar({
               <span className="h-11 w-11 shrink-0 overflow-hidden rounded-md bg-slate-100">
                 {item.primary_photo_id ? (
                   <img
-                    src={productApi.photoUrlById(item.primary_photo_id, "thumb")}
+                    src={productApi.photoUrlById(
+                      item.primary_photo_id,
+                      "thumb",
+                      item.primary_photo_version,
+                    )}
                     alt=""
                     className="h-full w-full object-cover"
                     loading="lazy"

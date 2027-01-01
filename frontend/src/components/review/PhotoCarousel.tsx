@@ -111,6 +111,9 @@ export function PhotoCarousel({
       <div className="relative grid min-h-[18rem] place-items-center overflow-hidden rounded-lg bg-slate-100">
         {selected ? (
           <img
+            // Remount per photo: a recycled id can reuse the previous node for different
+            // pixels, and the browser would keep showing the old frame while the new one loads.
+            key={selected.id}
             src={productApi.photoUrl(selected, "full")}
             alt={selected.filename}
             className="max-h-[26rem] w-auto object-contain"

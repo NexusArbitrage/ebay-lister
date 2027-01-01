@@ -155,6 +155,9 @@ class InventoryItemRead(BaseModel):
     # --- Table helpers ---------------------------------------------------- #
     photo_count: int = 0
     primary_photo_id: int | None = None
+    #: Cache key of the primary photo's thumbnail (``{revision}-{sha256[:12]}``). Photo ids
+    #: are recycled after a draft is deleted, so the id alone cannot key the browser cache.
+    primary_photo_version: str | None = None
 
     @classmethod
     def from_row(
@@ -165,6 +168,7 @@ class InventoryItemRead(BaseModel):
         ad: InventoryAdRead | None = None,
         photo_count: int = 0,
         primary_photo_id: int | None = None,
+        primary_photo_version: str | None = None,
     ) -> InventoryItemRead:
         """Flatten a service ``InventoryRow`` (product + optional listing) into one model.
 
@@ -229,6 +233,7 @@ class InventoryItemRead(BaseModel):
             missing_on_ebay=row.missing_on_ebay,
             photo_count=photo_count,
             primary_photo_id=primary_photo_id,
+            primary_photo_version=primary_photo_version,
         )
 
 

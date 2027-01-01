@@ -2,9 +2,12 @@
 
 The browser never needs to know the on-disk layout: it asks for
 ``/api/v1/media/photos/{id}?size=thumb|full`` and gets bytes back. A photo's bytes
-change in place when the review queue rotates or crops it (``photos.revision``), so the
-response carries a revision-scoped ``ETag`` and ``Cache-Control: private, max-age=0,
-must-revalidate``: the browser revalidates (cheap ``304``) instead of trusting stale bytes.
+change in place when the review queue rotates or crops it (``photos.revision``) and the id
+itself is recycled after a draft is hard-deleted, so the response carries a
+*content-scoped* ``ETag`` — id, size, revision, content hash and file size — plus
+``Cache-Control: private, max-age=0, must-revalidate``: the browser revalidates (cheap
+``304``) instead of trusting stale bytes, and an old validator can never match a different
+photo that happens to sit at the same id.
 """
 
 from __future__ import annotations
@@ -38,9 +41,18 @@ def _photo_file(photo: Photo, size: PhotoSize) -> Path:
     return candidate
 
 
-def _etag(photo: Photo, size: PhotoSize) -> str:
-    """Revision-scoped validator: changes the moment the pixels are rewritten."""
-    return f'"photo-{photo.id}-{size}-{photo.revision}"'
+def _etag(photo: Photo, size: PhotoSize, path: Path) -> str:
+    """Content-scoped validator: ``id + size + revision + content hash + file size``.
+
+    ``revision`` alone is not a safe validator. ``photos.id`` is a plain SQLite rowid alias
+    (no ``AUTOINCREMENT``), so hard-deleting a draft frees its ids and the next ingest
+    re-creates the same id at ``revision = 0`` with entirely different pixels — an
+    ``If-None-Match`` from the deleted photo would still match and get a false ``304``
+    carrying the old bytes. The content hash plus the on-disk size make the validator
+    specific to the file actually being served.
+    """
+    digest = photo.sha256[:16] if photo.sha256 else "nohash"
+    return f'"photo-{photo.id}-{size}-{photo.revision}-{digest}-{path.stat().st_size}"'
 
 
 def _matches_if_none_match(header: str | None, etag: str) -> bool:
@@ -79,18 +91,20 @@ def get_photo(
     if photo is None:
         raise NotFoundError(f"Photo {photo_id} does not exist.", code="PHOTO_NOT_FOUND")
 
-    etag = _etag(photo, size)
+    # Resolve the file *before* revalidating: the validator is built from the bytes on disk,
+    # and a missing file is a 404 whether or not the browser thinks it has a copy.
+    path = _photo_file(photo, size)
+    if not path.is_file():
+        raise NotFoundError(
+            f"Image file for photo {photo_id} is missing on disk.", code="PHOTO_FILE_MISSING"
+        )
+
+    etag = _etag(photo, size, path)
     cache_control = "private, max-age=0, must-revalidate"
     if _matches_if_none_match(request.headers.get("if-none-match"), etag):
         return Response(
             status_code=304,
             headers={"ETag": etag, "Cache-Control": cache_control},
-        )
-
-    path = _photo_file(photo, size)
-    if not path.is_file():
-        raise NotFoundError(
-            f"Image file for photo {photo_id} is missing on disk.", code="PHOTO_FILE_MISSING"
         )
 
     return FileResponse(

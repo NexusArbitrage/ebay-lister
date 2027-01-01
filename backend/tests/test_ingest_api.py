@@ -181,8 +181,15 @@ def test_orphan_tray_lists_and_reassigns(client, inbox: Path) -> None:
     orphan = tray["items"][0]
     assert orphan["status"] == "ORPHAN"
     assert orphan["product_id"] is None
-    assert orphan["thumbnail_url"] == f"/api/v1/media/photos/{orphan['id']}?size=thumb"
-    assert orphan["image_url"] == f"/api/v1/media/photos/{orphan['id']}?size=full"
+    stored = next(photo for photo in photo_rows() if photo.id == orphan["id"])
+    # Both URLs carry the photo's content version: photo ids are recycled, so the id alone
+    # is not a safe cache key for the browser.
+    assert orphan["thumbnail_url"] == (
+        f"/api/v1/media/photos/{orphan['id']}?size=thumb&v={stored.media_version}"
+    )
+    assert orphan["image_url"] == (
+        f"/api/v1/media/photos/{orphan['id']}?size=full&v={stored.media_version}"
+    )
 
     response = client.post(
         f"/api/v1/ingest/orphans/{orphan['id']}/assign", json={"sku_code": first}
@@ -272,10 +279,15 @@ def test_media_serves_thumbnail_and_full_size(client, inbox: Path) -> None:
     thumb = client.get(f"/api/v1/media/photos/{photo.id}")
     assert thumb.status_code == 200
     assert thumb.headers["content-type"] == "image/jpeg"
-    # Edits rewrite the pixels in place, so the browser must revalidate every time and the
-    # ETag is scoped to the photo id, size and revision.
+    # Edits rewrite the pixels in place and a deleted draft frees its photo ids for reuse, so
+    # the browser must revalidate every time and the ETag pins the exact bytes: photo id,
+    # size, revision, content hash and the on-disk file size.
     assert thumb.headers["cache-control"] == "private, max-age=0, must-revalidate"
-    assert thumb.headers["etag"] == f'"photo-{photo.id}-thumb-{photo.revision}"'
+    derived = image_service.thumbnail_file(paths, photo.id)
+    assert thumb.headers["etag"] == (
+        f'"photo-{photo.id}-thumb-{photo.revision}-{photo.sha256[:16]}-'
+        f'{derived.stat().st_size}"'
+    )
     fresh = client.get(
         f"/api/v1/media/photos/{photo.id}",
         headers={"If-None-Match": thumb.headers["etag"]},
@@ -336,6 +348,48 @@ def test_media_reports_a_missing_file(client, inbox: Path) -> None:
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "PHOTO_FILE_MISSING"
+
+
+def test_media_revalidates_when_a_photo_id_is_recycled(client, inbox: Path) -> None:
+    """A deleted draft frees its photo ids; the recycled id must never answer ``304``.
+
+    ``photos.id`` is a plain SQLite rowid alias (no ``AUTOINCREMENT``), so hard-deleting a
+    draft hands its ids straight to the next ingest — at ``revision = 0``. When the validator
+    was only ``photo-{id}-{size}-{revision}``, the browser's ``If-None-Match`` from the
+    deleted photo still matched the replacement and the queue kept painting the old bytes.
+    """
+    (first,) = issue_codes(client, count=1)
+    write_photo(inbox / "IMG_0001.jpg", qr_code=first, captured_at="2026:08:12 10:00:00")
+    scan(client)
+    product_id = client.get("/api/v1/products").json()["items"][0]["id"]
+    (doomed,) = photo_rows()
+
+    stale = client.get(f"/api/v1/media/photos/{doomed.id}?size=full")
+    assert stale.status_code == 200
+    old_etag = stale.headers["etag"]
+    old_bytes = stale.content
+
+    deleted = client.delete(f"/api/v1/products/{product_id}")
+    assert deleted.status_code == 200, deleted.text
+    assert photo_rows() == []
+
+    # Different pixels, no label: the ingest recycles the id the delete just freed.
+    write_photo(inbox / "IMG_0002.jpg", captured_at="2026:08:12 10:00:08", tint=14)
+    scan(client)
+    (replacement,) = photo_rows()
+    assert replacement.id == doomed.id
+    assert replacement.revision == 0
+    assert replacement.sha256 != doomed.sha256
+
+    response = client.get(
+        f"/api/v1/media/photos/{doomed.id}?size=full",
+        headers={"If-None-Match": old_etag},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["etag"] != old_etag
+    assert response.content != old_bytes
+    assert response.content.startswith(b"\xff\xd8\xff")
 
 
 # --------------------------------------------------------------------------- #

@@ -75,6 +75,7 @@ def _list_item(summary: listing_service.ProductSummary) -> ProductListItem:
         photo_count=summary.photo_count,
         active_photo_count=summary.active_photo_count,
         primary_photo_id=summary.primary_photo_id,
+        primary_photo_version=summary.primary_photo_version,
     )
 
 
