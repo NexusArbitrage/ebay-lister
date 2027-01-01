@@ -44,7 +44,12 @@ def sku_codes(db_session) -> list[str]:
 
 
 def _scan(db_session, *, dry_run: bool = False):
-    return ingest_service.scan_inbox(dry_run=dry_run, db=db_session)
+    """Scan the way production does: the caller owns the commit, then the inbox is drained."""
+    result = ingest_service.scan_inbox(dry_run=dry_run, db=db_session)
+    if not dry_run:
+        db_session.commit()
+        ingest_service.remove_consumed_inbox_files(result.consumed_sources, paths=get_data_paths())
+    return result
 
 
 def _photos(db_session) -> list[Photo]:
@@ -276,6 +281,113 @@ def test_rescanning_the_same_bytes_creates_no_duplicates(db_session, sku_codes, 
     assert ingest_service.latest_run(db_session).duplicates_skipped == 2
 
 
+# --------------------------------------------------------------------------- #
+# Inbox consumption (post-commit)
+# --------------------------------------------------------------------------- #
+def test_the_inbox_original_leaves_only_after_the_commit(db_session, sku_codes, inbox) -> None:
+    """The archive copy is written inside the transaction; the original survives a rollback."""
+    first = sku_codes[0]
+    write_photo(inbox / "IMG_0001.jpg", qr_code=first, captured_at="2026:08:12 10:00:00")
+    source = inbox / "IMG_0001.jpg"
+    paths = get_data_paths()
+
+    result = ingest_service.scan_inbox(db=db_session)
+
+    # Archived and flushed, yet nothing is consumed while the transaction is still open.
+    (photo,) = _photos(db_session)
+    assert (paths.processed / photo.stored_path).is_file()
+    assert source.is_file()
+    assert result.consumed_sources == [source]
+    assert result.details[0]["inbox_removed"] is True
+
+    db_session.commit()
+    assert ingest_service.remove_consumed_inbox_files(result.consumed_sources, paths=paths) == 0
+
+    assert not source.exists()
+    assert ingest_service.inbox_file_count() == 0
+
+
+def test_a_rolled_back_scan_keeps_the_inbox_original(db_session, sku_codes, inbox) -> None:
+    first = sku_codes[0]
+    write_photo(inbox / "IMG_0001.jpg", qr_code=first, captured_at="2026:08:12 10:00:00")
+    source = inbox / "IMG_0001.jpg"
+
+    ingest_service.scan_inbox(db=db_session)
+    db_session.rollback()  # the transaction never reached the caller's commit
+
+    assert source.is_file()
+    assert db_session.scalar(select(func.count(Photo.id))) == 0
+
+
+def test_a_verified_duplicate_is_removed_from_the_inbox(db_session, sku_codes, inbox) -> None:
+    """A replayed photo is spare once its archive copy is confirmed on disk (Syncthing case)."""
+    first = sku_codes[0]
+    write_photo(inbox / "IMG_0001.jpg", qr_code=first, captured_at="2026:08:12 10:00:00")
+    write_photo(inbox / "IMG_0002.jpg", captured_at="2026:08:12 10:00:04", tint=-8)
+    replay = {path.name: path.read_bytes() for path in inbox.iterdir()}
+
+    _scan(db_session)
+    for name, payload in replay.items():
+        (inbox / name).write_bytes(payload)
+
+    second = _scan(db_session)
+
+    assert second.counts.duplicates_skipped == 2
+    assert [detail["inbox_removed"] for detail in second.details] == [True, True]
+    assert second.consumed_sources == [inbox / "IMG_0001.jpg", inbox / "IMG_0002.jpg"]
+    assert list(inbox.iterdir()) == []
+    assert db_session.scalar(select(func.count(Photo.id))) == 2
+
+
+def test_a_duplicate_without_its_archive_copy_stays_in_the_inbox(
+    db_session, sku_codes, inbox
+) -> None:
+    """Never destroy the last copy of a photo: no archive file, no unlink."""
+    first = sku_codes[0]
+    write_photo(inbox / "IMG_0001.jpg", qr_code=first, captured_at="2026:08:12 10:00:00")
+    replay = (inbox / "IMG_0001.jpg").read_bytes()
+    _scan(db_session)
+
+    (photo,) = _photos(db_session)
+    (get_data_paths().processed / photo.stored_path).unlink()
+    (inbox / "IMG_0001.jpg").write_bytes(replay)
+
+    second = _scan(db_session)
+
+    assert second.counts.duplicates_skipped == 1
+    assert second.details[0]["inbox_removed"] is False
+    assert second.consumed_sources == []
+    assert (inbox / "IMG_0001.jpg").is_file()
+
+
+def test_consumed_inbox_files_are_kept_when_the_kill_switch_is_off(
+    db_session, sku_codes, inbox
+) -> None:
+    first = sku_codes[0]
+    write_photo(inbox / "IMG_0001.jpg", qr_code=first, captured_at="2026:08:12 10:00:00")
+    settings = get_settings().model_copy(update={"ingest_remove_consumed_inbox_files": False})
+
+    result = ingest_service.scan_inbox(db=db_session, settings=settings)
+
+    assert result.counts.files_processed == 1
+    assert result.consumed_sources == []
+    assert result.details[0]["inbox_removed"] is False
+    assert (inbox / "IMG_0001.jpg").is_file()
+
+
+def test_remove_consumed_inbox_files_refuses_paths_outside_the_inbox(inbox, tmp_path) -> None:
+    outside = tmp_path / "keep.jpg"
+    outside.write_bytes(b"not ours")
+    inside = inbox / "IMG_0001.jpg"
+    write_photo(inside)
+
+    failed = ingest_service.remove_consumed_inbox_files([outside, inside], paths=get_data_paths())
+
+    assert failed == 1
+    assert outside.is_file()
+    assert not inside.exists()
+
+
 def test_dry_run_plans_without_writing(db_session, sku_codes, inbox) -> None:
     first = sku_codes[0]
     write_photo(inbox / "IMG_0001.jpg", qr_code=first, captured_at="2026:08:12 10:00:00")
@@ -292,8 +404,10 @@ def test_dry_run_plans_without_writing(db_session, sku_codes, inbox) -> None:
     assert db_session.scalar(select(func.count(Product.id))) == 0
     assert ingest_service.list_runs(db_session)[1] == 0
     assert ingest_service.inbox_file_count() == 2
+    assert result.consumed_sources == []
 
     assert _scan(db_session).counts.photos_linked == 1
+    assert ingest_service.inbox_file_count() == 0
 
 
 def test_a_second_scan_is_refused_while_one_is_running(db_session) -> None:
@@ -416,6 +530,9 @@ def test_watcher_ingests_photos_dropped_into_the_inbox(sku_codes, inbox) -> None
         run = ingest_service.latest_run(session)
         assert run.trigger.value == "WATCH"
         assert run.photos_linked == 1
+
+    # The watcher owns the session, so it also owns the post-commit drain.
+    assert list(inbox.iterdir()) == []
 
 
 def test_watcher_ignores_partial_syncthing_files(inbox) -> None:

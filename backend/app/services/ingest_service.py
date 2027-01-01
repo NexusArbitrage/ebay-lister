@@ -11,6 +11,10 @@ The workflow this implements (plan D18 / §3.3):
    until the next label appears. Photos seen before any valid label are ``ORPHAN``s in
    ``processed/_unassigned`` and can be rescued later with
    :func:`assign_orphan_photo`.
+5. Only once the scan has **committed** is the inbox original unlinked
+   (:func:`remove_consumed_inbox_files`), so a rolled-back scan leaves every original in
+   place. No bytes are ever served from the inbox again — media comes from
+   ``data/processed`` — so draining it cannot break the orphan tray or a later assignment.
 
 The scan itself is guarded by a single-flight lock: the inbox watcher, the API and a
 manual click can all fire at once, and only one of them may touch the inbox.
@@ -133,6 +137,10 @@ class ScanResult:
     details: list[dict[str, Any]]
     started_at: datetime
     finished_at: datetime
+    #: Inbox files whose bytes are archived on disk *and* recorded in the database. Unlink
+    #: them with :func:`remove_consumed_inbox_files` only after the transaction commits, so a
+    #: rollback leaves every original in the inbox. Always empty for a dry run.
+    consumed_sources: list[Path] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -237,6 +245,7 @@ def _add_detail(
     *,
     message: str | None = None,
     photo: Photo | None = None,
+    inbox_removed: bool | None = None,
 ) -> None:
     """Append one audit entry, capped at :data:`DETAIL_LIMIT`."""
     if len(details) >= DETAIL_LIMIT:
@@ -251,6 +260,8 @@ def _add_detail(
         entry["qr_code"] = candidate.qr_codes[0]
     if message:
         entry["message"] = message
+    if inbox_removed is not None:
+        entry["inbox_removed"] = inbox_removed
     if photo is not None:
         entry.update(
             {
@@ -319,18 +330,42 @@ def _open_slot(db: Session, sku: Sku) -> ProductSlot:
     )
 
 
+def _archive_copy_exists(paths: DataPaths, photo: Photo) -> bool:
+    """True when the photo's archived bytes are on disk (the precondition for unlinking)."""
+    return image_service.processed_file(paths, photo.stored_path).is_file()
+
+
+def _is_redundant_duplicate(paths: DataPaths, existing: Photo, settings: Settings) -> bool:
+    """True when an inbox file repeats a row whose archive copy is still on disk.
+
+    The SHA-256 match proves the inbox file *is* that photo; the archive check proves we still
+    hold those bytes. Only when both hold may the inbox copy go — a row without its file must
+    never cost us the last copy of a photo.
+    """
+    if not settings.ingest_remove_consumed_inbox_files:
+        return False
+    return _archive_copy_exists(paths, existing)
+
+
 def _plan(
     db: Session,
     candidates: Sequence[Candidate],
     details: list[dict[str, Any]],
     counts: ScanCounts,
-) -> list[PlannedPhoto]:
+    *,
+    paths: DataPaths,
+    settings: Settings,
+) -> tuple[list[PlannedPhoto], list[Path]]:
     """Decide what every file becomes, without writing anything.
 
     This is a pure read pass, so ``dry_run`` and a real scan share one code path: the
-    plan is identical, only :func:`_apply` is skipped.
+    plan is identical, only :func:`_apply` is skipped. Returns the plan plus the inbox files
+    that are provably redundant already — a duplicate whose archive copy is verified on disk —
+    which may be unlinked once the transaction commits. In a dry run those paths are what
+    :func:`_apply` *would* hand back, so an ``inbox_removed`` audit flag is a prediction.
     """
     plan: list[PlannedPhoto] = []
+    redundant: list[Path] = []
     slots: dict[int, ProductSlot] = {}
     active: ProductSlot | None = None
 
@@ -343,9 +378,19 @@ def _plan(
             _add_detail(details, candidate, "error", message=f"unreadable: {exc}")
             continue
 
-        if db.scalar(select(Photo.id).where(Photo.sha256 == candidate.sha256)) is not None:
+        existing = db.scalar(select(Photo).where(Photo.sha256 == candidate.sha256))
+        if existing is not None:
             counts.duplicates_skipped += 1
-            _add_detail(details, candidate, "duplicate", message="SHA-256 already ingested")
+            consumable = _is_redundant_duplicate(paths, existing, settings)
+            _add_detail(
+                details,
+                candidate,
+                "duplicate",
+                message="SHA-256 already ingested",
+                inbox_removed=consumable,
+            )
+            if consumable:
+                redundant.append(candidate.path)
             continue
 
         try:
@@ -426,7 +471,7 @@ def _plan(
         active.next_sort_index += 1
         active.next_file_index += 1
 
-    return plan
+    return plan, redundant
 
 
 def _summarise(plan: Sequence[PlannedPhoto], counts: ScanCounts) -> None:
@@ -478,12 +523,18 @@ def _apply(
     *,
     paths: DataPaths,
     settings: Settings,
-) -> None:
+) -> list[Path]:
     """Write photos, product rows and derived files for a plan.
 
     Each photo gets its own savepoint: one corrupt JPEG (or a full disk) is recorded and
     skipped, and the rest of the batch still lands.
+
+    The inbox original is *copied from*, never moved: it stays where it is until the scan
+    commits, and the caller unlinks the paths returned here (see
+    :func:`remove_consumed_inbox_files`). Nothing outside ``data/processed`` and
+    ``data/derived`` is needed to serve a photo afterwards.
     """
+    consumed: list[Path] = []
     for planned in plan:
         candidate = planned.candidate
         slot = planned.slot
@@ -515,7 +566,11 @@ def _apply(
                 db.add(photo)
                 db.flush()  # the thumbnail/AI paths embed photo.id
                 image_service.process_and_store_photo(
-                    photo, candidate.path, paths=paths, settings=settings
+                    photo,
+                    candidate.path,
+                    move_source=False,  # the inbox copy goes only after the commit
+                    paths=paths,
+                    settings=settings,
                 )
                 db.flush()
         except (ImageValidationError, OSError, ValueError) as exc:
@@ -530,7 +585,13 @@ def _apply(
             counts.photos_orphaned += 1
         elif photo.status is PhotoStatus.INGESTED:
             counts.photos_linked += 1
-        _add_detail(details, candidate, "ingested", photo=photo)
+        consumable = settings.ingest_remove_consumed_inbox_files and _archive_copy_exists(
+            paths, photo
+        )
+        _add_detail(details, candidate, "ingested", photo=photo, inbox_removed=consumable)
+        if consumable:
+            consumed.append(candidate.path)
+    return consumed
 
 
 def _finalise_run(
@@ -577,14 +638,16 @@ def _scan(
         db.add(run)
         db.flush()
 
-    plan = _plan(db, candidates, details, counts)
+    plan, redundant = _plan(db, candidates, details, counts, paths=paths, settings=settings)
 
+    consumed: list[Path] = []
     run_id: int | None = None
     if dry_run:
         _summarise(plan, counts)
         status = IngestionStatus.COMPLETED
     else:
-        _apply(db, plan, counts, details, paths=paths, settings=settings)
+        consumed = _apply(db, plan, counts, details, paths=paths, settings=settings)
+        consumed.extend(redundant)  # verified duplicates are spare copies as well
         status = (
             IngestionStatus.COMPLETED_WITH_ERRORS
             if counts.error_count
@@ -604,6 +667,7 @@ def _scan(
         details=details,
         started_at=started_at,
         finished_at=utcnow(),
+        consumed_sources=consumed,
     )
 
 
@@ -619,6 +683,12 @@ def scan_inbox(
 
     Raises :class:`ScanInProgressError` when another scan holds the lock instead of
     queueing: a burst of watcher events should collapse into one scan, not a backlog.
+
+    Inbox files are unlinked **after** the transaction commits, never during it: a failed or
+    rolled-back scan leaves every original where it was. When a caller passes ``db`` it owns
+    the commit, so it also owns the unlink — it gets the paths back on
+    :attr:`ScanResult.consumed_sources` and calls :func:`remove_consumed_inbox_files` once it
+    has committed.
     """
     trigger = IngestionTrigger(trigger)
     paths = paths or get_data_paths()
@@ -632,7 +702,11 @@ def scan_inbox(
         if db is not None:
             return _scan(db, trigger, dry_run, paths, settings)
         with session_scope() as session:
-            return _scan(session, trigger, dry_run, paths, settings)
+            result = _scan(session, trigger, dry_run, paths, settings)
+        # ``session_scope`` has committed by now, so the archive copies are durable and the
+        # originals may go. A dry run never fills ``consumed_sources``.
+        remove_consumed_inbox_files(result.consumed_sources, paths=paths)
+        return result
     finally:
         _SCAN_LOCK.release()
 
@@ -905,4 +979,35 @@ def remove_deleted_orphan_files(
             logger.warning(
                 "Could not remove local files for deleted photo %s", entry.photo_id, exc_info=True
             )
+    return failed
+
+
+# --------------------------------------------------------------------------- #
+# Inbox consumption
+# --------------------------------------------------------------------------- #
+def remove_consumed_inbox_files(
+    sources: Sequence[Path], *, paths: DataPaths | None = None
+) -> int:
+    """Best-effort unlink of inbox files whose bytes are already archived; returns the failures.
+
+    Only ever called *after* the scan committed: a rolled-back scan keeps its originals, and a
+    crash between the commit and this call leaves a redundant copy that the next scan reports as
+    a verified duplicate and removes.
+
+    The guard is strict: only a direct child of ``paths.inbox`` is touched, so a wrong caller
+    can never delete anything outside the intake folder.
+    """
+    resolved = paths or get_data_paths()
+    inbox_root = resolved.inbox.resolve()
+    failed = 0
+    for source in sources:
+        try:
+            if source.parent.resolve() != inbox_root:
+                failed += 1
+                logger.warning("Refusing to remove %s: not a direct child of the inbox", source)
+                continue
+            source.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001 - cleanup must never fail the scan
+            failed += 1
+            logger.warning("Could not remove consumed inbox file %s", source, exc_info=True)
     return failed

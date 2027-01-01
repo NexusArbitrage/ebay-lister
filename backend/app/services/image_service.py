@@ -391,8 +391,9 @@ def process_and_store_photo(
 
     ``photo`` must already be flushed (its id names the thumbnail / AI files) and its
     ``stored_path`` must be set. With ``move_source`` the inbox file is moved into the
-    archive, so a successful ingest also drains ``data/inbox`` — a rescan is therefore
-    idempotent even before the SHA-256 check kicks in.
+    archive, so a successful ingest also drains ``data/inbox``. The ingest service passes
+    ``move_source=False`` instead: it drains the inbox itself only after the transaction has
+    committed, so a rolled-back scan never loses an original.
     """
     paths = paths or get_data_paths()
     settings = settings or get_settings()

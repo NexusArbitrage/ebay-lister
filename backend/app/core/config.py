@@ -140,6 +140,10 @@ class Settings(BaseSettings):
     photo_extensions: str = ".jpg,.jpeg,.png,.webp"
     #: Seconds of quiet before a burst of synced files triggers one batch scan.
     watcher_debounce_seconds: float = 3.0
+    #: Unlink an inbox file once its bytes are archived *and* the scan transaction committed
+    #: (also for a duplicate whose archive copy is verified on disk). Off means ``data/inbox``
+    #: is only ever read and something else — Syncthing, or you — has to drain it.
+    ingest_remove_consumed_inbox_files: bool = True
     #: Longest edge of the normalised copy written to ``data/processed``.
     photo_max_dimension: int = 2000
     #: Longest edge of the grid thumbnail written to ``data/derived/thumbs``.

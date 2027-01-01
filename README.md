@@ -1743,13 +1743,36 @@ Step 3 coverage (**629 tests in total**, 38 of them for ingestion):
 ## Phone → inbox setup (Syncthing)
 
 1. Install Syncthing on the machine and on the Pixel; pair the two devices.
-2. Share a phone folder **Send Only** → machine folder `data/inbox` **Receive Only**.
+2. Share a phone folder → machine folder `data/inbox`, with **Send & Receive on both
+   sides**. The ingestion scan deletes each inbox file once its copy is archived in
+   `data/processed/`, and that delete has to propagate back to the phone: with **Send
+   Only** on the phone and **Receive Only** on the machine, deletes travel in neither
+   direction, the phone keeps advertising the file, and Syncthing re-downloads the full
+   original after every scan — a duplicate that gets skipped and re-flagged on each pass,
+   forever.
 3. Point the phone camera/sync folder at that shared folder, so label + item photos land
    in `data/inbox`.
+4. Recommended for a dedicated phone staging folder: turn on **Simple File Versioning**
+   on the phone side, so a propagated delete leaves a recoverable copy for a while
+   (Syncthing's `.stversions/` folder lives outside the shared files and is ignored by
+   the scanner).
 
 The watcher that consumes `data/inbox` is built (Step 3): it starts with the app when
 `WATCHER_ENABLED=true` (the default) and can be toggled on `/ingest` or through
 `POST /api/v1/ingest/watcher/start|stop`.
+
+How the inbox is drained:
+
+- the scan **copies from** the inbox, and the original is unlinked only *after* the
+  database transaction commits, so a failed or rolled-back scan leaves every file in
+  place;
+- a file whose `sha256` already has a row is removed from the inbox too, but only when
+  that row's archive copy is verified on disk — a row without its file never costs you
+  the last copy of a photo, and corrupted/unreadable files are left untouched;
+- set `INGEST_REMOVE_CONSUMED_INBOX_FILES=false` to switch the whole drain off and let
+  Syncthing (or you) empty `data/inbox` by hand;
+- each file's audit entry in the run details carries `inbox_removed`, so `/ingest` shows
+  whether the inbox copy went.
 
 ## Shooting workflow — **QR LABEL FIRST**
 

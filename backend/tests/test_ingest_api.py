@@ -116,6 +116,24 @@ def test_dry_run_scans_without_writing(client, inbox: Path) -> None:
     assert scan(client)["counts"]["files_processed"] == 2
 
 
+def test_a_replayed_photo_is_drained_from_the_inbox(client, inbox: Path) -> None:
+    """A duplicate drop (Syncthing re-download) must not stay queued forever."""
+    (first,) = issue_codes(client, count=1)
+    write_photo(inbox / "IMG_0001.jpg", qr_code=first, captured_at="2026:08:12 10:00:00")
+    replay = (inbox / "IMG_0001.jpg").read_bytes()
+    scan(client)
+
+    (inbox / "IMG_0001.jpg").write_bytes(replay)
+    body = scan(client)
+
+    assert body["counts"]["duplicates_skipped"] == 1
+    assert body["counts"]["files_processed"] == 0
+    assert [item["inbox_removed"] for item in body["details"]] == [True]
+    assert list(inbox.iterdir()) == []
+    assert client.get("/api/v1/ingest/status").json()["inbox_files"] == 0
+    assert len(photo_rows()) == 1
+
+
 def test_scan_returns_409_while_another_scan_holds_the_lock(client) -> None:
     with ingest_service._SCAN_LOCK:
         response = client.post("/api/v1/ingest/scan")
