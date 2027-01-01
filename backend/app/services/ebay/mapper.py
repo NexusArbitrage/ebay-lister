@@ -655,6 +655,7 @@ def build_inventory_item_payload(
     settings: Settings | None = None,
     conditions: Sequence[metadata.ConditionOption] | None = None,
     aspect_constraints: Sequence[taxonomy.AspectConstraint] | None = None,
+    min_quantity: int = 1,
 ) -> dict[str, Any]:
     """The ``InventoryItem`` for stage 1 (``bulkCreateOrReplaceInventoryItem``).
 
@@ -668,7 +669,10 @@ def build_inventory_item_payload(
     allowed grades are read from the Sell Metadata cache unless ``conditions`` is passed (an
     empty sequence means "eBay published nothing for this category", which skips the check).
     Quantity comes from the product (always 1 in Phase 1, D17) and the description is passed
-    through untouched.
+    through untouched. ``min_quantity`` is the floor a sold-out product is raised to: publishing
+    floors at ``1`` (a brand-new listing needs a positive count), while a *content* edit of a
+    live listing passes ``0`` so replacing the copy of a sold-out item cannot put a unit back
+    on eBay.
 
     ``brand`` and ``mpn`` are resolved together (see :func:`resolve_brand_and_mpn`): eBay's
     ``BrandMPN`` rule rejects an item that carries one without the other, so a brand with no
@@ -731,7 +735,9 @@ def build_inventory_item_payload(
         "product": body,
         "condition": condition,
         "availability": {
-            "shipToLocationAvailability": {"quantity": max(1, int(product.quantity or 1))}
+            "shipToLocationAvailability": {
+                "quantity": max(min_quantity, int(product.quantity or 0))
+            }
         },
     }
 
@@ -891,6 +897,7 @@ def build_offer_payload(
     *,
     settings: Settings | None = None,
     price_cents: int | None = None,
+    min_quantity: int = 1,
 ) -> dict[str, Any]:
     """The ``Offer`` for stage 2 (``bulkCreateOffer``): fixed price, qty 1, cached policies.
 
@@ -902,6 +909,10 @@ def build_offer_payload(
     ``price_cents`` is an optional override for callers that must send a price the product does
     not store yet (the stale-stock refresh sends the markdown-then-floor price *before* it is
     persisted, so a rejected ``PUT`` never leaves a price in our rows that eBay refused).
+
+    ``min_quantity`` is the quantity floor, matching :func:`build_inventory_item_payload`: a
+    publish floors at ``1``, while replacing the offer of a *live* listing passes ``0`` so a
+    sold-out item keeps its own ``availableQuantity`` of ``0`` instead of gaining a unit.
     """
     resolved = settings or get_settings()
     price = money_value(product.price_cents if price_cents is None else price_cents)
@@ -909,7 +920,7 @@ def build_offer_payload(
         "sku": require_sku(product),
         "marketplaceId": resolved.ebay_marketplace_id,
         "format": ListingFormat.FIXED_PRICE.value,
-        "availableQuantity": max(1, int(product.quantity or 1)),
+        "availableQuantity": max(min_quantity, int(product.quantity or 0)),
         "categoryId": require_category_id(product),
         "listingDescription": require_description(product),
         "listingPolicies": policies.listing_policies(),

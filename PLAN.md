@@ -606,7 +606,7 @@ The read side is local; the write side is priced per action.
 |---|---|---|---|
 | GET | `/api/v1/inventory` | `?q=&state=&sort=&page=&page_size=` → rows + KPI counts (`LIVE`, `OUT_OF_STOCK`, `ENDED`, `SOLD`, `NOT_LISTED`) | 0 |
 | GET | `/api/v1/inventory/{product_id}` | one row + its listing photos (drawer) | 0 |
-| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → `createOrReplaceInventoryItem` + `updateOffer` (`listingDescription` included) | 1 or 2 |
+| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity` (a quantity edit carries both `shipToLocationAvailability.quantity` and `offers[].availableQuantity`); copy (title, description, condition, category, brand/MPN, item specifics) → `createOrReplaceInventoryItem` + `updateOffer` (`listingDescription` included) | 1 or 2 |
 | POST | `/api/v1/inventory/{product_id}/end` | `withdraw` the offer → product `ENDED` (+ audit row) | 1 |
 | POST | `/api/v1/inventory/sync` | reconcile every listing: item pages + **one offer lookup per SKU** + order pages | `1 + ⌈items/100⌉ + N_skus + ⌈orders/100⌉` (leading `1` = token exchange; capped by `EBAY_SYNC_MAX_PAGES`) |
 | POST | `/api/v1/inventory/{product_id}/sync` | reconcile one listing: item + offer lookup + orders page | 3 |

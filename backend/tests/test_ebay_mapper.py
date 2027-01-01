@@ -88,6 +88,39 @@ def test_inventory_payload_carries_the_listing_quantity_with_a_floor_of_one() ->
     assert sold_out["availability"]["shipToLocationAvailability"]["quantity"] == 1
 
 
+def test_inventory_payload_keeps_a_sold_out_item_sold_out_for_a_live_content_edit() -> None:
+    """``min_quantity=0``: replacing the copy of a sold-out listing must not add a unit back.
+
+    The floor of 1 is a *publish* rule (a new listing needs a positive count); a content edit of
+    an already-live listing passes ``0``, because putting 1 back on eBay would say the item is
+    available again.
+    """
+    settings = make_settings()
+
+    sold_out = mapper.build_inventory_item_payload(
+        _product(quantity=0),
+        ["https://cdn.example.com/a.jpg"],
+        settings=settings,
+        min_quantity=0,
+    )
+
+    assert sold_out["availability"]["shipToLocationAvailability"]["quantity"] == 0
+
+
+def test_offer_payload_keeps_a_sold_out_offer_sold_out_for_a_live_content_edit() -> None:
+    """The offer's own ``availableQuantity`` follows the same floor as the item's."""
+    settings = make_settings()
+    policies = mapper.ResolvedPolicies("F-1", "P-1", "R-1", "loc-1")
+
+    published = mapper.build_offer_payload(
+        _product(quantity=0), policies, settings=settings, min_quantity=0
+    )
+    assert published["availableQuantity"] == 0
+
+    defaulted = mapper.build_offer_payload(_product(quantity=0), policies, settings=settings)
+    assert defaulted["availableQuantity"] == 1
+
+
 def test_inventory_payload_locale_uses_an_underscore_while_the_header_keeps_its_hyphen() -> None:
     settings = make_settings(ebay_marketplace_id="EBAY_GB")
 

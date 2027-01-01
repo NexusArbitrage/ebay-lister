@@ -251,7 +251,7 @@ data/
 |---|---|---|---|
 | GET | `/api/v1/inventory` | `?q=&state=&storage_bin=&has_bin=&stale_days=&has_drift=&sort=&page=&page_size=` → rows + KPI counts for every derived state (`sort=bin` = natural shelf order, unassigned last; `sort=stale` = stalest first; `stale_days=` keeps only `LIVE` listings at least that old; `has_drift=true` keeps Seller Hub content drift only; rows carry `drift_fields`, `drift_detected_at`, `missing_on_ebay_at`, `has_drift`, `missing_on_ebay`) | 0 |
 | GET | `/api/v1/inventory/{product_id}` | one row plus its listing photos (the drawer) | 0 |
-| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity`; copy (title, description, condition, category, brand/MPN, item specifics) → inventory item + offer; `storage_bin`/`cost_cents`/`postage_cost_cents`/`ad_rate_pct` are local data → nothing sent | 1, 2 or 0 |
+| PATCH | `/api/v1/inventory/{product_id}` | price/quantity only → `bulkUpdatePriceQuantity` (a quantity edit sends **both** `shipToLocationAvailability.quantity` and `offers[].availableQuantity`); copy (title, description, condition, category, brand/MPN, item specifics) → inventory item + offer; `storage_bin`/`cost_cents`/`postage_cost_cents`/`ad_rate_pct` are local data → nothing sent | 1, 2 or 0 |
 | POST | `/api/v1/inventory/{product_id}/end` | withdraw the offer; product → `ENDED` with an audit row (`409` when already ended/sold) | 1 |
 | POST | `/api/v1/inventory/refresh/estimate` | `{product_ids? (≤ 25), stale_days?, markdown_pct?, min_margin_pct?}` → per-item plan (`needs_withdraw`, `needs_update`, `price_cents`, `floor_price_cents`, `below_floor`, skip `code`) plus `withdraw_calls`/`update_calls`/`publish_calls`/`ad_calls`/`ebay_calls`; the plan the execute call runs, priced **before** anything is spent | 0 |
 | POST | `/api/v1/inventory/refresh` | end & recreate stale stock: withdraw each offer → `PUT` the (optionally marked-down) price → `bulk_publish_offer` the same offers, committing after every stage; `422 NO_REFRESH_TARGETS` / `TOO_MANY_REFRESH_ITEMS` | `N_withdraw + N_reprice + ⌈N/25⌉` (+ `⌈promoted/25⌉` ads) |
@@ -756,7 +756,7 @@ The review queue's sidebar has the same bin autocomplete plus an **Unassigned on
 
 | Action | eBay calls | What happens |
 |---|---|---|
-| Inline price and/or quantity cell | **1** | `bulkUpdatePriceQuantity` for that one offer |
+| Inline price and/or quantity cell | **1** | `bulkUpdatePriceQuantity` for that one offer — a quantity edit writes the inventory item's `shipToLocationAvailability.quantity` *and* the offer's `availableQuantity` in the same request |
 | Drawer save that changes copy | **2** | `createOrReplaceInventoryItem`, then `updateOffer` (with `listingDescription`, because `updateOffer` is a full replace) |
 | Drawer save that changes both | **2** | the same two calls — the offer replace already carries the new price/quantity |
 | Drawer save on an unlisted product | **0** | stored locally, with a warning |
@@ -898,7 +898,11 @@ recorded on the worker's status instead of killing the thread.
   and the sync reports the calls it actually spent; orders already tracked locally are skipped.
 * The quantity comes from `availability.shipToLocationAvailability.quantity` when the inventory
   item carries it, else from the offer's `availableQuantity` — the paged collection has been seen
-  without the availability block, and a missing count is not a zero.
+  without the availability block, and a missing count is not a zero. When eBay reports **both**
+  the smaller one wins (`min(item, offer)`), so a stale count on either resource cannot inflate
+  stock — which is why a quantity edit writes both halves in one `bulkUpdatePriceQuantity`
+  request (writing only the offer left the item at its old count and the next sync reverted the
+  edit).
 * A `403` on the orders feed (a refresh token minted before `sell.fulfillment`) degrades rather
   than fails: quantity and status still sync and the response carries `orders_error`.
 * An omitted eBay quantity means "unknown", never `0`, so a partial response cannot mark your
@@ -1040,6 +1044,8 @@ ends a missing listing with the id/ad cleanup.
 |---|---|
 | `GET /inventory` after publishing 3 items | `total=3`, `counts.live=3`, 0 eBay requests |
 | Edit a price cell on a live row | `ebay_calls=1`, one `bulkUpdatePriceQuantity` request, no inventory-item PUT |
+| Edit a quantity cell on a live row | the same single call, carrying **both** `shipToLocationAvailability.quantity` and `offers[0].availableQuantity` |
+| Sync right after a quantity edit | `products_updated=0`, no `QUANTITY` change row, the local count stands (eBay's item and offer agree) |
 | Save a title/description change in the drawer | `ebay_calls=2`, one inventory-item PUT + one offer PUT carrying `listingDescription` |
 | Set quantity to `0` | row stays `LIVE`-ish as `OUT_OF_STOCK`, `counts.out_of_stock` = 1 |
 | `POST /inventory/{id}/end` | `ebay_calls=1`, product `ENDED`, history row `actor=USER`; ending twice → `409` |

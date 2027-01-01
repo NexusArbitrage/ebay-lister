@@ -598,9 +598,11 @@ def update_inventory_item(
 ) -> InventoryEditResponse:
     """Apply an edit and report what eBay was told.
 
-    ``price_cents``/``quantity`` alone go out as one ``bulkUpdatePriceQuantity`` call; any copy
-    field rewrites the inventory item and the offer (2 calls), matching how eBay applies a
-    revision to a live listing.
+    ``price_cents``/``quantity`` alone go out as one ``bulkUpdatePriceQuantity`` call — a
+    quantity edit carrying both ``shipToLocationAvailability.quantity`` (the inventory item)
+    and ``offers[].availableQuantity`` (the offer) so the two cannot disagree; any copy field
+    rewrites the inventory item and the offer (2 calls), matching how eBay applies a revision
+    to a live listing.
     """
     outcome = inventory_service.update_listing_details(
         db, product_id, payload, client=client, settings=settings

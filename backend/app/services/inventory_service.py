@@ -10,7 +10,10 @@ Three responsibilities, and nothing else:
 * **Editing** — :func:`update_listing_details` splits a patch into *price/quantity*, *content*
   and *local* fields and spends the smallest number of eBay calls that is still correct:
 
-  - price and/or quantity only → **one** ``bulkUpdatePriceQuantity``;
+  - price and/or quantity only → **one** ``bulkUpdatePriceQuantity`` (a quantity edit carries
+    both ``shipToLocationAvailability.quantity`` for the inventory item and
+    ``offers[].availableQuantity`` for the offer, because eBay keeps the count in two places
+    and a sync reconciles them with ``min``);
   - title/description/condition/category/brand/mpn/item specifics → ``createOrReplaceInventoryItem``
     + ``updateOffer`` (the offer body carries ``listingDescription`` because eBay replaces it
     wholesale);
@@ -627,7 +630,9 @@ def update_listing_details(
     The split is the point: ``bulkUpdatePriceQuantity`` is *one* call and covers the inline
     price/quantity cells, while a copy change has to rewrite the inventory item **and** the
     offer (``updateOffer`` replaces the whole offer, which is why the body carries
-    ``listingDescription`` again). A product that is not live on eBay costs nothing.
+    ``listingDescription`` again). That one call writes a quantity to *both* resources eBay
+    holds it on (see :func:`_push_price_quantity`), so the count the sync reads back is the
+    count the drawer just saved. A product that is not live on eBay costs nothing.
     """
     resolved = settings or get_settings()
     row = get_inventory_row(db, product_id, marketplace_id=resolved.ebay_marketplace_id)
@@ -974,6 +979,10 @@ def _push_content(
     The inventory item carries title/description/condition/aspects/quantity; the offer carries
     the price, category, policies and its own ``listingDescription`` — ``updateOffer`` is a full
     replace, so omitting a field would clear it on eBay's side.
+
+    Both payloads are built with ``min_quantity=0``: this is a *replacement* of a listing that
+    is already live, so a product sitting at 0 must stay sold out. The publish path keeps its
+    floor of 1 — a brand-new listing needs a positive count to go live at all.
     """
     urls = mapper.image_urls(listing_service.active_photos(db, product), settings)
     item = mapper.build_inventory_item_payload(
@@ -984,13 +993,14 @@ def _push_content(
         conditions=metadata.load_conditions(
             db, settings.ebay_marketplace_id, product.category_id or ""
         ),
+        min_quantity=0,
     )
     inventory.create_or_replace_inventory_item(client, item)
 
     # The item's own postage override (preset or pinned policy) is applied here, so editing a
     # listing's postage takes effect on eBay without a full re-publish.
     policies = mapper.resolve_policies(db, settings, product=product)
-    offer = mapper.build_offer_payload(product, policies, settings=settings)
+    offer = mapper.build_offer_payload(product, policies, settings=settings, min_quantity=0)
     offers.update_offer(client, offer_id, offer)
 
 
@@ -1001,8 +1011,22 @@ def _push_price_quantity(
     pricing: dict[str, Any],
     settings: Settings,
 ) -> None:
-    """One call: ``bulkUpdatePriceQuantity`` for exactly this product's offer."""
+    """One call: ``bulkUpdatePriceQuantity``, writing stock to *both* places eBay keeps it.
+
+    A quantity edit sends the count twice on purpose:
+
+    * ``shipToLocationAvailability.quantity`` on the request — the **inventory item**, the
+      documented home of the count and the value a catalogue sync reads back;
+    * ``availableQuantity`` on the offer — the count the offer itself sells against.
+
+    Sending only the offer (which is what this call used to do) left the item at its old count:
+    eBay's listing stayed wrong, the drawer still said "updated", and the next sync's
+    ``min(item, offer)`` reconciliation (``inventory_sync._ebay_quantity``) applied the stale
+    item value, silently reverting the edit. Sending only the item would cap a fresh listing's
+    offer at 1 by the same rule, so both go in the same call. A price-only edit carries neither.
+    """
     entry: dict[str, Any] = {"offerId": offer_id}
+    request: dict[str, Any] = {"sku": product.sku_code}
     if "price_cents" in pricing:
         price = int(product.price_cents or 0)
         if price <= 0:
@@ -1016,7 +1040,9 @@ def _push_price_quantity(
             "currency": mapper.offer_currency(product, settings),
         }
     if "quantity" in pricing:
-        entry["availableQuantity"] = max(0, int(product.quantity or 0))
+        quantity = max(0, int(product.quantity or 0))
+        entry["availableQuantity"] = quantity
+        request["shipToLocationAvailability"] = {"quantity": quantity}
     if len(entry) == 1:
         raise ValidationAppError(
             "There is nothing to send to eBay.",
@@ -1024,9 +1050,8 @@ def _push_price_quantity(
             details={"sku_code": product.sku_code},
         )
 
-    responses = inventory.bulk_update_price_quantity(
-        client, [{"sku": product.sku_code, "offers": [entry]}]
-    )
+    request["offers"] = [entry]
+    responses = inventory.bulk_update_price_quantity(client, [request])
     failures = [result for response in responses for result in response.failed]
     if failures:
         raise ExternalServiceError(

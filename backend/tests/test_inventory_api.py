@@ -33,6 +33,8 @@ from ebay_factory import (
     make_client,
     make_settings,
     make_storage,
+    seller_hub_item,
+    seller_hub_offer,
 )
 from product_factory import make_product
 from publish_factory import ApprovedProduct, make_approved_products
@@ -199,9 +201,12 @@ def test_patch_price_and_quantity_spends_one_call(client, inbox, ebay) -> None:
 
     assert fake.count(BULK_PRICE_QUANTITY_PATH) == 1
     sent = fake.price_quantity_requests[0]["requests"]
+    # The count goes to *both* resources eBay holds stock on, in the same call: the inventory
+    # item (``shipToLocationAvailability``, what a sync reads back) and the offer.
     assert sent == [
         {
             "sku": sku,
+            "shipToLocationAvailability": {"quantity": 3},
             "offers": [
                 {
                     "offerId": f"OFFER-{sku}",
@@ -212,6 +217,51 @@ def test_patch_price_and_quantity_spends_one_call(client, inbox, ebay) -> None:
         }
     ]
     # No inventory-item write and no offer replace: one call really is enough.
+    assert fake.written_inventory_items == []
+    assert fake.updated_offers == []
+
+
+def test_patch_price_only_sends_no_quantity_fields(client, inbox, ebay) -> None:
+    """A price edit must leave stock untouched: neither half of the quantity is sent."""
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+
+    response = client.patch(f"{INVENTORY}/{product_id}", json={"price_cents": 1_999})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["ebay_calls"] == 1
+    sent = fake.price_quantity_requests[0]["requests"][0]
+    assert sent == {
+        "sku": sku,
+        "offers": [
+            {
+                "offerId": f"OFFER-{sku}",
+                "price": {"value": "19.99", "currency": "USD"},
+            }
+        ],
+    }
+    assert "shipToLocationAvailability" not in sent
+    assert "availableQuantity" not in sent["offers"][0]
+
+
+def test_patch_quantity_alone_writes_the_item_and_the_offer(client, inbox, ebay) -> None:
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+
+    response = client.patch(f"{INVENTORY}/{product_id}", json={"quantity": 6})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["ebay_calls"] == 1
+    assert fake.count(BULK_PRICE_QUANTITY_PATH) == 1
+    assert fake.price_quantity_requests[0]["requests"] == [
+        {
+            "sku": sku,
+            "shipToLocationAvailability": {"quantity": 6},
+            "offers": [{"offerId": f"OFFER-{sku}", "availableQuantity": 6}],
+        }
+    ]
     assert fake.written_inventory_items == []
     assert fake.updated_offers == []
 
@@ -227,7 +277,10 @@ def test_patch_quantity_zero_marks_the_listing_out_of_stock(client, inbox, ebay)
     body = response.json()
     assert body["item"]["quantity"] == 0
     assert body["item"]["state"] == "OUT_OF_STOCK"
-    assert fake.price_quantity_requests[0]["requests"][0]["offers"][0]["availableQuantity"] == 0
+    request = fake.price_quantity_requests[0]["requests"][0]
+    # Sold out means 0 in both places: the item must not keep counting a unit nobody can buy.
+    assert request["shipToLocationAvailability"] == {"quantity": 0}
+    assert request["offers"][0]["availableQuantity"] == 0
     # The KPI bar counts it as a live-but-dead listing, not as ended stock.
     kpis = client.get(INVENTORY).json()["counts"]
     assert kpis["out_of_stock"] == 1
@@ -965,6 +1018,61 @@ def test_sync_pulls_quantity_price_and_units_sold(client, inbox, ebay) -> None:
     assert item["state"] == "LIVE"
     assert item["last_synced_at"] is not None
     assert item["last_sync_error"] is None
+
+
+def test_a_quantity_edit_survives_the_next_sync(client, inbox, ebay) -> None:
+    """SKU-0054: the edit pushed only the offer, so the next sync reverted it to eBay's 1.
+
+    The listing is seeded the way eBay holds a live one — item quantity 1, offer quantity 1 —
+    and the item's copy already agrees with the local row, so the only thing the sync can find
+    is a quantity difference. A correct push writes both halves and the run finds nothing.
+    """
+    fake, _ = ebay
+    sku = _published(client, inbox, 1)[0].sku_code
+    product_id = client.get(INVENTORY, params={"q": sku}).json()["items"][0]["product_id"]
+    local = _item(client, product_id)
+    fake.inventory_items = [
+        seller_hub_item(
+            sku,
+            quantity=1,
+            title=local["title"],
+            description=local["description"],
+            aspects=local["item_specifics"],
+            condition=local["condition_code"],
+        )
+    ]
+    offer = seller_hub_offer(
+        sku,
+        status="PUBLISHED",
+        price=f"{local['price_cents'] / 100:.2f}",
+        # The row's own currency, so the run cannot "update" the product for that instead.
+        currency=local["currency"],
+        listing_id=local["ebay_listing_id"],
+        marketplace_id="EBAY_US",
+        category_id=local["category_id"],
+    )
+    offer["availableQuantity"] = 1
+    fake.all_offers = [offer]
+
+    pushed = client.patch(f"{INVENTORY}/{product_id}", json={"quantity": 6})
+
+    assert pushed.status_code == 200, pushed.text
+    assert pushed.json()["ebay_calls"] == 1
+    assert pushed.json()["price_quantity_updated"] is True
+    # Both halves eBay stores on now agree with the local row.
+    assert fake.inventory_items[0]["availability"]["shipToLocationAvailability"] == {"quantity": 6}
+    assert fake.all_offers[0]["availableQuantity"] == 6
+
+    synced = client.post(f"{INVENTORY}/sync", json={"include_orders": False})
+
+    assert synced.status_code == 200, synced.text
+    body = synced.json()
+    run = client.get(f"{INVENTORY}/sync/runs/{body['run_id']}").json()
+    assert body["products_updated"] == 0, (body, run["changes"])
+    assert body["changes_recorded"] == 0, run["changes"]
+    assert run["changes"] == []
+    # The edit is still there: nothing was applied from a stale item count.
+    assert _item(client, product_id)["quantity"] == 6
 
 
 def test_sync_looks_offers_up_per_sku_never_as_a_feed(client, inbox, ebay) -> None:

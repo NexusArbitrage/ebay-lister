@@ -970,6 +970,51 @@ def test_resolver_push_local_pushes_price_and_marks_pushed(
     assert "availableQuantity" not in offer
 
 
+def test_resolver_push_local_pushes_quantity_to_the_item_and_the_offer(
+    db_session, fake, sync_client
+) -> None:
+    """Pushing a quantity conflict rewrites **both** halves eBay keeps stock on.
+
+    ``bulkUpdatePriceQuantity`` carries ``shipToLocationAvailability.quantity`` (the inventory
+    item) *and* ``offers[].availableQuantity``. A push that wrote only one of them would leave
+    the two disagreeing, and the next sync's ``min(item, offer)`` would quietly undo it.
+    """
+    settings, client = sync_client
+    product = _seed(
+        db_session,
+        sku="SKU-0001",
+        quantity=6,
+        ancestor_quantity=1,
+        last_synced_at=utcnow(),
+    )
+    fake.inventory_items = [_item(product, quantity=3)]
+    offer = _offer("SKU-0001")
+    offer["availableQuantity"] = 3
+    fake.all_offers = [offer]
+    inventory_sync.sync_inventory(db_session, client, settings=settings)
+    change = _changes(
+        db_session, product.id, kind=SyncChangeKind.QUANTITY, open_only=True
+    )[0]
+
+    outcome = sync_changes.resolve_change(
+        db_session, change.id, "PUSH_LOCAL", settings=settings, client=client
+    )
+
+    assert outcome.ebay_calls == 1
+    assert outcome.change.resolution is SyncChangeResolution.PUSHED_TO_EBAY
+    request = fake.price_quantity_requests[-1]["requests"][0]
+    assert request["shipToLocationAvailability"] == {"quantity": 6}
+    assert request["offers"][0]["offerId"] == "OFFER-SKU-0001"
+    assert request["offers"][0]["availableQuantity"] == 6
+    # eBay's own state moved with it, so the next run has nothing left to reconcile.
+    assert fake.inventory_items[0]["availability"]["shipToLocationAvailability"] == {"quantity": 6}
+    assert fake.all_offers[0]["availableQuantity"] == 6
+    again = inventory_sync.sync_inventory(db_session, client, settings=settings)
+    assert again.products_updated == 0
+    assert again.conflicts == 0
+    assert product.quantity == 6
+
+
 def test_resolver_pull_locally_content_updates_field_and_recomputes_drift(
     db_session, fake, sync_client
 ) -> None:

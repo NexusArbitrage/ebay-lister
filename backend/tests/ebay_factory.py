@@ -1217,6 +1217,15 @@ class FakeEbay:
                 return
         self.inventory_items.append(seller_hub_item(sku, quantity=quantity))
 
+    def _store_inventory_item(self, sku: str, body: dict[str, Any]) -> None:
+        """Replace the item row for ``sku`` with a ``PUT`` body (creating it when absent)."""
+        row = {"sku": sku, **body}
+        for index, item in enumerate(self.inventory_items):
+            if str(item.get("sku") or "") == sku:
+                self.inventory_items[index] = row
+                return
+        self.inventory_items.append(row)
+
     def set_offer(self, sku: str, **changes: Any) -> None:
         """Change fields on the offer row for ``sku`` (creating the row when absent)."""
         for row in self.all_offers:
@@ -1617,6 +1626,9 @@ class FakeEbay:
         sku = request.url.path[len(INVENTORY_ITEM_PATH) :].strip("/")
         if request.method == "PUT":
             self.written_inventory_items.append({"sku": sku, **body})
+            # `PUT` is a full replace, so the stored row *becomes* the body — otherwise a
+            # push-then-sync test would read back the pre-edit item and prove nothing.
+            self._store_inventory_item(sku, body)
             return httpx.Response(204)
         if not sku:
             return self._page(self.inventory_items, request, "inventoryItems")
@@ -1628,16 +1640,45 @@ class FakeEbay:
         )
 
     def _bulk_price_quantity(self, body: dict[str, Any]) -> httpx.Response:
-        """``POST /bulk_update_price_quantity`` — the one call an inline edit spends."""
+        """``POST /bulk_update_price_quantity`` — the one call an inline edit spends.
+
+        The two halves of a quantity are held by two different eBay resources, and the fake
+        keeps them independent exactly as eBay does: ``shipToLocationAvailability.quantity`` on
+        the request rewrites the *inventory item* (what ``GET /inventory_item`` and a catalogue
+        sync read back) and ``offers[].availableQuantity`` rewrites the *offer*. A request that
+        carries only one of them leaves the other at its old count — which is precisely the
+        bug that made a quantity edit look saved and then get reverted by the next sync.
+        """
         self.price_quantity_requests.append(body)
         responses = []
         for entry in body.get("requests", []):
             sku = str(entry.get("sku") or "")
             if sku in self.rejected_price_quantity_skus:
                 responses.append({"statusCode": 400, "sku": sku, "errors": [ITEM_ERROR]})
-            else:
-                responses.append({"statusCode": 200, "sku": sku})
+                continue
+            self._apply_price_quantity(entry, sku)
+            responses.append({"statusCode": 200, "sku": sku})
         return httpx.Response(200, json={"responses": responses})
+
+    def _apply_price_quantity(self, entry: dict[str, Any], sku: str) -> None:
+        """Apply one ``bulk_update_price_quantity`` request to whichever stores it names."""
+        availability = entry.get("shipToLocationAvailability")
+        if isinstance(availability, dict):
+            item_quantity = availability.get("quantity")
+            if isinstance(item_quantity, int):
+                self.set_quantity(sku, item_quantity)
+        for offer in entry.get("offers") or []:
+            available = offer.get("availableQuantity")
+            if not isinstance(available, int):
+                continue
+            offer_id = str(offer.get("offerId") or "")
+            for row in self.all_offers:
+                if str(row.get("offerId") or "") == offer_id:
+                    row["availableQuantity"] = available
+                    break
+            else:
+                # The offer itself lives on eBay even when a test never seeded a row for it.
+                self.set_offer(sku, offerId=offer_id, availableQuantity=available)
 
     def _withdraw(self, path: str) -> httpx.Response:
         """``POST /offer/{offerId}/withdraw`` — ends the offer and answers its ``listingId``."""

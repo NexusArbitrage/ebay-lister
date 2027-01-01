@@ -9,7 +9,9 @@ The inventory tab needs the other three verbs:
 * ``GET /inventory_item`` — the paged feed sync walks (quantity per SKU, 100 records a page);
 * ``PUT /inventory_item/{sku}`` — the single-item write a *content* edit uses, so one edited
   listing costs one call instead of a 25-item batch;
-* ``POST /bulk_update_price_quantity`` — the one call an inline price/quantity edit spends.
+* ``POST /bulk_update_price_quantity`` — the one call an inline price/quantity edit spends. It
+  is the only call that can write the inventory item's *and* the offer's quantity together, so
+  a quantity edit sends both halves (see :func:`bulk_update_price_quantity`).
 """
 
 from __future__ import annotations
@@ -98,7 +100,13 @@ def bulk_update_price_quantity(
     """Update price and/or quantity for ≤ ``chunk_size`` SKUs per call.
 
     Each request is ``{"sku": …, "offers": [{"offerId": …, "price": {"value", "currency"},
-    "availableQuantity": …}]}`` — the only eBay call an inline price/quantity edit needs.
+    "availableQuantity": …}]}``, optionally with ``"shipToLocationAvailability": {"quantity":
+    …}`` beside ``sku`` and ``offers``. Both halves of a quantity live on different eBay
+    resources — ``shipToLocationAvailability`` rewrites the **inventory item** (what a catalogue
+    sync reads back, and what :func:`availability_quantity` returns) while ``availableQuantity``
+    rewrites the **offer** — so a quantity edit sends both; a price-only edit sends neither.
+
+    This is the only eBay call an inline price/quantity edit needs.
     """
     return post_bulk(
         client, BULK_PRICE_QUANTITY_PATH, requests, chunk_size=chunk_size, key_field="sku"
